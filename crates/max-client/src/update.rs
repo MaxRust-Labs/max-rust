@@ -1,0 +1,53 @@
+use std::time::Duration;
+
+use max_proto::payload::{
+    Chat, LoginResponse, NotifCallHistory, NotifCallStart, NotifCallbackAnswer, NotifFolders,
+    NotifMark, NotifMessage, NotifMsgDelayed, NotifMsgDelete, NotifMsgReactionsChanged,
+    NotifMsgYouReacted, NotifPresence, NotifProfile, NotifStoriesUpdate, NotifTranscription,
+    NotifTyping, TamError,
+};
+use max_proto::Opcode;
+use serde::Serialize;
+
+/// Live connection state of the `MaxClient` transport.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum ConnectionState {
+    Connecting,
+    Connected,
+    Reconnecting { delay: Duration, reason: String },
+    Disconnected,
+}
+
+/// High-level update stream delivered via `MaxClient::subscribe()`.
+#[non_exhaustive]
+#[derive(Debug, Clone, Serialize)]
+pub enum Update {
+    ConnectionState(ConnectionState),
+    LoggedIn(Box<LoginResponse>),
+    NewMessage(Box<NotifMessage>),
+    MessageEdited {
+        chat_id: i64,
+        message: Box<max_proto::payload::Message>,
+    },
+    MessagesDeleted(NotifMsgDelete),
+    Typing(NotifTyping),
+    ReadMark(NotifMark),
+    ChatUpdated(Box<Chat>),
+    Presence(NotifPresence),
+    ReactionsChanged(NotifMsgReactionsChanged),
+    YouReacted(NotifMsgYouReacted),
+    FoldersUpdated(NotifFolders),
+    ProfileUpdated(Box<NotifProfile>),
+    StoriesUpdated(NotifStoriesUpdate),
+    IncomingCall(Box<NotifCallStart>),
+    CallHistoryUpdated(NotifCallHistory),
+    CallbackAnswer(NotifCallbackAnswer),
+    DelayedMessageUpdated(Box<NotifMsgDelayed>),
+    TranscriptionUpdated(NotifTranscription),
+    SessionExpired,
+    Error {
+        opcode: Option<Opcode>,
+        error: String,
+        api_error: Option<TamError>,
+    },
+}

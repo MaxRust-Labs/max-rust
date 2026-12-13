@@ -1,0 +1,249 @@
+use max_proto::payload::{
+    ChatClearRequest, ChatDeleteRequest, ChatInfoRequest, ChatInfoResponse, ChatJoinRequest,
+    ChatJoinResponse, ChatLeaveRequest, ChatLinkCreateRequest, ChatLinkCreateResponse,
+    ChatLinkDeleteRequest, ChatLinksListRequest, ChatLinksListResponse, ChatMembersRequest,
+    ChatMembersResponse, ChatMembersUpdateRequest, ChatMembersUpdateResponse, ChatSearchRequest,
+    ChatSearchResponse, ChatUpdateRequest, ChatUpdateResponse, LinkInfoRequest, LinkInfoResponse,
+    PublicSearchRequest, PublicSearchResponse,
+};
+use max_proto::Opcode;
+
+use crate::error::ClientError;
+use crate::MaxClient;
+
+pub struct ChatsApi<'a> {
+    client: &'a MaxClient,
+}
+
+impl<'a> ChatsApi<'a> {
+    pub(crate) fn new(client: &'a MaxClient) -> Self {
+        Self { client }
+    }
+
+    pub async fn info(&self, chat_ids: Vec<i64>) -> Result<ChatInfoResponse, ClientError> {
+        let req = ChatInfoRequest { chat_ids };
+        let resp: ChatInfoResponse = self.client.raw_rpc(Opcode::ChatInfo, &req).await?;
+        let mut cache = self.client.shared.cache.write().unwrap();
+        for chat in &resp.chats {
+            cache.upsert_chat(chat.clone());
+        }
+        Ok(resp)
+    }
+
+    pub async fn members(
+        &self,
+        chat_id: i64,
+        member_type: Option<String>,
+        marker: Option<i64>,
+        count: Option<i32>,
+        query: Option<String>,
+    ) -> Result<ChatMembersResponse, ClientError> {
+        let req = ChatMembersRequest {
+            chat_id,
+            member_type,
+            marker,
+            count,
+            query,
+        };
+        self.client.raw_rpc(Opcode::ChatMembers, &req).await
+    }
+
+    pub async fn add_members(
+        &self,
+        chat_id: i64,
+        user_ids: Vec<i64>,
+        show_history: bool,
+    ) -> Result<ChatMembersUpdateResponse, ClientError> {
+        let req = ChatMembersUpdateRequest::add(chat_id, user_ids, show_history);
+        let resp: ChatMembersUpdateResponse =
+            self.client.raw_rpc(Opcode::ChatMembersUpdate, &req).await?;
+        if let Some(chat) = &resp.chat {
+            self.client
+                .shared
+                .cache
+                .write()
+                .unwrap()
+                .upsert_chat(chat.clone());
+        }
+        Ok(resp)
+    }
+
+    pub async fn remove_members(
+        &self,
+        chat_id: i64,
+        user_ids: Vec<i64>,
+    ) -> Result<ChatMembersUpdateResponse, ClientError> {
+        let req = ChatMembersUpdateRequest::remove(chat_id, user_ids);
+        let resp: ChatMembersUpdateResponse =
+            self.client.raw_rpc(Opcode::ChatMembersUpdate, &req).await?;
+        if let Some(chat) = &resp.chat {
+            self.client
+                .shared
+                .cache
+                .write()
+                .unwrap()
+                .upsert_chat(chat.clone());
+        }
+        Ok(resp)
+    }
+
+    pub async fn join_by_link(&self, link: impl Into<String>) -> Result<ChatJoinResponse, ClientError> {
+        let req = ChatJoinRequest { link: link.into() };
+        let resp: ChatJoinResponse = self.client.raw_rpc(Opcode::ChatJoin, &req).await?;
+        if let Some(chat) = &resp.chat {
+            self.client
+                .shared
+                .cache
+                .write()
+                .unwrap()
+                .upsert_chat(chat.clone());
+        }
+        Ok(resp)
+    }
+
+    pub async fn leave(&self, chat_id: i64) -> Result<(), ClientError> {
+        let req = ChatLeaveRequest { chat_id };
+        self.client.raw_rpc_unit(Opcode::ChatLeave, &req).await
+    }
+
+    pub async fn set_title(
+        &self,
+        chat_id: i64,
+        title: impl Into<String>,
+    ) -> Result<ChatUpdateResponse, ClientError> {
+        let req = ChatUpdateRequest::set_title(chat_id, title);
+        let resp: ChatUpdateResponse = self.client.raw_rpc(Opcode::ChatUpdate, &req).await?;
+        if let Some(chat) = &resp.chat {
+            self.client
+                .shared
+                .cache
+                .write()
+                .unwrap()
+                .upsert_chat(chat.clone());
+        }
+        Ok(resp)
+    }
+
+    pub async fn pin_message(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        notify: bool,
+    ) -> Result<ChatUpdateResponse, ClientError> {
+        let req = ChatUpdateRequest::pin_message(chat_id, message_id, notify);
+        let resp: ChatUpdateResponse = self.client.raw_rpc(Opcode::ChatUpdate, &req).await?;
+        if let Some(chat) = &resp.chat {
+            self.client
+                .shared
+                .cache
+                .write()
+                .unwrap()
+                .upsert_chat(chat.clone());
+        }
+        Ok(resp)
+    }
+
+    pub async fn clear(
+        &self,
+        chat_id: i64,
+        last_event_time: i64,
+        for_all: bool,
+    ) -> Result<(), ClientError> {
+        let req = ChatClearRequest {
+            chat_id,
+            last_event_time,
+            for_all,
+        };
+        self.client.raw_rpc_unit(Opcode::ChatClear, &req).await
+    }
+
+    pub async fn delete(
+        &self,
+        chat_id: i64,
+        last_event_time: i64,
+        for_all: bool,
+    ) -> Result<(), ClientError> {
+        let req = ChatDeleteRequest {
+            chat_id,
+            last_event_time,
+            for_all,
+        };
+        self.client.raw_rpc_unit(Opcode::ChatDelete, &req).await
+    }
+
+    pub async fn search(
+        &self,
+        query: impl Into<String>,
+        count: i32,
+        marker: Option<String>,
+    ) -> Result<ChatSearchResponse, ClientError> {
+        let req = ChatSearchRequest {
+            query: query.into(),
+            count,
+            marker,
+        };
+        self.client.raw_rpc(Opcode::ChatSearch, &req).await
+    }
+
+    pub async fn search_public(
+        &self,
+        query: impl Into<String>,
+        count: i32,
+        marker: Option<i64>,
+    ) -> Result<PublicSearchResponse, ClientError> {
+        let req = PublicSearchRequest {
+            query: query.into(),
+            count,
+            marker,
+        };
+        self.client.raw_rpc(Opcode::PublicSearch, &req).await
+    }
+
+    pub async fn list_links(
+        &self,
+        chat_id: i64,
+        marker: Option<i64>,
+        count: Option<i32>,
+    ) -> Result<ChatLinksListResponse, ClientError> {
+        let req = ChatLinksListRequest {
+            chat_id,
+            marker,
+            count,
+        };
+        self.client.raw_rpc(Opcode::ChatLinksList, &req).await
+    }
+
+    pub async fn create_link(
+        &self,
+        req: ChatLinkCreateRequest,
+    ) -> Result<ChatLinkCreateResponse, ClientError> {
+        let resp: ChatLinkCreateResponse =
+            self.client.raw_rpc(Opcode::ChatLinkCreate, &req).await?;
+        if let Some(chat) = &resp.chat {
+            self.client
+                .shared
+                .cache
+                .write()
+                .unwrap()
+                .upsert_chat(chat.clone());
+        }
+        Ok(resp)
+    }
+
+    pub async fn delete_link(
+        &self,
+        chat_id: i64,
+        link: impl Into<String>,
+    ) -> Result<(), ClientError> {
+        let req = ChatLinkDeleteRequest {
+            chat_id,
+            link: link.into(),
+        };
+        self.client.raw_rpc_unit(Opcode::ChatLinkDelete, &req).await
+    }
+
+    pub async fn link_info(&self, link: impl Into<String>) -> Result<LinkInfoResponse, ClientError> {
+        let req = LinkInfoRequest { link: link.into() };
+        self.client.raw_rpc(Opcode::LinkInfo, &req).await
+    }
+}

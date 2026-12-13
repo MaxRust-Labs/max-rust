@@ -1,0 +1,70 @@
+pub mod auth;
+pub mod error;
+pub mod messaging;
+pub mod session;
+pub mod social;
+pub mod social_ext;
+pub mod types;
+
+pub use auth::{
+    AuthCheckCodeRequest, AuthConfirmRequest, AuthConfirmResponse, AuthCreateTrackRequest,
+    AuthCreateTrackResponse, AuthLoginCheckPasswordRequest, AuthLoginCheckPasswordResponse,
+    AuthRequest, AuthRequestResponse, AuthRequestType, AuthResponse, AuthSetTwoFaRequest,
+    AuthTwoFaDetailsRequest, AuthTwoFaDetailsResponse, AuthTwoFaPasswordInfo, LoginExperiments,
+    LoginRequest, PasswordChallenge, TokenAttr, TwoFaCapability,
+};
+pub use error::{ApiErrorKind, TamError};
+pub use messaging::{
+    ChatHistoryRequest, ChatHistoryResponse, ChatMarkRequest, ChatMarkResponse,
+    ContactInfoRequest, ContactInfoResponse, LinkInfoRequest, LinkInfoResponse, LoginResponse,
+    MsgDeleteRequest, MsgDeleteResponse, MsgEditRequest, MsgEditResponse, MsgGetRequest,
+    MsgGetResponse, MsgSendCallbackRequest, MsgSendCallbackResponse, MsgSendRequest,
+    MsgSendResponse, MsgTypingRequest, NotifCallbackAnswer, NotifChat, NotifMark, NotifMessage,
+    NotifMessageAck, NotifMsgDelayed, NotifMsgDelete, NotifTyping, OutgoingMessage,
+    OutgoingMessageLink,
+};
+pub use session::{
+    DevicePreset, PingRequest, SessionInitRequest, SessionInitResponse, UserAgent,
+    MAX_APP_VERSION, MAX_BUILD_NUMBER,
+};
+pub use social::{
+    AudioPlayRequest, AudioPlayResponse, AuthQrApproveRequest, ChatClearRequest,
+    ChatDeleteRequest, ChatInfoRequest, ChatInfoResponse, ChatJoinRequest, ChatJoinResponse,
+    ChatLeaveRequest, ChatMembersRequest, ChatMembersResponse, ChatMembersUpdateRequest,
+    ChatMembersUpdateResponse, ChatSearchRequest, ChatSearchResponse, ChatUpdateRequest,
+    ChatUpdateResponse, ContactInfoByPhoneRequest, ContactInfoByPhoneResponse, ContactListRequest,
+    ContactListResponse, ContactPresenceRequest, ContactPresenceResponse, ContactUpdateRequest,
+    ContactUpdateResponse, ContactsSyncRequest, ContactsSyncResponse, DetailedReactionEntry,
+    EmptyRequest, FileDownloadRequest, FileDownloadResponse, FileUploadInfo, FileUploadRequest,
+    FileUploadResponse, FoldersGetByIdRequest, FoldersGetRequest, FoldersGetResponse,
+    GetPollUpdatesRequest, GetPollUpdatesResponse, MemberTarget, MsgCancelReactionRequest,
+    MsgGetDetailedReactionsRequest, MsgGetDetailedReactionsResponse, MsgReactionRequest,
+    MsgReactionResponse, MsgSearchRequest, MsgSearchResponse, NotifFolders,
+    NotifMsgReactionsChanged, NotifMsgYouReacted, NotifPresence, NotifProfile, PhotoUploadRequest,
+    PhotoUploadResponse, PinnedMessageUpdateRequest, PollQuery, ProfileUpdateRequest,
+    ProfileUpdateResponse, PublicSearchRequest, PublicSearchResponse, PublicSearchResult,
+    SearchMessageResult, SendVoteRequest, SendVoteResponse, SessionsInfoResponse,
+    VideoPlayRequest, VideoPlayResponse,
+};
+pub use social_ext::{
+    AssetsGetByIdsRequest, AssetsGetRequest, AssetsGetResponse, CallHistoryEntry, ChatLink,
+    ChatLinkCreateRequest, ChatLinkCreateResponse, ChatLinkDeleteRequest, ChatLinksListRequest,
+    ChatLinksListResponse, FoldersDeleteRequest, FoldersReorderRequest, FoldersUpdateRequest,
+    FoldersUpdateResponse, LottieAsset, NotifCallHistory, NotifCallStart, NotifStoriesUpdate,
+    NotifTranscription, StickerCreateRequest, StickerCreateResponse, StickerInfo, StickerSet,
+    StickerSuggestRequest, StickerSuggestResponse, StickerUploadInfo, StickerUploadRequest,
+    StickerUploadResponse, StoriesDeleteRequest, StoriesGetByStoryIdRequest,
+    StoriesGetByStoryIdResponse, StoriesListByOwnerIdRequest, StoriesListRequest,
+    StoriesListResponse, StoriesMarkRequest, StoriesReactRequest, StoriesSendRequest,
+    StoriesSendResponse, Story, StoryFeed, StorySettings, StoryStats, TranscribeMediaRequest,
+    TranscribeMediaResponse, TranscriptionStatus, VideoChatCreateJoinLinkRequest,
+    VideoChatCreateJoinLinkResponse, VideoChatHangupRequest, VideoChatHistoryRequest,
+    VideoChatHistoryResponse, VideoChatJoinRequest, VideoChatMember, VideoChatMembersRequest,
+    VideoChatMembersResponse, VideoChatStartActiveRequest, VideoChatStartRequest,
+    VideoChatStartResponse, VideoUploadInfo, VideoUploadRequest, VideoUploadResponse,
+};
+pub use types::{
+    Chat, ChatMember, Contact, ContactName, DelayedAttributes, Folder, FolderFilter, FolderOption,
+    Message, MessageAttach, MessageElement, MessageLink, MessageReactionInfo, OutgoingAttach,
+    Presence, Profile, Reaction, ReactionCounter, SessionInfo,
+};

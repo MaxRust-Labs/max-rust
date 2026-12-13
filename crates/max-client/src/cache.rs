@@ -1,0 +1,915 @@
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+use max_proto::payload::{
+    Chat, Contact, Folder, LoginResponse, Message, MessageLink, MessageReactionInfo,
+    NotifFolders, NotifMark, NotifMessage, NotifMsgDelete, NotifMsgReactionsChanged,
+    NotifMsgYouReacted, NotifPresence, NotifProfile, NotifTyping, Presence,
+};
+use serde::Serialize;
+
+const CONTACT_BATCH_SIZE: usize = 50;
+const TYPING_TTL: Duration = Duration::from_secs(6);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum SendStatus {
+    Pending,
+    Sent,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CachedMessage {
+    pub msg: Message,
+    pub status: SendStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_remotely_at: Option<i64>,
+    #[serde(default)]
+    pub edit_count: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decrypted_text: Option<String>,
+}
+
+impl CachedMessage {
+    pub fn sent(msg: Message) -> Self {
+        Self {
+            msg,
+            status: SendStatus::Sent,
+            deleted_remotely_at: None,
+            edit_count: 0,
+            decrypted_text: None,
+        }
+    }
+
+    pub fn is_outgoing(&self, my_id: i64) -> bool {
+        my_id != 0 && self.msg.sender == my_id
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TypingEntry {
+    pub user_id: i64,
+    pub expires_at: Instant,
+}
+
+/// Serializable point-in-time snapshot of `ClientCache`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ClientCacheSnapshot {
+    pub my_id: i64,
+    pub my_name: String,
+    pub chats: HashMap<i64, Chat>,
+    pub contacts: HashMap<i64, Contact>,
+    pub messages: HashMap<i64, Vec<CachedMessage>>,
+    pub presence: HashMap<i64, Presence>,
+    pub folders: Vec<Folder>,
+    pub folders_order: Vec<String>,
+    pub folder_sync: i64,
+    pub last_cid: i64,
+}
+
+/// In-memory client state cache (chats, contacts, messages, presence, folders, typing).
+#[derive(Debug, Default, Serialize)]
+pub struct ClientCache {
+    pub my_id: i64,
+    pub my_name: String,
+    pub chats: HashMap<i64, Chat>,
+    pub contacts: HashMap<i64, Contact>,
+    pub requested_contacts: HashSet<i64>,
+    pub pending_contact_ids: Vec<i64>,
+    pub messages: HashMap<i64, Vec<CachedMessage>>,
+    pub presence: HashMap<i64, Presence>,
+    pub folders: Vec<Folder>,
+    pub folders_order: Vec<String>,
+    pub folder_sync: i64,
+    pub history_loaded: HashSet<i64>,
+    pub history_loading: HashSet<i64>,
+    pub history_exhausted: HashSet<i64>,
+    #[serde(skip)]
+    pub typing: HashMap<i64, Vec<TypingEntry>>,
+    pub last_cid: i64,
+}
+
+impl ClientCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Create a cloneable, serializable snapshot of the cached state.
+    pub fn snapshot(&self) -> ClientCacheSnapshot {
+        ClientCacheSnapshot {
+            my_id: self.my_id,
+            my_name: self.my_name.clone(),
+            chats: self.chats.clone(),
+            contacts: self.contacts.clone(),
+            messages: self.messages.clone(),
+            presence: self.presence.clone(),
+            folders: self.folders.clone(),
+            folders_order: self.folders_order.clone(),
+            folder_sync: self.folder_sync,
+            last_cid: self.last_cid,
+        }
+    }
+
+    /// Generate a monotonically increasing client message ID (`cid`).
+    pub fn next_cid(&mut self, now_ms: i64) -> i64 {
+        let cid = now_ms.max(self.last_cid + 1);
+        self.last_cid = cid;
+        cid
+    }
+
+    pub fn prune_expired(&mut self, now: Instant) {
+        self.typing.retain(|_, entries| {
+            entries.retain(|e| e.expires_at > now);
+            !entries.is_empty()
+        });
+    }
+
+    pub fn apply_login(&mut self, resp: &LoginResponse) {
+        if let Some(profile) = &resp.profile {
+            self.my_id = profile.contact.id;
+            self.my_name = profile.contact.display_name();
+            self.contacts
+                .insert(profile.contact.id, profile.contact.clone());
+        }
+        for contact in &resp.contacts {
+            self.contacts.insert(contact.id, contact.clone());
+        }
+        for chat in &resp.chats {
+            let chat_id = chat.id;
+            if let Some(last_msg) = chat.last_message.clone() {
+                self.upsert_message(chat_id, CachedMessage::sent(last_msg));
+            }
+            self.upsert_chat(chat.clone());
+        }
+        for (&chat_id, msgs) in &resp.messages {
+            for msg in msgs {
+                self.upsert_message(chat_id, CachedMessage::sent(msg.clone()));
+            }
+        }
+        if self.my_id == 0 {
+            self.my_id = self.infer_my_id();
+        }
+        if self.my_id != 0 {
+            if let Some(me) = self.contacts.get(&self.my_id) {
+                self.my_name = me.display_name();
+            } else if !self.requested_contacts.contains(&self.my_id) {
+                self.requested_contacts.insert(self.my_id);
+                self.pending_contact_ids.push(self.my_id);
+            }
+        }
+        self.collect_all_unknown_contacts();
+    }
+
+    pub fn apply_contacts(&mut self, contacts: Vec<Contact>) {
+        for contact in contacts {
+            if contact.id == self.my_id && self.my_id != 0 {
+                self.my_name = contact.display_name();
+            }
+            self.contacts.insert(contact.id, contact);
+        }
+    }
+
+    pub fn apply_chat_history(
+        &mut self,
+        chat_id: i64,
+        chat: Option<Chat>,
+        messages: Vec<Message>,
+    ) {
+        self.history_loading.remove(&chat_id);
+        self.history_loaded.insert(chat_id);
+        if messages.is_empty() {
+            self.history_exhausted.insert(chat_id);
+        }
+        if let Some(c) = chat {
+            self.upsert_chat(c);
+        }
+        for msg in messages {
+            self.collect_message_senders(&msg);
+            self.upsert_message(chat_id, CachedMessage::sent(msg));
+        }
+    }
+
+    pub fn apply_message_sent(
+        &mut self,
+        origin_chat_id: i64,
+        target_chat_id: i64,
+        cid: i64,
+        chat: Option<Chat>,
+        confirmed: Option<Message>,
+        mark: i64,
+    ) {
+        let resolved_chat = if target_chat_id != 0 {
+            target_chat_id
+        } else {
+            origin_chat_id
+        };
+        if let Some(c) = chat {
+            self.upsert_chat(c);
+        }
+        if let Some(confirmed) = confirmed {
+            self.reconcile_sent_message(origin_chat_id, resolved_chat, cid, confirmed.clone());
+            if let Some(c) = self.chats.get_mut(&resolved_chat) {
+                if c.last_message
+                    .as_ref()
+                    .map(|m| confirmed.time >= m.time)
+                    .unwrap_or(true)
+                {
+                    c.last_message = Some(confirmed.clone());
+                }
+                if confirmed.time > c.last_event_time {
+                    c.last_event_time = confirmed.time;
+                }
+                if mark > 0 && self.my_id != 0 {
+                    c.participants.insert(self.my_id, mark);
+                }
+            }
+        }
+    }
+
+    pub fn apply_message_send_failed(&mut self, chat_id: i64, cid: i64, reason: String) {
+        if let Some(list) = self.messages.get_mut(&chat_id) {
+            if let Some(entry) = list.iter_mut().find(|m| m.msg.cid == Some(cid)) {
+                entry.status = SendStatus::Failed(reason);
+            }
+        }
+    }
+
+    pub fn apply_message_edited(&mut self, chat_id: i64, edited: Message) {
+        self.upsert_message(chat_id, CachedMessage::sent(edited.clone()));
+        if let Some(chat) = self.chats.get_mut(&chat_id) {
+            if chat.last_message.as_ref().map(|m| m.id) == Some(edited.id) {
+                chat.last_message = Some(edited);
+            }
+        }
+    }
+
+    pub fn apply_messages_deleted(&mut self, chat_id: i64, message_ids: &[i64]) {
+        self.remove_messages(chat_id, message_ids);
+    }
+
+    pub fn apply_chat_marked_read(&mut self, chat_id: i64, mark: i64, unread: i32) {
+        if let Some(chat) = self.chats.get_mut(&chat_id) {
+            chat.new_messages = unread;
+            if self.my_id != 0 && mark > 0 {
+                chat.participants.insert(self.my_id, mark);
+            }
+        }
+    }
+
+    pub fn apply_incoming_message(&mut self, notif: &NotifMessage) {
+        let chat_id = notif.chat_id;
+        if let Some(chat) = &notif.chat {
+            self.upsert_chat(chat.clone());
+        }
+        let msg = notif.message.clone();
+        let sender = msg.sender;
+        self.collect_message_senders(&msg);
+
+        if let Some(entries) = self.typing.get_mut(&chat_id) {
+            entries.retain(|e| e.user_id != sender);
+        }
+
+        if let Some(cid) = msg.cid {
+            self.reconcile_sent_message(chat_id, chat_id, cid, msg.clone());
+        } else {
+            self.upsert_message(chat_id, CachedMessage::sent(msg.clone()));
+        }
+
+        if let Some(chat) = self.chats.get_mut(&chat_id) {
+            if chat
+                .last_message
+                .as_ref()
+                .map(|m| msg.time >= m.time || m.id == msg.id)
+                .unwrap_or(true)
+            {
+                chat.last_message = Some(msg);
+            }
+            if let Some(last) = &chat.last_message {
+                if last.time > chat.last_event_time {
+                    chat.last_event_time = last.time;
+                }
+            }
+            if let Some(unread) = notif.unread {
+                chat.new_messages = unread;
+            } else if sender != self.my_id {
+                chat.new_messages = chat.new_messages.saturating_add(1);
+            }
+            if let Some(mark) = notif.mark {
+                if self.my_id != 0 && mark > 0 {
+                    chat.participants.insert(self.my_id, mark);
+                }
+            }
+        } else {
+            let mut new_chat = Chat {
+                id: chat_id,
+                chat_type: "DIALOG".to_owned(),
+                last_event_time: msg.time,
+                new_messages: notif
+                    .unread
+                    .unwrap_or(if sender != self.my_id { 1 } else { 0 }),
+                last_message: Some(msg),
+                ..Default::default()
+            };
+            if sender != 0 {
+                new_chat.participants.insert(sender, 0);
+            }
+            self.chats.insert(chat_id, new_chat);
+        }
+    }
+
+    pub fn apply_typing(&mut self, notif: &NotifTyping, now: Instant) {
+        if notif.user_id != 0 && notif.user_id != self.my_id {
+            self.queue_contact_if_unknown(notif.user_id);
+            let entries = self.typing.entry(notif.chat_id).or_default();
+            let expires_at = now + TYPING_TTL;
+            if let Some(existing) = entries.iter_mut().find(|e| e.user_id == notif.user_id) {
+                existing.expires_at = expires_at;
+            } else {
+                entries.push(TypingEntry {
+                    user_id: notif.user_id,
+                    expires_at,
+                });
+            }
+        }
+    }
+
+    pub fn apply_read_mark(&mut self, notif: &NotifMark) {
+        if let Some(chat) = self.chats.get_mut(&notif.chat_id) {
+            if notif.user_id != 0 {
+                chat.participants.insert(notif.user_id, notif.mark);
+            }
+            if notif.user_id == self.my_id {
+                chat.new_messages = notif.unread;
+            }
+        }
+    }
+
+    pub fn apply_chat_updated(&mut self, chat: Chat) {
+        if let Some(partner) = chat.dialog_partner_id(self.my_id) {
+            self.queue_contact_if_unknown(partner);
+        }
+        if let Some(last) = &chat.last_message {
+            self.collect_message_senders(last);
+        }
+        self.upsert_chat(chat);
+    }
+
+    pub fn apply_presence(&mut self, notif: &NotifPresence) {
+        if notif.user_id != 0 {
+            self.presence.insert(notif.user_id, notif.presence.clone());
+        }
+    }
+
+    pub fn apply_presence_map<I>(&mut self, entries: I)
+    where
+        I: IntoIterator<Item = (i64, Presence)>,
+    {
+        for (uid, pres) in entries {
+            if uid != 0 {
+                self.presence.insert(uid, pres);
+            }
+        }
+    }
+
+    pub fn apply_reactions_changed(&mut self, notif: &NotifMsgReactionsChanged) {
+        if let Some(list) = self.messages.get_mut(&notif.chat_id) {
+            if let Some(entry) = list.iter_mut().find(|m| m.msg.id == notif.message_id) {
+                let your_reaction = entry
+                    .msg
+                    .reaction_info
+                    .as_ref()
+                    .and_then(|r| r.your_reaction.clone());
+                entry.msg.reaction_info = Some(MessageReactionInfo {
+                    counters: notif.counters.clone(),
+                    total_count: notif.total_count,
+                    your_reaction,
+                });
+            }
+        }
+    }
+
+    pub fn apply_you_reacted(&mut self, notif: &NotifMsgYouReacted) {
+        if let Some(info) = &notif.reaction_info {
+            self.apply_message_reaction_info(notif.chat_id, notif.message_id, info.clone());
+        }
+    }
+
+    pub fn apply_message_reaction_info(
+        &mut self,
+        chat_id: i64,
+        message_id: i64,
+        info: MessageReactionInfo,
+    ) {
+        if let Some(list) = self.messages.get_mut(&chat_id) {
+            if let Some(entry) = list.iter_mut().find(|m| m.msg.id == message_id) {
+                entry.msg.reaction_info = Some(info);
+            }
+        }
+    }
+
+    pub fn apply_folders(&mut self, notif: NotifFolders) {
+        self.folder_sync = notif.folder_sync;
+        self.folders = notif.folders;
+        self.folders_order = notif.folders_order;
+    }
+
+    pub fn apply_profile(&mut self, notif: &NotifProfile) {
+        self.my_id = notif.profile.contact.id;
+        self.my_name = notif.profile.contact.display_name();
+        self.contacts
+            .insert(notif.profile.contact.id, notif.profile.contact.clone());
+    }
+
+    pub fn apply_notif_delete(&mut self, notif: &NotifMsgDelete) {
+        self.remove_messages(notif.chat_id, &notif.message_ids);
+    }
+
+    pub fn apply_notif_delete_preserving(&mut self, notif: &NotifMsgDelete, deleted_at_ms: i64) {
+        if notif.message_ids.is_empty() {
+            return;
+        }
+        let id_set: HashSet<i64> = notif.message_ids.iter().copied().collect();
+        if let Some(list) = self.messages.get_mut(&notif.chat_id) {
+            for cm in list.iter_mut() {
+                if id_set.contains(&cm.msg.id) {
+                    cm.deleted_remotely_at.get_or_insert(deleted_at_ms);
+                }
+            }
+        }
+    }
+
+    /// Insert an optimistic outgoing message immediately when the user initiates send.
+    pub fn add_optimistic_message(
+        &mut self,
+        chat_id: i64,
+        cid: i64,
+        text: String,
+        now_ms: i64,
+        reply_to: Option<Message>,
+    ) {
+        let link = reply_to.map(|target| MessageLink {
+            link_type: "REPLY".to_owned(),
+            chat_id: if chat_id != 0 { Some(chat_id) } else { None },
+            message_id: Some(target.id),
+            message: Some(Box::new(target)),
+        });
+        let msg = Message {
+            id: 0,
+            time: now_ms,
+            update_time: None,
+            sender: self.my_id,
+            cid: Some(cid),
+            text,
+            msg_type: Some("USER".to_owned()),
+            status: None,
+            attaches: Vec::new(),
+            link,
+            elements: Vec::new(),
+            options: None,
+            reaction_info: None,
+            delayed_attributes: None,
+        };
+        let entry = CachedMessage {
+            msg: msg.clone(),
+            status: SendStatus::Pending,
+            deleted_remotely_at: None,
+            edit_count: 0,
+            decrypted_text: None,
+        };
+        self.upsert_message(chat_id, entry);
+        if let Some(chat) = self.chats.get_mut(&chat_id) {
+            chat.last_message = Some(msg);
+            if now_ms > chat.last_event_time {
+                chat.last_event_time = now_ms;
+            }
+        }
+    }
+
+    /// Drain newly discovered unknown contact IDs split into batches of 50 for `CONTACT_INFO (32)`.
+    pub fn drain_unknown_contact_batches(&mut self) -> Vec<Vec<i64>> {
+        if self.pending_contact_ids.is_empty() {
+            return Vec::new();
+        }
+        let ids = std::mem::take(&mut self.pending_contact_ids);
+        ids.chunks(CONTACT_BATCH_SIZE)
+            .map(|c| c.to_vec())
+            .collect()
+    }
+
+    /// Collect all unknown contact IDs from current chats and messages into `pending_contact_ids`.
+    pub fn collect_all_unknown_contacts(&mut self) {
+        let mut candidate_ids = Vec::new();
+        for chat in self.chats.values() {
+            if let Some(partner) = chat.dialog_partner_id(self.my_id) {
+                candidate_ids.push(partner);
+            }
+            if let Some(last) = &chat.last_message {
+                if last.sender != 0 {
+                    candidate_ids.push(last.sender);
+                }
+            }
+        }
+        for msgs in self.messages.values() {
+            for cm in msgs {
+                if cm.msg.sender != 0 {
+                    candidate_ids.push(cm.msg.sender);
+                }
+                if let Some(linked) = cm.msg.link.as_ref().and_then(|l| l.message.as_ref()) {
+                    if linked.sender != 0 {
+                        candidate_ids.push(linked.sender);
+                    }
+                }
+            }
+        }
+        for uid in candidate_ids {
+            self.queue_contact_if_unknown(uid);
+        }
+    }
+
+    fn collect_message_senders(&mut self, msg: &Message) {
+        if msg.sender != 0 {
+            self.queue_contact_if_unknown(msg.sender);
+        }
+        if let Some(linked) = msg.link.as_ref().and_then(|l| l.message.as_ref()) {
+            if linked.sender != 0 {
+                self.queue_contact_if_unknown(linked.sender);
+            }
+        }
+    }
+
+    fn queue_contact_if_unknown(&mut self, user_id: i64) {
+        if user_id <= 0 || user_id == self.my_id {
+            return;
+        }
+        if self.contacts.contains_key(&user_id) || self.requested_contacts.contains(&user_id) {
+            return;
+        }
+        self.requested_contacts.insert(user_id);
+        self.pending_contact_ids.push(user_id);
+    }
+
+    pub fn upsert_chat(&mut self, mut incoming: Chat) {
+        if let Some(existing) = self.chats.get(&incoming.id) {
+            if incoming.participants.is_empty() && !existing.participants.is_empty() {
+                incoming.participants = existing.participants.clone();
+            }
+            if incoming.title.is_none() && existing.title.is_some() {
+                incoming.title = existing.title.clone();
+            }
+            if incoming.last_message.is_none() && existing.last_message.is_some() {
+                incoming.last_message = existing.last_message.clone();
+            }
+            if incoming.participants_count == 0 && existing.participants_count > 0 {
+                incoming.participants_count = existing.participants_count;
+            }
+        }
+        self.chats.insert(incoming.id, incoming);
+    }
+
+    pub fn upsert_message(&mut self, chat_id: i64, mut entry: CachedMessage) {
+        let list = self.messages.entry(chat_id).or_default();
+        if entry.msg.id != 0 {
+            if let Some(pos) = list.iter().position(|m| m.msg.id == entry.msg.id) {
+                let old = &list[pos];
+                if entry.deleted_remotely_at.is_none() {
+                    entry.deleted_remotely_at = old.deleted_remotely_at;
+                }
+                if entry.decrypted_text.is_none() {
+                    entry.decrypted_text = old.decrypted_text.clone();
+                }
+                if old.msg.text != entry.msg.text
+                    && !old.msg.text.is_empty()
+                    && !entry.msg.is_removed()
+                {
+                    entry.edit_count = old.edit_count.max(entry.edit_count) + 1;
+                } else {
+                    entry.edit_count = old.edit_count.max(entry.edit_count);
+                }
+                list[pos] = entry;
+                sort_messages(list);
+                return;
+            }
+        }
+        if let Some(cid) = entry.msg.cid {
+            if let Some(pos) = list
+                .iter()
+                .position(|m| m.msg.id == 0 && m.msg.cid == Some(cid))
+            {
+                list[pos] = entry;
+                sort_messages(list);
+                return;
+            }
+        }
+        list.push(entry);
+        sort_messages(list);
+    }
+
+    fn reconcile_sent_message(
+        &mut self,
+        origin_chat_id: i64,
+        target_chat_id: i64,
+        cid: i64,
+        confirmed: Message,
+    ) {
+        if origin_chat_id != target_chat_id {
+            if let Some(origin_list) = self.messages.get_mut(&origin_chat_id) {
+                origin_list.retain(|m| m.msg.cid != Some(cid));
+            }
+        }
+        let list = self.messages.entry(target_chat_id).or_default();
+        if let Some(pos) = list.iter().position(|m| {
+            (confirmed.id != 0 && m.msg.id == confirmed.id) || m.msg.cid == Some(cid)
+        }) {
+            list[pos] = CachedMessage::sent(confirmed);
+        } else {
+            list.push(CachedMessage::sent(confirmed));
+        }
+        sort_messages(list);
+    }
+
+    fn remove_messages(&mut self, chat_id: i64, ids: &[i64]) {
+        if ids.is_empty() {
+            return;
+        }
+        let id_set: HashSet<i64> = ids.iter().copied().collect();
+        let new_last = if let Some(list) = self.messages.get_mut(&chat_id) {
+            list.retain(|m| !id_set.contains(&m.msg.id));
+            list.last().map(|m| m.msg.clone())
+        } else {
+            None
+        };
+        if let Some(chat) = self.chats.get_mut(&chat_id) {
+            if chat
+                .last_message
+                .as_ref()
+                .map(|m| id_set.contains(&m.id))
+                .unwrap_or(false)
+            {
+                chat.last_message = new_last;
+            }
+        }
+    }
+
+    /// Infer own user ID from loaded chats when `LOGIN (19)` omits `profile`.
+    pub fn infer_my_id(&self) -> i64 {
+        if let Some(saved) = self.chats.get(&0) {
+            if let Some(owner) = saved.owner.filter(|&id| id > 0) {
+                return owner;
+            }
+            if let Some((&uid, _)) = saved.participants.iter().next() {
+                if uid > 0 {
+                    return uid;
+                }
+            }
+        }
+        for chat in self.chats.values() {
+            if chat.chat_type == "DIALOG" && chat.participants.len() == 1 {
+                if let Some((&uid, _)) = chat.participants.iter().next() {
+                    if uid > 0 {
+                        return uid;
+                    }
+                }
+            }
+        }
+        let mut counts: HashMap<i64, usize> = HashMap::new();
+        for chat in self.chats.values() {
+            if chat.chat_type == "DIALOG" {
+                for &uid in chat.participants.keys() {
+                    if uid > 0 {
+                        *counts.entry(uid).or_default() += 1;
+                    }
+                }
+            }
+        }
+        counts
+            .into_iter()
+            .filter(|(_, count)| *count >= 2)
+            .max_by_key(|(_, count)| *count)
+            .map(|(uid, _)| uid)
+            .unwrap_or(0)
+    }
+
+    /// Resolve `0` to the actual Saved Messages chat ID if present in `chats`.
+    pub fn resolve_chat_id(&self, requested: i64) -> i64 {
+        if requested != 0 {
+            return requested;
+        }
+        if self.chats.contains_key(&0) {
+            return 0;
+        }
+        self.chats
+            .values()
+            .find(|c| c.is_saved_messages(self.my_id))
+            .map(|c| c.id)
+            .unwrap_or(0)
+    }
+
+    /// Chat IDs sorted newest-first (`sort_timestamp DESC`), optionally filtered case-insensitively.
+    pub fn sorted_chat_ids(&self, filter: &str) -> Vec<i64> {
+        let query = filter.trim().to_lowercase();
+        let mut ids: Vec<i64> = self
+            .chats
+            .values()
+            .filter(|c| c.status.as_deref() != Some("REMOVED"))
+            .filter(|c| {
+                if query.is_empty() {
+                    return true;
+                }
+                let title = self.chat_title(c.id).to_lowercase();
+                if title.contains(&query) {
+                    return true;
+                }
+                c.last_message
+                    .as_ref()
+                    .map(|m| m.preview().to_lowercase().contains(&query))
+                    .unwrap_or(false)
+            })
+            .map(|c| c.id)
+            .collect();
+
+        ids.sort_by(|a, b| {
+            let ta = self.chats.get(a).map(Chat::sort_timestamp).unwrap_or(0);
+            let tb = self.chats.get(b).map(Chat::sort_timestamp).unwrap_or(0);
+            tb.cmp(&ta).then_with(|| a.cmp(b))
+        });
+        ids
+    }
+
+    /// Human-readable title for a chat (resolving dialog partner names via `contacts`).
+    pub fn chat_title(&self, chat_id: i64) -> String {
+        let Some(chat) = self.chats.get(&chat_id) else {
+            return if chat_id == 0 {
+                "Избранное".to_owned()
+            } else {
+                format!("Чат {chat_id}")
+            };
+        };
+        if chat.is_saved_messages(self.my_id) {
+            return "Избранное".to_owned();
+        }
+        if let Some(title) = chat
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return title.to_owned();
+        }
+        if let Some(partner_id) = chat.dialog_partner_id(self.my_id) {
+            return self.contact_name(partner_id);
+        }
+        format!("Чат {chat_id}")
+    }
+
+    /// Human-readable name for a contact ID.
+    pub fn contact_name(&self, user_id: i64) -> String {
+        if let Some(contact) = self.contacts.get(&user_id) {
+            return contact.display_name();
+        }
+        if user_id == self.my_id && !self.my_name.is_empty() {
+            return self.my_name.clone();
+        }
+        format!("User {user_id}")
+    }
+
+    /// Display label for a message sender ("Вы" for own messages).
+    pub fn sender_label(&self, user_id: i64) -> String {
+        if user_id != 0 && user_id == self.my_id {
+            "Вы".to_owned()
+        } else {
+            self.contact_name(user_id)
+        }
+    }
+
+    /// Return presence of the dialog partner, if this chat is a 1-on-1 dialog.
+    pub fn partner_presence(&self, chat_id: i64) -> Option<&Presence> {
+        let chat = self.chats.get(&chat_id)?;
+        let partner_id = chat.dialog_partner_id(self.my_id)?;
+        self.presence.get(&partner_id)
+    }
+
+    /// Subtitle shown in chat header (participant count, dialog/channel kind, etc.).
+    pub fn chat_subtitle(&self, chat_id: i64) -> String {
+        let Some(chat) = self.chats.get(&chat_id) else {
+            return String::new();
+        };
+        if chat.is_saved_messages(self.my_id) {
+            return "Сохранённые сообщения".to_owned();
+        }
+        match chat.chat_type.as_str() {
+            "CHANNEL" => {
+                let count = chat.participants_count.max(chat.participants.len() as i32);
+                if count > 0 {
+                    format!("канал · {count} подп.")
+                } else {
+                    "канал".to_owned()
+                }
+            }
+            "CHAT" => {
+                let count = chat.participants_count.max(chat.participants.len() as i32);
+                if count > 0 {
+                    format!("{count} уч.")
+                } else {
+                    "группа".to_owned()
+                }
+            }
+            "DIALOG" => {
+                if chat.is_service_chat() {
+                    "служебный".to_owned()
+                } else if let Some(pid) = chat.dialog_partner_id(self.my_id) {
+                    if self.contacts.get(&pid).map(Contact::is_bot).unwrap_or(false) {
+                        "бот".to_owned()
+                    } else {
+                        "диалог".to_owned()
+                    }
+                } else {
+                    "диалог".to_owned()
+                }
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// Format active typing indicator string for a chat, if anyone is typing.
+    pub fn typing_label(&self, chat_id: i64, now: Instant) -> Option<String> {
+        let entries = self.typing.get(&chat_id)?;
+        let names: Vec<String> = entries
+            .iter()
+            .filter(|e| e.expires_at > now)
+            .map(|e| self.contact_name(e.user_id))
+            .collect();
+        match names.len() {
+            0 => None,
+            1 => Some(format!("печатает {}...", names[0])),
+            2 => Some(format!("печатают {} и {}...", names[0], names[1])),
+            n => Some(format!("печатают {} и ещё {}...", names[0], n - 1)),
+        }
+    }
+
+    /// True if an outgoing message has been read by the dialog partner.
+    pub fn is_message_read(&self, chat_id: i64, cm: &CachedMessage) -> bool {
+        if cm.status != SendStatus::Sent || !cm.is_outgoing(self.my_id) {
+            return false;
+        }
+        let Some(chat) = self.chats.get(&chat_id) else {
+            return false;
+        };
+        if chat.is_saved_messages(self.my_id) {
+            return true;
+        }
+        if let Some(partner_id) = chat.dialog_partner_id(self.my_id) {
+            return chat
+                .participants
+                .get(&partner_id)
+                .map(|&mark| mark >= cm.msg.time)
+                .unwrap_or(false);
+        }
+        chat.participants
+            .iter()
+            .any(|(&uid, &mark)| uid != self.my_id && mark >= cm.msg.time)
+    }
+
+    /// Oldest confirmed message timestamp in a chat (for loading older history).
+    pub fn oldest_message_time(&self, chat_id: i64) -> Option<i64> {
+        self.messages
+            .get(&chat_id)?
+            .iter()
+            .filter(|m| m.msg.id != 0 && m.msg.time > 0)
+            .map(|m| m.msg.time)
+            .min()
+    }
+
+    /// Latest confirmed message in a chat (for manual `CHAT_MARK`).
+    pub fn latest_confirmed_message(&self, chat_id: i64) -> Option<&Message> {
+        if let Some(msg) = self
+            .messages
+            .get(&chat_id)
+            .and_then(|list| list.iter().rev().find(|m| m.msg.id != 0))
+            .map(|m| &m.msg)
+        {
+            return Some(msg);
+        }
+        self.chats
+            .get(&chat_id)
+            .and_then(|c| c.last_message.as_ref())
+    }
+
+    /// Resolve `userId` to pass when sending to `chat_id` (needed for Saved Messages when `chat_id == 0`).
+    pub fn send_target_user_id(&self, chat_id: i64) -> Option<i64> {
+        if chat_id == 0 && self.my_id != 0 {
+            Some(self.my_id)
+        } else {
+            None
+        }
+    }
+}
+
+fn sort_messages(list: &mut [CachedMessage]) {
+    list.sort_by(|a, b| {
+        a.msg
+            .time
+            .cmp(&b.msg.time)
+            .then_with(|| a.msg.id.cmp(&b.msg.id))
+            .then_with(|| a.msg.cid.cmp(&b.msg.cid))
+    });
+}

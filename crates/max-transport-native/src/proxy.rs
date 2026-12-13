@@ -1,0 +1,527 @@
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tracing::debug;
+
+use crate::tls::{Endpoint, TransportError};
+
+/// Outbound proxy configuration for tunneling `TcpTlsTransport` connections.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ProxyConfig {
+    Socks5 {
+        addr: String,
+        username: Option<String>,
+        password: Option<String>,
+    },
+    HttpConnect {
+        addr: String,
+        username: Option<String>,
+        password: Option<String>,
+    },
+}
+
+impl fmt::Debug for ProxyConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Socks5 {
+                addr,
+                username,
+                password,
+            } => f
+                .debug_struct("Socks5")
+                .field("addr", addr)
+                .field("username", username)
+                .field("password", &password.as_ref().map(|_| "[REDACTED]"))
+                .finish(),
+            Self::HttpConnect {
+                addr,
+                username,
+                password,
+            } => f
+                .debug_struct("HttpConnect")
+                .field("addr", addr)
+                .field("username", username)
+                .field("password", &password.as_ref().map(|_| "[REDACTED]"))
+                .finish(),
+        }
+    }
+}
+
+impl ProxyConfig {
+    pub fn socks5(addr: impl Into<String>) -> Self {
+        Self::Socks5 {
+            addr: addr.into(),
+            username: None,
+            password: None,
+        }
+    }
+
+    pub fn http_connect(addr: impl Into<String>) -> Self {
+        Self::HttpConnect {
+            addr: addr.into(),
+            username: None,
+            password: None,
+        }
+    }
+
+    /// Parse a proxy URL (`socks5://[user:pass@]host[:port]` or `http://[user:pass@]host[:port]`).
+    pub fn from_url(raw: &str) -> Result<Self, TransportError> {
+        let trimmed = raw.trim();
+        let (is_socks5, rest, default_port) = if let Some(r) = trimmed.strip_prefix("socks5://") {
+            (true, r, 1080u16)
+        } else if let Some(r) = trimmed.strip_prefix("socks5h://") {
+            (true, r, 1080u16)
+        } else if let Some(r) = trimmed.strip_prefix("http://") {
+            (false, r, 8080u16)
+        } else {
+            return Err(TransportError::Proxy(format!(
+                "unsupported proxy URL scheme in '{trimmed}' (expected socks5:// or http://)"
+            )));
+        };
+
+        let authority = rest.split('/').next().unwrap_or(rest);
+        let (userinfo, hostport) = match authority.rsplit_once('@') {
+            Some((u, h)) => (Some(u), h),
+            None => (None, authority),
+        };
+
+        let (username, password) = match userinfo {
+            Some(ui) if !ui.is_empty() => match ui.split_once(':') {
+                Some((u, p)) => (Some(u.to_owned()), Some(p.to_owned())),
+                None => (Some(ui.to_owned()), None),
+            },
+            _ => (None, None),
+        };
+
+        let addr = normalize_host_port(hostport, default_port)?;
+        if is_socks5 {
+            Ok(Self::Socks5 {
+                addr,
+                username,
+                password,
+            })
+        } else {
+            Ok(Self::HttpConnect {
+                addr,
+                username,
+                password,
+            })
+        }
+    }
+
+    pub fn addr(&self) -> &str {
+        match self {
+            Self::Socks5 { addr, .. } | Self::HttpConnect { addr, .. } => addr,
+        }
+    }
+}
+
+fn normalize_host_port(hostport: &str, default_port: u16) -> Result<String, TransportError> {
+    if hostport.is_empty() {
+        return Err(TransportError::Proxy("proxy host is empty".to_owned()));
+    }
+    if hostport.starts_with('[') {
+        if hostport.parse::<SocketAddr>().is_ok() {
+            return Ok(hostport.to_owned());
+        }
+        if let Some(stripped) = hostport.strip_suffix(']') {
+            return Ok(format!("{stripped}]:{default_port}"));
+        }
+        return Err(TransportError::Proxy(format!(
+            "invalid IPv6 proxy address '{hostport}'"
+        )));
+    }
+    if hostport.contains(':') {
+        Ok(hostport.to_owned())
+    } else {
+        Ok(format!("{hostport}:{default_port}"))
+    }
+}
+
+/// Establish a TCP connection to `endpoint` tunneled through `proxy`.
+pub async fn connect_tcp_through_proxy(
+    endpoint: &Endpoint,
+    proxy: &ProxyConfig,
+) -> Result<TcpStream, TransportError> {
+    let fut = async {
+        debug!(proxy = ?proxy, target_host = %endpoint.host, target_port = endpoint.port, "connecting via proxy");
+        let mut stream = TcpStream::connect(proxy.addr()).await?;
+        stream.set_nodelay(true)?;
+        match proxy {
+            ProxyConfig::Socks5 {
+                username, password, ..
+            } => {
+                socks5_handshake(
+                    &mut stream,
+                    &endpoint.host,
+                    endpoint.port,
+                    username.as_deref(),
+                    password.as_deref(),
+                )
+                .await?;
+            }
+            ProxyConfig::HttpConnect {
+                username, password, ..
+            } => {
+                http_connect_handshake(
+                    &mut stream,
+                    &endpoint.host,
+                    endpoint.port,
+                    username.as_deref(),
+                    password.as_deref(),
+                )
+                .await?;
+            }
+        }
+        Ok::<TcpStream, TransportError>(stream)
+    };
+
+    tokio::time::timeout(endpoint.connect_timeout, fut)
+        .await
+        .map_err(|_| TransportError::Timeout(endpoint.connect_timeout))?
+}
+
+async fn socks5_handshake(
+    stream: &mut TcpStream,
+    host: &str,
+    port: u16,
+    username: Option<&str>,
+    password: Option<&str>,
+) -> Result<(), TransportError> {
+    let has_auth = username.is_some();
+    if has_auth {
+        stream.write_all(&[0x05, 0x02, 0x00, 0x02]).await?;
+    } else {
+        stream.write_all(&[0x05, 0x01, 0x00]).await?;
+    }
+    stream.flush().await?;
+
+    let mut method_reply = [0u8; 2];
+    stream.read_exact(&mut method_reply).await?;
+    if method_reply[0] != 0x05 {
+        return Err(TransportError::Proxy(format!(
+            "unexpected SOCKS version {}",
+            method_reply[0]
+        )));
+    }
+    match method_reply[1] {
+        0x00 => {}
+        0x02 => {
+            let user = username.unwrap_or("");
+            let pass = password.unwrap_or("");
+            if user.len() > 255 || pass.len() > 255 {
+                return Err(TransportError::Proxy(
+                    "SOCKS5 credentials exceed 255 bytes".to_owned(),
+                ));
+            }
+            let mut auth_req = Vec::with_capacity(3 + user.len() + pass.len());
+            auth_req.push(0x01);
+            auth_req.push(user.len() as u8);
+            auth_req.extend_from_slice(user.as_bytes());
+            auth_req.push(pass.len() as u8);
+            auth_req.extend_from_slice(pass.as_bytes());
+            stream.write_all(&auth_req).await?;
+            stream.flush().await?;
+
+            let mut auth_reply = [0u8; 2];
+            stream.read_exact(&mut auth_reply).await?;
+            if auth_reply[1] != 0x00 {
+                return Err(TransportError::Proxy(
+                    "SOCKS5 username/password authentication rejected".to_owned(),
+                ));
+            }
+        }
+        0xFF => {
+            return Err(TransportError::Proxy(
+                "SOCKS5 server rejected all offered authentication methods".to_owned(),
+            ));
+        }
+        other => {
+            return Err(TransportError::Proxy(format!(
+                "unsupported SOCKS5 authentication method {other:#x}"
+            )));
+        }
+    }
+
+    let mut req = Vec::with_capacity(7 + host.len());
+    req.extend_from_slice(&[0x05, 0x01, 0x00]);
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        match ip {
+            IpAddr::V4(v4) => {
+                req.push(0x01);
+                req.extend_from_slice(&v4.octets());
+            }
+            IpAddr::V6(v6) => {
+                req.push(0x04);
+                req.extend_from_slice(&v6.octets());
+            }
+        }
+    } else {
+        if host.len() > 255 {
+            return Err(TransportError::Proxy(
+                "target hostname exceeds 255 bytes for SOCKS5".to_owned(),
+            ));
+        }
+        req.push(0x03);
+        req.push(host.len() as u8);
+        req.extend_from_slice(host.as_bytes());
+    }
+    req.extend_from_slice(&port.to_be_bytes());
+
+    stream.write_all(&req).await?;
+    stream.flush().await?;
+
+    let mut hdr = [0u8; 4];
+    stream.read_exact(&mut hdr).await?;
+    if hdr[0] != 0x05 {
+        return Err(TransportError::Proxy(format!(
+            "unexpected SOCKS5 reply version {}",
+            hdr[0]
+        )));
+    }
+    if hdr[1] != 0x00 {
+        return Err(TransportError::Proxy(format!(
+            "SOCKS5 CONNECT failed with code {:#x}",
+            hdr[1]
+        )));
+    }
+
+    let addr_len = match hdr[3] {
+        0x01 => 4usize,
+        0x04 => 16usize,
+        0x03 => {
+            let mut len_buf = [0u8; 1];
+            stream.read_exact(&mut len_buf).await?;
+            len_buf[0] as usize
+        }
+        atyp => {
+            return Err(TransportError::Proxy(format!(
+                "unknown SOCKS5 bound address type {atyp:#x}"
+            )));
+        }
+    };
+    let mut discard = vec![0u8; addr_len + 2];
+    stream.read_exact(&mut discard).await?;
+    Ok(())
+}
+
+async fn http_connect_handshake(
+    stream: &mut TcpStream,
+    host: &str,
+    port: u16,
+    username: Option<&str>,
+    password: Option<&str>,
+) -> Result<(), TransportError> {
+    let target = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+
+    let mut req = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
+    if let Some(user) = username {
+        let creds = format!("{user}:{}", password.unwrap_or(""));
+        let encoded = encode_base64(creds.as_bytes());
+        req.push_str(&format!("Proxy-Authorization: Basic {encoded}\r\n"));
+    }
+    req.push_str("\r\n");
+
+    stream.write_all(req.as_bytes()).await?;
+    stream.flush().await?;
+
+    // Read byte-by-byte until `\r\n\r\n` so we never over-read subsequent TLS bytes.
+    let mut buf = Vec::with_capacity(256);
+    let mut b = [0u8; 1];
+    loop {
+        stream.read_exact(&mut b).await?;
+        buf.push(b[0]);
+        if buf.ends_with(b"\r\n\r\n") {
+            break;
+        }
+        if buf.len() >= 8192 {
+            return Err(TransportError::Proxy(
+                "HTTP CONNECT response header exceeded 8 KiB".to_owned(),
+            ));
+        }
+    }
+
+    let header_str = String::from_utf8_lossy(&buf);
+    let status_line = header_str.lines().next().unwrap_or("");
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse::<u16>().ok())
+        .ok_or_else(|| {
+            TransportError::Proxy(format!("malformed HTTP CONNECT response: '{status_line}'"))
+        })?;
+    if !(200..300).contains(&code) {
+        return Err(TransportError::Proxy(format!(
+            "HTTP CONNECT rejected with status {code}: '{status_line}'"
+        )));
+    }
+    Ok(())
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn proxy_url_parsing_and_debug_redaction() {
+        let p = ProxyConfig::from_url("socks5://alice:secret123@127.0.0.1:1080").unwrap();
+        assert_eq!(
+            p,
+            ProxyConfig::Socks5 {
+                addr: "127.0.0.1:1080".into(),
+                username: Some("alice".into()),
+                password: Some("secret123".into()),
+            }
+        );
+        let dbg = format!("{p:?}");
+        assert!(!dbg.contains("secret123"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        let h = ProxyConfig::from_url("http://proxy.local").unwrap();
+        assert_eq!(
+            h,
+            ProxyConfig::HttpConnect {
+                addr: "proxy.local:8080".into(),
+                username: None,
+                password: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn socks5_handshake_with_auth_succeeds_over_local_tcp_mock() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut greet = [0u8; 4];
+            sock.read_exact(&mut greet).await.unwrap();
+            assert_eq!(greet, [0x05, 0x02, 0x00, 0x02]);
+            sock.write_all(&[0x05, 0x02]).await.unwrap();
+
+            // Username/password subnegotiation
+            let mut hdr = [0u8; 2];
+            sock.read_exact(&mut hdr).await.unwrap();
+            assert_eq!(hdr[0], 0x01);
+            let mut ubuf = vec![0u8; hdr[1] as usize];
+            sock.read_exact(&mut ubuf).await.unwrap();
+            assert_eq!(ubuf, b"user1");
+            let mut plen = [0u8; 1];
+            sock.read_exact(&mut plen).await.unwrap();
+            let mut pbuf = vec![0u8; plen[0] as usize];
+            sock.read_exact(&mut pbuf).await.unwrap();
+            assert_eq!(pbuf, b"pass1");
+            sock.write_all(&[0x01, 0x00]).await.unwrap();
+
+            // CONNECT request
+            let mut chdr = [0u8; 4];
+            sock.read_exact(&mut chdr).await.unwrap();
+            assert_eq!(chdr[0..3], [0x05, 0x01, 0x00]);
+            assert_eq!(chdr[3], 0x03);
+            let mut dlen = [0u8; 1];
+            sock.read_exact(&mut dlen).await.unwrap();
+            let mut domain = vec![0u8; dlen[0] as usize + 2];
+            sock.read_exact(&mut domain).await.unwrap();
+            assert_eq!(&domain[..dlen[0] as usize], b"api2.oneme.ru");
+            assert_eq!(u16::from_be_bytes([domain[dlen[0] as usize], domain[dlen[0] as usize + 1]]), 443);
+
+            sock.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                .await
+                .unwrap();
+
+            // Echo one byte through tunnel
+            let mut ping = [0u8; 4];
+            sock.read_exact(&mut ping).await.unwrap();
+            assert_eq!(&ping, b"PING");
+            sock.write_all(b"PONG").await.unwrap();
+        });
+
+        let endpoint = Endpoint::default();
+        let proxy = ProxyConfig::Socks5 {
+            addr: addr.to_string(),
+            username: Some("user1".into()),
+            password: Some("pass1".into()),
+        };
+        let mut stream = connect_tcp_through_proxy(&endpoint, &proxy).await.unwrap();
+        stream.write_all(b"PING").await.unwrap();
+        let mut resp = [0u8; 4];
+        stream.read_exact(&mut resp).await.unwrap();
+        assert_eq!(&resp, b"PONG");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_connect_handshake_succeeds_over_local_tcp_mock() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut b = [0u8; 1];
+            loop {
+                sock.read_exact(&mut b).await.unwrap();
+                buf.push(b[0]);
+                if buf.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let req = String::from_utf8(buf).unwrap();
+            assert!(req.starts_with("CONNECT api2.oneme.ru:443 HTTP/1.1\r\n"));
+            assert!(req.contains("Proxy-Authorization: Basic dTE6cDE=\r\n"));
+            sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+
+            let mut msg = [0u8; 3];
+            sock.read_exact(&mut msg).await.unwrap();
+            assert_eq!(&msg, b"TLS");
+            sock.write_all(b"ACK").await.unwrap();
+        });
+
+        let endpoint = Endpoint::default();
+        let proxy = ProxyConfig::HttpConnect {
+            addr: addr.to_string(),
+            username: Some("u1".into()),
+            password: Some("p1".into()),
+        };
+        let mut stream = connect_tcp_through_proxy(&endpoint, &proxy).await.unwrap();
+        stream.write_all(b"TLS").await.unwrap();
+        let mut resp = [0u8; 3];
+        stream.read_exact(&mut resp).await.unwrap();
+        assert_eq!(&resp, b"ACK");
+        server.await.unwrap();
+    }
+}

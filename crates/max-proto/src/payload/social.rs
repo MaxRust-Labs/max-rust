@@ -1,0 +1,1185 @@
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::payload::types::{
+    lenient, Chat, ChatMember, Contact, Folder, Message, MessageReactionInfo, Presence, Profile,
+    Reaction, ReactionCounter, SessionInfo,
+};
+
+pub use crate::payload::social_ext::*;
+
+// ---------------------------------------------------------------------------
+// Common
+// ---------------------------------------------------------------------------
+
+/// Empty MessagePack map `{}` used for parameterless opcodes (`SESSIONS_INFO`, `SESSIONS_CLOSE`, `LOGOUT`, `CONTACT_PRESENCE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct EmptyRequest {}
+
+// ---------------------------------------------------------------------------
+// Reactions (178, 179, 181, 155, 156)
+// ---------------------------------------------------------------------------
+
+/// Request payload for `MSG_REACTION (178)` (`hwc.java`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MsgReactionRequest {
+    #[serde(rename = "chatId")]
+    pub chat_id: i64,
+    #[serde(rename = "messageId")]
+    pub message_id: i64,
+    pub reaction: Reaction,
+    #[serde(rename = "postId", default, skip_serializing_if = "Option::is_none")]
+    pub post_id: Option<i64>,
+}
+
+impl MsgReactionRequest {
+    pub fn emoji(chat_id: i64, message_id: i64, emoji: impl Into<String>) -> Self {
+        Self {
+            chat_id,
+            message_id,
+            reaction: Reaction::emoji(emoji),
+            post_id: None,
+        }
+    }
+}
+
+/// Request payload for `MSG_CANCEL_REACTION (179)` (`yuc.java`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MsgCancelReactionRequest {
+    #[serde(rename = "chatId")]
+    pub chat_id: i64,
+    #[serde(rename = "messageId")]
+    pub message_id: i64,
+    #[serde(rename = "postId", default, skip_serializing_if = "Option::is_none")]
+    pub post_id: Option<i64>,
+}
+
+/// Response payload for `MSG_REACTION (178)` and `MSG_CANCEL_REACTION (179)` (`eyc.java`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MsgReactionResponse {
+    #[serde(
+        rename = "reactionInfo",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reaction_info: Option<MessageReactionInfo>,
+}
+
+/// Request payload for `MSG_GET_DETAILED_REACTIONS (181)` (`by8.java`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MsgGetDetailedReactionsRequest {
+    #[serde(rename = "chatId")]
+    pub chat_id: i64,
+    #[serde(rename = "messageId")]
+    pub message_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker: Option<i64>,
+}
+
+/// Single user reaction entry inside `MsgGetDetailedReactionsResponse`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DetailedReactionEntry {
+    #[serde(
+        rename = "userId",
+        default,
+        deserialize_with = "lenient::i64_lenient"
+    )]
+    pub user_id: i64,
+    #[serde(default)]
+    pub reaction: Reaction,
+}
+
+/// Response payload for `MSG_GET_DETAILED_REACTIONS (181)`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MsgGetDetailedReactionsResponse {
+    #[serde(default, deserialize_with = "lenient::vec_skip_invalid")]
+    pub reactions: Vec<DetailedReactionEntry>,
+    #[serde(
+        default,
+        deserialize_with = "lenient::opt_i64_lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub marker: Option<i64>,
+}
+
+/// Server push payload for `NOTIF_MSG_REACTIONS_CHANGED (155)` (`ygd.java`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct NotifMsgReactionsChanged {
+    #[serde(
+        rename = "chatId",
+        default,
+        deserialize_with = "lenient::i64_lenient"
+    )]
+    pub chat_id: i64,
+    #[serde(
+        rename = "postId",
+        default,
+        deserialize_with = "lenient::opt_i64_lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub post_id: Option<i64>,
+    #[serde(
+        rename = "messageId",
+        default,
+        deserialize_with = "lenient::i64_lenient"
+    )]
+    pub message_id: i64,
+    #[serde(
+        rename = "totalCount",
+        default,
+        deserialize_with = "lenient::i32_lenient"
+    )]
+    pub total_count: i32,
+    #[serde(default, deserialize_with = "lenient::vec_skip_invalid")]
+    pub counters: Vec<ReactionCounter>,
+}
+
+/// Server push payload for `NOTIF_MSG_YOU_REACTED (156)` (`ahd.java`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct NotifMsgYouReacted {
+    #[serde(
+        rename = "chatId",
+        default,
+        deserialize_with = "lenient::i64_lenient"
+    )]
+    pub chat_id: i64,
+    #[serde(
+        rename = "postId",
+        default,
+        deserialize_with = "lenient::opt_i64_lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub post_id: Option<i64>,
+    #[serde(
+        rename = "messageId",
+        default,
+        deserialize_with = "lenient::i64_lenient"
+    )]
+    pub message_id: i64,
+    #[serde(
+        rename = "reactionInfo",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reaction_info: Option<MessageReactionInfo>,
+}
+
+// ---------------------------------------------------------------------------
+// Search (73, 68, 60)
+// ---------------------------------------------------------------------------
+
+/// Request payload for `MSG_SEARCH (73)` (`pwc.java`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MsgSearchRequest {
+    #[serde(rename = "chatId")]
+    pub chat_id: i64,
+    pub query: String,
+    pub count: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker: Option<i64>,
+}
+
+/// Message hit entry in `MSG_SEARCH (73)` / `CHAT_SEARCH (68)` (`rj5.c`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SearchMessageResult {
+    #[serde(
+        rename = "chatId",
+        default,
+        deserialize_with = "lenient::i64_lenient"
+    )]
+    pub chat_id: i64,
+    #[serde(default, deserialize_with = "lenient::null_default")]
+    pub message: Message,
+    #[serde(default, deserialize_with = "lenient::vec_skip_invalid")]
+    pub highlights: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback: Option<String>,
+}
+
+/// Response payload for `MSG_SEARCH (73)` (`qwc.java`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct MsgSearchResponse {
+    #[serde(default, deserialize_with = "lenient::vec_skip_invalid")]
+    pub result: Vec<SearchMessageResult>,
+    #[serde(default, deserialize_with = "lenient::i32_lenient")]
+    pub total: i32,
+    #[serde(
+        default,
+        deserialize_with = "lenient::opt_i64_lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub marker: Option<i64>,
+}
+
+/// Request payload for `CHAT_SEARCH (68)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatSearchRequest {
+    pub query: String,
+    pub count: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker: Option<String>,
+}
+
+/// Response payload for `CHAT_SEARCH (68)` (`g84.java`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ChatSearchResponse {
+    #[serde(default, deserialize_with = "lenient::vec_skip_invalid")]
+    pub result: Vec<SearchMessageResult>,
+    #[serde(default, deserialize_with = "lenient::i32_lenient")]
+    pub total: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker: Option<String>,
+}
+
+/// Request payload for `PUBLIC_SEARCH (60)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicSearchRequest {
+    pub query: String,
+    pub count: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker: Option<i64>,
+}
+
+/// Single entity hit inside `PublicSearchResponse` (`ukg.java`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct PublicSearchResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<Chat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contact: Option<Contact>,
+    #[serde(default, deserialize_with = "lenient::vec_skip_invalid")]
+    pub highlights: Vec<String>,
+}
+
+/// Response payload for `PUBLIC_SEARCH (60)` (`ukg.java`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct PublicSearchResponse {
+    #[serde(default, deserialize_with = "lenient::vec_skip_invalid")]
+    pub result: Vec<PublicSearchResult>,
+    #[serde(default, deserialize_with = "lenient::i32_lenient")]
+    pub total: i32,
+    #[serde(
+        default,
+        deserialize_with = "lenient::opt_i64_lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub marker: Option<i64>,
+}
+
+// ---------------------------------------------------------------------------
+// Chats & Members (48, 59, 77, 57, 58, 55, 54, 52, 242)
+// ---------------------------------------------------------------------------
+
+/// Request payload for `CHAT_INFO (48)` (`y60.java:87`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatInfoRequest {
+    #[serde(rename = "chatIds")]
+    pub chat_ids: Vec<i64>,
+}
+
+/// Response payload for `CHAT_INFO (48)`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ChatInfoResponse {
+    #[serde(default, deserialize_with = "lenient::vec_skip_invalid")]
+    pub chats: Vec<Chat>,
+}
+
+/// Request payload for `CHAT_MEMBERS (59)` (`bl3.java:356`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMembersRequest {
+    #[serde(rename = "chatId")]
+    pub chat_id: i64,
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub member_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+}
+
+/// Response payload for `CHAT_MEMBERS (59)`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ChatMembersResponse {
+    #[serde(default, deserialize_with = "lenient::vec_skip_invalid")]
+    pub members: Vec<ChatMember>,
+    #[serde(
+        default,
+        deserialize_with = "lenient::opt_i64_lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub marker: Option<i64>,
+}
+
+/// Target entry inside `ChatMembersUpdateRequest::members` (`bl3.java:256`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberTarget {
+    #[serde(rename = "userId")]
+    pub user_id: i64,
+}
+
+/// Request payload for `CHAT_MEMBERS_UPDATE (77)` (`bl3.java:247`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMembersUpdateRequest {
+    #[serde(rename = "chatId")]
+    pub chat_id: i64,
+    pub operation: String,
+    pub members: Vec<MemberTarget>,
+    #[serde(rename = "type")]
+    pub member_type: String,
+    #[serde(
+        rename = "showHistory",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub show_history: Option<bool>,
+}
+
+impl ChatMembersUpdateRequest {
+    pub fn add(chat_id: i64, user_ids: Vec<i64>, show_history: bool) -> Self {
+        Self {
+            chat_id,
+            operation: "add".to_owned(),
+            members: user_ids
+                .into_iter()
+                .map(|user_id| MemberTarget { user_id })
+                .collect(),
+            member_type: "MEMBER".to_owned(),
+            show_history: Some(show_history),
+        }
+    }
+
+    pub fn remove(chat_id: i64, user_ids: Vec<i64>) -> Self {
+        Self {
+            chat_id,
+            operation: "remove".to_owned(),
+            members: user_ids
+                .into_iter()
+                .map(|user_id| MemberTarget { user_id })
+                .collect(),
+            member_type: "MEMBER".to_owned(),
+            show_history: None,
+        }
+    }
+}
+
+/// Response payload for `CHAT_MEMBERS_UPDATE (77)`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ChatMembersUpdateResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<Chat>,
+    #[serde(
+        rename = "notAddedContactIds",
+        default,
+        deserialize_with = "lenient::vec_i64_lenient"
+    )]
+    pub not_added_contact_ids: Vec<i64>,
+}
+
+/// Request payload for `CHAT_JOIN (57)` (`v9a.java`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatJoinRequest {
+    pub link: String,
+}
+
+/// Response payload for `CHAT_JOIN (57)`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ChatJoinResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<Chat>,
+}
+
+/// Request payload for `CHAT_LEAVE (58)` (`bl3.java:240`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatLeaveRequest {
+    #[serde(rename = "chatId")]
+    pub chat_id: i64,
+}
+
+/// Request payload for `CHAT_UPDATE (55)` (`bl3.java:376`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ChatUpdateRequest {
+    #[serde(rename = "chatId")]
+    pub chat_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<BTreeMap<String, rmpv::Value>>,
+    #[serde(
+        rename = "pinMessageId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pin_message_id: Option<i64>,
+    #[serde(rename = "notifyPin", default, skip_serializing_if = "Option::is_none")]
+    pub notify_pin: Option<bool>,
+    #[serde(
+        rename = "photoToken",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub photo_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
+}
+
+impl ChatUpdateRequest {
+    pub fn set_title(chat_id: i64, title: impl Into<String>) -> Self {
+        Self {
+            chat_id,
+            theme: Some(title.into()),
+            ..Default::default()
+        }
+    }
+
+    pub fn pin_message(chat_id: i64, message_id: i64, notify: bool) -> Self {
+        Self {
+            chat_id,
+            pin_message_id: Some(message_id),
+            notify_pin: Some(notify),
+            ..Default::default()
+        }
+    }
+}
+
+/// Response payload for `CHAT_UPDATE (55)`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ChatUpdateResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<Chat>,
+}
+
+/// Request payload for `CHAT_CLEAR (54)` (`al3.java:364`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatClearRequest {
+    #[serde(rename = "chatId")]
+    pub chat_id: i64,
+    #[serde(rename = "lastEventTime")]
+    pub last_event_time: i64,
+    #[serde(rename = "forAll")]
+    pub for_all: bool,
+}
+
+/// Request payload for `CHAT_DELETE (52)` (`al3.java:370`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatDeleteRequest {
+    #[serde(rename = "chatId")]
+    pub chat_id: i64,
+    #[serde(rename = "lastEventTime")]
+    pub last_event_time: i64,
+    #[serde(rename = "forAll")]
+    pub for_all: bool,
+}
+
+/// Request payload for `PINNED_MESSAGE_UPDATE (242)` (`hbf.java:209`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedMessageUpdateRequest {
+    #[serde(rename = "chatId")]
+    pub chat_id: i64,
+    pub action: i16,
+    #[serde(rename = "messageIds", default, skip_serializing_if = "Vec::is_empty")]
+    pub message_ids: Vec<i64>,
+    #[serde(rename = "forMe", default, skip_serializing_if = "Option::is_none")]
+    pub for_me: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<bool>,
+}
+
+// ---------------------------------------------------------------------------
+// Contacts & Presence (8 / LOGIN2, 46, 34, 36, 35, 132)
+// ---------------------------------------------------------------------------
+
+/// Request payload for `LOGIN2 (8)` (`contactsSync`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ContactsSyncRequest {
+    #[serde(rename = "contactsSync")]
+    pub contacts_sync: i64,
+}
+
+/// Response payload for `LOGIN2 (8)` (`contactsSync`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ContactsSyncResponse {
+    #[serde(default, deserialize_with = "lenient::vec_skip_invalid")]
+    pub contacts: Vec<Contact>,
+    #[serde(default, deserialize_with = "lenient::i64_map")]
+    pub presence: BTreeMap<i64, Presence>,
+    #[serde(default, deserialize_with = "lenient::i64_lenient")]
+    pub time: i64,
+}
+
+/// Request payload for `CONTACT_INFO_BY_PHONE (46)` (`uw8.java`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactInfoByPhoneRequest {
+    pub phone: String,
+}
+
+/// Response payload for `CONTACT_INFO_BY_PHONE (46)` (`bh5`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ContactInfoByPhoneResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contact: Option<Contact>,
+}
+
+/// Request payload for `CONTACT_UPDATE (34)` (`bk5.java:154`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactUpdateRequest {
+    #[serde(rename = "contactId")]
+    pub contact_id: i64,
+    pub action: String,
+    #[serde(rename = "firstName", default, skip_serializing_if = "Option::is_none")]
+    pub first_name: Option<String>,
+    #[serde(rename = "lastName", default, skip_serializing_if = "Option::is_none")]
+    pub last_name: Option<String>,
+}
+
+impl ContactUpdateRequest {
+    pub fn add(contact_id: i64, first_name: Option<String>, last_name: Option<String>) -> Self {
+        Self {
+            contact_id,
+            action: "ADD".to_owned(),
+            first_name,
+            last_name,
+        }
+    }
+
+    pub fn remove(contact_id: i64) -> Self {
+        Self {
+            contact_id,
+            action: "REMOVE".to_owned(),
+            first_name: None,
+            last_name: None,
+        }
+    }
+
+    pub fn block(contact_id: i64) -> Self {
+        Self {
+            contact_id,
+            action: "BLOCK".to_owned(),
+            first_name: None,
+            last_name: None,
+        }
+    }
+
+    pub fn unblock(contact_id: i64) -> Self {
+        Self {
+            contact_id,
+            action: "UNBLOCK".to_owned(),
+            first_name: None,
+            last_name: None,
+        }
+    }
+}
+
+/// Response payload for `CONTACT_UPDATE (34)`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ContactUpdateResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contact: Option<Contact>,
+}
+
+/// Request payload for `CONTACT_LIST (36)` (`lh5.java:32`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactListRequest {
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<i32>,
+    pub count: i32,
+}
+
+impl ContactListRequest {
+    pub fn blocked(from: Option<i32>, count: i32) -> Self {
+        Self {
+            status: "BLOCKED".to_owned(),
+            from,
+            count,
+        }
+    }
+}
+
+/// Response payload for `CONTACT_LIST (36)`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ContactListResponse {
+    #[serde(default, deserialize_with = "lenient::vec_skip_invalid")]
+    pub contacts: Vec<Contact>,
+}
+
+/// Request payload for `CONTACT_PRESENCE (35)` (`y60.java:94`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ContactPresenceRequest {
+    #[serde(
+        rename = "contactIds",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub contact_ids: Vec<i64>,
+}
+
+/// Response payload for `CONTACT_PRESENCE (35)` (`op4.java:218`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ContactPresenceResponse {
+    #[serde(default, deserialize_with = "lenient::i64_map")]
+    pub presence: BTreeMap<i64, Presence>,
+    #[serde(default, deserialize_with = "lenient::i64_lenient")]
+    pub time: i64,
+}
+
+/// Server push payload for `NOTIF_PRESENCE (132)` (`bhd.java`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct NotifPresence {
+    #[serde(
+        rename = "userId",
+        default,
+        deserialize_with = "lenient::i64_lenient"
+    )]
+    pub user_id: i64,
+    #[serde(default, deserialize_with = "lenient::null_default")]
+    pub presence: Presence,
+}
+
+// ---------------------------------------------------------------------------
+// Folders, Polls, Sessions, Profile (272, 273, 277, 304, 306, 96, 290, 16, 159)
+// ---------------------------------------------------------------------------
+
+/// Request payload for `FOLDERS_GET (272)` (`tf8.java`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FoldersGetRequest {
+    #[serde(rename = "folderSync")]
+    pub folder_sync: i64,
+}
+
+/// Response payload for `FOLDERS_GET (272)` (`op4.java:805-945`) and `FOLDERS_GET_BY_ID (273)`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FoldersGetResponse {
+    #[serde(
+        rename = "folderSync",
+        default,
+        deserialize_with = "lenient::i64_lenient"
+    )]
+    pub folder_sync: i64,
+    #[serde(default, deserialize_with = "lenient::vec_skip_invalid")]
+    pub folders: Vec<Folder>,
+    #[serde(
+        rename = "foldersOrder",
+        default,
+        deserialize_with = "lenient::vec_skip_invalid"
+    )]
+    pub folders_order: Vec<String>,
+}
+
+/// Request payload for `FOLDERS_GET_BY_ID (273)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoldersGetByIdRequest {
+    #[serde(rename = "folderIds")]
+    pub folder_ids: Vec<String>,
+}
+
+/// Server push payload for `NOTIF_FOLDERS (277)` (`x48.java:1124`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct NotifFolders {
+    #[serde(
+        rename = "folderSync",
+        default,
+        deserialize_with = "lenient::i64_lenient"
+    )]
+    pub folder_sync: i64,
+    #[serde(default, deserialize_with = "lenient::vec_skip_invalid")]
+    pub folders: Vec<Folder>,
+    #[serde(
+        rename = "foldersOrder",
+        default,
+        deserialize_with = "lenient::vec_skip_invalid"
+    )]
+    pub folders_order: Vec<String>,
+}
+
+/// Request payload for `SEND_VOTE (304)` (`yof.java`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendVoteRequest {
+    #[serde(rename = "chatId")]
+    pub chat_id: i64,
+    #[serde(rename = "pollId")]
+    pub poll_id: i64,
+    #[serde(rename = "messageId")]
+    pub message_id: i64,
+    #[serde(rename = "answersIds")]
+    pub answers_ids: Vec<i64>,
+}
+
+/// Response payload for `SEND_VOTE (304)`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SendVoteResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<Message>,
+}
+
+/// Poll identifier pair inside `GetPollUpdatesRequest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollQuery {
+    #[serde(rename = "messageId")]
+    pub message_id: i64,
+    #[serde(rename = "pollId")]
+    pub poll_id: i64,
+}
+
+/// Request payload for `GET_POLL_UPDATES (306)` (`vvc.java`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetPollUpdatesRequest {
+    #[serde(rename = "chatId")]
+    pub chat_id: i64,
+    pub polls: Vec<PollQuery>,
+}
+
+/// Response payload for `GET_POLL_UPDATES (306)`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct GetPollUpdatesResponse {
+    #[serde(default, deserialize_with = "lenient::vec_skip_invalid")]
+    pub messages: Vec<Message>,
+    #[serde(default, deserialize_with = "lenient::null_default")]
+    pub polls: Vec<rmpv::Value>,
+}
+
+/// Response payload for `SESSIONS_INFO (96)` (`gmi.java`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SessionsInfoResponse {
+    #[serde(default, deserialize_with = "lenient::vec_skip_invalid")]
+    pub sessions: Vec<SessionInfo>,
+}
+
+/// Request payload for `AUTH_QR_APPROVE (290)` (`ro0.java`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthQrApproveRequest {
+    #[serde(rename = "qrLink")]
+    pub qr_link: String,
+}
+
+/// Request payload for `PROFILE (16)` (`ck5.java:142`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ProfileUpdateRequest {
+    #[serde(rename = "firstName", default, skip_serializing_if = "Option::is_none")]
+    pub first_name: Option<String>,
+    #[serde(rename = "lastName", default, skip_serializing_if = "Option::is_none")]
+    pub last_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    #[serde(
+        rename = "photoToken",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub photo_token: Option<String>,
+    #[serde(rename = "photoId", default, skip_serializing_if = "Option::is_none")]
+    pub photo_id: Option<i64>,
+}
+
+/// Response payload for `PROFILE (16)`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ProfileUpdateResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<Profile>,
+}
+
+/// Server push payload for `NOTIF_PROFILE (159)` (`op4.g`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct NotifProfile {
+    #[serde(default, deserialize_with = "lenient::null_default")]
+    pub profile: Profile,
+}
+
+// ---------------------------------------------------------------------------
+// Media signaling (80, 87, 88, 83, 301)
+// ---------------------------------------------------------------------------
+
+/// Request payload for `PHOTO_UPLOAD (80)` (`ck5.java:95`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhotoUploadRequest {
+    pub count: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<bool>,
+}
+
+/// Response payload for `PHOTO_UPLOAD (80)`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PhotoUploadResponse {
+    #[serde(default, deserialize_with = "lenient::null_default")]
+    pub url: String,
+}
+
+/// Request payload for `FILE_UPLOAD (87)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileUploadRequest {
+    pub count: i32,
+}
+
+/// Single upload target inside `FileUploadResponse` (`h38.java`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FileUploadInfo {
+    #[serde(
+        rename = "fileId",
+        default,
+        deserialize_with = "lenient::i64_lenient"
+    )]
+    pub file_id: i64,
+    #[serde(default, deserialize_with = "lenient::null_default")]
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
+/// Response payload for `FILE_UPLOAD (87)` (`h38.java`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FileUploadResponse {
+    #[serde(default, deserialize_with = "lenient::vec_skip_invalid")]
+    pub info: Vec<FileUploadInfo>,
+}
+
+/// Request payload for `FILE_DOWNLOAD (88)` (`ck5.java:170`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDownloadRequest {
+    #[serde(rename = "fileId")]
+    pub file_id: i64,
+    #[serde(rename = "chatId")]
+    pub chat_id: i64,
+    #[serde(rename = "messageId")]
+    pub message_id: i64,
+    #[serde(rename = "postId", default, skip_serializing_if = "Option::is_none")]
+    pub post_id: Option<i64>,
+}
+
+/// Response payload for `FILE_DOWNLOAD (88)`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FileDownloadResponse {
+    #[serde(default, deserialize_with = "lenient::null_default")]
+    pub url: String,
+    #[serde(rename = "unsafe", default, skip_serializing_if = "Option::is_none")]
+    pub is_unsafe: Option<bool>,
+}
+
+/// Request payload for `VIDEO_PLAY (83)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoPlayRequest {
+    #[serde(rename = "videoId")]
+    pub video_id: i64,
+    #[serde(rename = "chatId", default, skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<i64>,
+    #[serde(rename = "messageId", default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
+/// Response payload for `VIDEO_PLAY (83)` (`tfm.java`).
+/// Server returns quality keys (`"MP4_720"`, `"HLS"`, etc.) as top-level string fields
+/// alongside `live`, `startTime`, and `failoverHosts`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+pub struct VideoPlayResponse {
+    pub urls: BTreeMap<String, String>,
+    pub live: bool,
+    #[serde(rename = "startTime")]
+    pub start_time: i64,
+    #[serde(rename = "failoverHosts")]
+    pub failover_hosts: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for VideoPlayResponse {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct VideoPlayVisitor;
+
+        impl<'de> Visitor<'de> for VideoPlayVisitor {
+            type Value = VideoPlayResponse;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a VIDEO_PLAY response map")
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(VideoPlayResponse::default())
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(VideoPlayResponse::default())
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut out = VideoPlayResponse::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "live" => {
+                            out.live = map.next_value::<Option<bool>>()?.unwrap_or(false);
+                        }
+                        "startTime" => {
+                            let val = map.next_value::<rmpv::Value>()?;
+                            if let Some(n) = lenient::value_to_i64(&val) {
+                                out.start_time = n;
+                            }
+                        }
+                        "failoverHosts" | "FAILOVER_HOSTS" => {
+                            if let Ok(Some(h)) = map.next_value::<Option<Vec<String>>>() {
+                                out.failover_hosts = h;
+                            }
+                        }
+                        "urls" => {
+                            if let Ok(nested) = map.next_value::<BTreeMap<String, String>>() {
+                                out.urls.extend(nested);
+                            }
+                        }
+                        other => {
+                            let val = map.next_value::<rmpv::Value>()?;
+                            if let Some(url) = val.as_str() {
+                                if !url.is_empty() {
+                                    out.urls.insert(other.to_owned(), url.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_any(VideoPlayVisitor)
+    }
+}
+
+/// Request payload for `AUDIO_PLAY (301)` (`ci0.java:337`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioPlayRequest {
+    #[serde(rename = "audioId")]
+    pub audio_id: i64,
+    #[serde(rename = "chatId", default, skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<i64>,
+    #[serde(rename = "messageId", default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
+/// Response payload for `AUDIO_PLAY (301)`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AudioPlayResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Opcode, Packet, PacketCmd};
+
+    #[test]
+    fn social_requests_roundtrip_msgpack() {
+        let react = MsgReactionRequest::emoji(100, 555, "👍");
+        let pkt =
+            Packet::from_msgpack(PacketCmd::RequestOrNotif, 1, Opcode::MsgReaction, &react)
+                .unwrap();
+        let decoded: MsgReactionRequest = pkt.decode_msgpack().unwrap();
+        assert_eq!(decoded, react);
+
+        let search = MsgSearchRequest {
+            chat_id: 0,
+            query: "ping".into(),
+            count: 20,
+            marker: None,
+        };
+        let pkt =
+            Packet::from_msgpack(PacketCmd::RequestOrNotif, 2, Opcode::MsgSearch, &search)
+                .unwrap();
+        assert_eq!(pkt.decode_msgpack::<MsgSearchRequest>().unwrap(), search);
+
+        let members = ChatMembersUpdateRequest::add(777, vec![10, 20], true);
+        let pkt = Packet::from_msgpack(
+            PacketCmd::RequestOrNotif,
+            3,
+            Opcode::ChatMembersUpdate,
+            &members,
+        )
+        .unwrap();
+        assert_eq!(
+            pkt.decode_msgpack::<ChatMembersUpdateRequest>().unwrap(),
+            members
+        );
+
+        let vote = SendVoteRequest {
+            chat_id: 10,
+            poll_id: 20,
+            message_id: 30,
+            answers_ids: vec![1, 2],
+        };
+        let pkt =
+            Packet::from_msgpack(PacketCmd::RequestOrNotif, 4, Opcode::SendVote, &vote).unwrap();
+        assert_eq!(pkt.decode_msgpack::<SendVoteRequest>().unwrap(), vote);
+
+        let qr = AuthQrApproveRequest {
+            qr_link: "https://max.ru/qr/abc".into(),
+        };
+        let pkt =
+            Packet::from_msgpack(PacketCmd::RequestOrNotif, 5, Opcode::AuthQrApprove, &qr)
+                .unwrap();
+        assert_eq!(pkt.decode_msgpack::<AuthQrApproveRequest>().unwrap(), qr);
+    }
+
+    #[test]
+    fn social_responses_and_notifications_decode_leniently() {
+        // SESSIONS_INFO (96)
+        let sess_raw = rmpv::Value::Map(vec![(
+            rmpv::Value::String("sessions".into()),
+            rmpv::Value::Array(vec![rmpv::Value::Map(vec![
+                (
+                    rmpv::Value::String("client".into()),
+                    rmpv::Value::String("MAX Android 26.44.0".into()),
+                ),
+                (
+                    rmpv::Value::String("info".into()),
+                    rmpv::Value::String("Google Pixel 8".into()),
+                ),
+                (
+                    rmpv::Value::String("location".into()),
+                    rmpv::Value::String("Moscow, Russia".into()),
+                ),
+                (
+                    rmpv::Value::String("time".into()),
+                    rmpv::Value::Integer(1_710_000_000_000i64.into()),
+                ),
+                (
+                    rmpv::Value::String("current".into()),
+                    rmpv::Value::Boolean(true),
+                ),
+            ])]),
+        )]);
+        let pkt = Packet::new(
+            PacketCmd::ResponseOk,
+            1,
+            Opcode::SessionsInfo,
+            rmp_serde::to_vec(&sess_raw).unwrap(),
+        );
+        let sess_resp: SessionsInfoResponse = pkt.decode_msgpack().unwrap();
+        assert_eq!(sess_resp.sessions.len(), 1);
+        assert!(sess_resp.sessions[0].current);
+
+        // FOLDERS_GET (272) with numeric & string folder fields
+        let folders_raw = rmpv::Value::Map(vec![
+            (
+                rmpv::Value::String("folderSync".into()),
+                rmpv::Value::Integer(42.into()),
+            ),
+            (
+                rmpv::Value::String("foldersOrder".into()),
+                rmpv::Value::Array(vec![rmpv::Value::String("f1".into())]),
+            ),
+            (
+                rmpv::Value::String("folders".into()),
+                rmpv::Value::Array(vec![rmpv::Value::Map(vec![
+                    (
+                        rmpv::Value::String("id".into()),
+                        rmpv::Value::String("f1".into()),
+                    ),
+                    (
+                        rmpv::Value::String("title".into()),
+                        rmpv::Value::String("Работа".into()),
+                    ),
+                    (
+                        rmpv::Value::String("include".into()),
+                        rmpv::Value::Array(vec![rmpv::Value::Integer(100.into())]),
+                    ),
+                    (
+                        rmpv::Value::String("filters".into()),
+                        rmpv::Value::Array(vec![rmpv::Value::Integer(1.into())]),
+                    ),
+                ])]),
+            ),
+        ]);
+        let pkt = Packet::new(
+            PacketCmd::ResponseOk,
+            2,
+            Opcode::FoldersGet,
+            rmp_serde::to_vec(&folders_raw).unwrap(),
+        );
+        let folders_resp: FoldersGetResponse = pkt.decode_msgpack().unwrap();
+        assert_eq!(folders_resp.folder_sync, 42);
+        assert_eq!(folders_resp.folders[0].title, "Работа");
+        assert_eq!(folders_resp.folders_order, vec!["f1"]);
+
+        // VIDEO_PLAY (83) flattened top-level stream URLs + failoverHosts
+        let video_raw = rmpv::Value::Map(vec![
+            (
+                rmpv::Value::String("MP4_720".into()),
+                rmpv::Value::String("https://cdn.example/720.mp4".into()),
+            ),
+            (
+                rmpv::Value::String("HLS".into()),
+                rmpv::Value::String("https://cdn.example/master.m3u8".into()),
+            ),
+            (
+                rmpv::Value::String("live".into()),
+                rmpv::Value::Boolean(false),
+            ),
+            (
+                rmpv::Value::String("startTime".into()),
+                rmpv::Value::Integer(0.into()),
+            ),
+            (
+                rmpv::Value::String("failoverHosts".into()),
+                rmpv::Value::Array(vec![rmpv::Value::String("cdn2.example".into())]),
+            ),
+        ]);
+        let pkt = Packet::new(
+            PacketCmd::ResponseOk,
+            3,
+            Opcode::VideoPlay,
+            rmp_serde::to_vec(&video_raw).unwrap(),
+        );
+        let video_resp: VideoPlayResponse = pkt.decode_msgpack().unwrap();
+        assert_eq!(
+            video_resp.urls.get("MP4_720").map(String::as_str),
+            Some("https://cdn.example/720.mp4")
+        );
+        assert_eq!(video_resp.failover_hosts, vec!["cdn2.example"]);
+
+        // CONTACT_PRESENCE (35) with integer map keys
+        let pres_raw = rmpv::Value::Map(vec![
+            (
+                rmpv::Value::String("time".into()),
+                rmpv::Value::Integer(1_710_000_000_000i64.into()),
+            ),
+            (
+                rmpv::Value::String("presence".into()),
+                rmpv::Value::Map(vec![(
+                    rmpv::Value::Integer(20.into()),
+                    rmpv::Value::Map(vec![
+                        (
+                            rmpv::Value::String("seen".into()),
+                            rmpv::Value::Integer(1_710_000_000i64.into()),
+                        ),
+                        (
+                            rmpv::Value::String("status".into()),
+                            rmpv::Value::Integer(1.into()),
+                        ),
+                    ]),
+                )]),
+            ),
+        ]);
+        let pkt = Packet::new(
+            PacketCmd::ResponseOk,
+            4,
+            Opcode::ContactPresence,
+            rmp_serde::to_vec(&pres_raw).unwrap(),
+        );
+        let pres_resp: ContactPresenceResponse = pkt.decode_msgpack().unwrap();
+        assert_eq!(pres_resp.presence.get(&20).unwrap().status, Some(1));
+    }
+}

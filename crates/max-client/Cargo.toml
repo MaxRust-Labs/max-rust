@@ -1,0 +1,38 @@
+[package]
+name = "max-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["json-store"]
+json-store = []
+media = ["dep:reqwest"]
+media-encode = []
+proxy = []
+sqlite = ["dep:sqlx"]
+webrtc = ["dep:webrtc", "dep:async-trait"]
+e2ee = ["dep:x25519-dalek", "dep:chacha20poly1305", "dep:hkdf", "dep:sha2", "dep:rand_core"]
+
+[dependencies]
+async-trait = { version = "0.1", optional = true }
+chacha20poly1305 = { version = "0.10", optional = true }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+hkdf = { version = "0.12", optional = true }
+max-core = { path = "../max-core" }
+max-integrity = { path = "../max-integrity" }
+max-proto = { path = "../max-proto" }
+max-transport-native = { path = "../max-transport-native" }
+rand_core = { version = "0.6", features = ["getrandom"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "multipart"], optional = true }
+rmp-serde.workspace = true
+rmpv.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = { workspace = true, optional = true }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"], optional = true }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+webrtc = { version = "0.21", default-features = false, features = ["runtime-tokio", "crypto-ring"], optional = true }
+x25519-dalek = { version = "2", features = ["static_secrets", "getrandom"], optional = true }

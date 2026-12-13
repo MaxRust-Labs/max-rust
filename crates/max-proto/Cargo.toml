@@ -1,0 +1,14 @@
+[package]
+name = "max-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+lz4_flex.workspace = true
+rmp-serde.workspace = true
+rmpv.workspace = true
+ruzstd.workspace = true
+serde.workspace = true
+thiserror.workspace = true

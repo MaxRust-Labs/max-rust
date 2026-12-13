@@ -1,0 +1,13 @@
+[package]
+name = "max-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+max-integrity = { path = "../max-integrity", default-features = false }
+max-proto = { path = "../max-proto" }
+rmpv.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

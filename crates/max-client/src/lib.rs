@@ -1,0 +1,47 @@
+pub mod api;
+pub mod cache;
+pub mod config;
+#[cfg(feature = "e2ee")]
+pub mod e2ee;
+pub mod error;
+pub mod runtime;
+pub mod store;
+pub mod transport;
+pub mod update;
+
+pub use api::auth::{AuthApi, AuthOutcome};
+pub use api::calls::{CallMediaEngine, CallsApi};
+pub use api::chats::ChatsApi;
+pub use api::contacts::ContactsApi;
+pub use api::folders::FoldersApi;
+pub use api::media::{compute_thumbhash_preview, compute_wave, MediaApi};
+pub use api::messages::{MessagesApi, SendMessageBuilder};
+pub use api::polls::PollsApi;
+pub use api::sessions::SessionsApi;
+pub use api::stickers::{decode_lottie_bytes, StickersApi};
+pub use api::stories::StoriesApi;
+pub use api::MaxClient;
+pub use cache::{CachedMessage, ClientCache, ClientCacheSnapshot, SendStatus, TypingEntry};
+pub use config::{ClientConfig, MaxClientBuilder};
+pub use error::ClientError;
+pub use store::{MemoryStore, SessionRecord, SessionStore, StoreError};
+pub use transport::{BoxedTransport, NativeTlsConnector, TransportConnector};
+pub use update::{ConnectionState, Update};
+
+#[cfg(feature = "json-store")]
+pub use store::JsonFileStore;
+#[cfg(feature = "sqlite")]
+pub use store::{FtsSearchHit, MessageEditEntry, OutboxItem, SqliteStore};
+#[cfg(feature = "proxy")]
+pub use max_transport_native::ProxyConfig;
+#[cfg(feature = "media-encode")]
+pub use api::media::{
+    encode_video_circle_mp4, encode_voice_opus, EncodedVideoCircle, EncodedVoice,
+};
+#[cfg(feature = "webrtc")]
+pub use api::calls::webrtc_engine::WebRtcCallSession;
+#[cfg(feature = "e2ee")]
+pub use e2ee::{E2eeEnvelope, E2eeManager};
+
+pub use max_core::{self, AuthCheckpoint, IntegrityBaseline};
+pub use max_proto::{self, payload::DevicePreset, payload::OutgoingAttach, Opcode};

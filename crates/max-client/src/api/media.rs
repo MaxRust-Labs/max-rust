@@ -1,0 +1,651 @@
+use max_proto::payload::{
+    AudioPlayRequest, AudioPlayResponse, FileDownloadRequest, FileDownloadResponse,
+    FileUploadRequest, FileUploadResponse, PhotoUploadRequest, PhotoUploadResponse,
+    VideoPlayRequest, VideoPlayResponse, VideoUploadRequest, VideoUploadResponse,
+};
+#[cfg(feature = "media")]
+use max_proto::payload::{MsgSendResponse, OutgoingAttach};
+use max_proto::Opcode;
+
+#[cfg(feature = "media")]
+use crate::api::messages::SendMessageBuilder;
+use crate::error::ClientError;
+use crate::MaxClient;
+
+#[cfg(feature = "media-encode")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedVoice {
+    pub bytes: Vec<u8>,
+    pub duration_ms: i64,
+    pub wave: Vec<u8>,
+}
+
+#[cfg(feature = "media-encode")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedVideoCircle {
+    pub bytes: Vec<u8>,
+    pub duration_ms: i64,
+    pub wave: Vec<u8>,
+    pub thumbhash: Vec<u8>,
+}
+
+/// Compute a normalized 0..=255 waveform (`wave`) across `bars` buckets from 16-bit PCM samples.
+pub fn compute_wave(pcm_samples: &[i16], bars: usize) -> Vec<u8> {
+    let target_bars = bars.clamp(1, 128);
+    if pcm_samples.is_empty() {
+        return vec![0u8; target_bars];
+    }
+    let chunk_size = pcm_samples.len().div_ceil(target_bars).max(1);
+    let mut peaks: Vec<u32> = pcm_samples
+        .chunks(chunk_size)
+        .take(target_bars)
+        .map(|chunk| {
+            chunk
+                .iter()
+                .map(|&s| s.unsigned_abs() as u32)
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    while peaks.len() < target_bars {
+        peaks.push(0);
+    }
+    let max_peak = peaks.iter().copied().max().unwrap_or(0).max(1);
+    peaks
+        .into_iter()
+        .map(|p| ((p * 255) / max_peak).min(255) as u8)
+        .collect()
+}
+
+/// Compute a compact 8-byte preview thumbhash descriptor from an RGBA pixel buffer.
+pub fn compute_thumbhash_preview(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    if rgba.len() < 4 || width == 0 || height == 0 {
+        return vec![0u8; 5];
+    }
+    let mut sum_r = 0u64;
+    let mut sum_g = 0u64;
+    let mut sum_b = 0u64;
+    let mut count = 0u64;
+    for px in rgba.as_chunks::<4>().0 {
+        sum_r += px[0] as u64;
+        sum_g += px[1] as u64;
+        sum_b += px[2] as u64;
+        count += 1;
+    }
+    let avg_r = (sum_r / count.max(1)) as u8;
+    let avg_g = (sum_g / count.max(1)) as u8;
+    let avg_b = (sum_b / count.max(1)) as u8;
+    let luma = ((avg_r as u16 * 77 + avg_g as u16 * 150 + avg_b as u16 * 29) >> 8) as u8;
+    let aspect = ((width.min(255) as u8) ^ (height.min(255) as u8)).max(1);
+    vec![0x01, luma, avg_r, avg_g, avg_b, aspect]
+}
+
+pub struct MediaApi<'a> {
+    client: &'a MaxClient,
+}
+
+impl<'a> MediaApi<'a> {
+    pub(crate) fn new(client: &'a MaxClient) -> Self {
+        Self { client }
+    }
+
+    pub async fn request_photo_upload(
+        &self,
+        count: i32,
+        profile: Option<bool>,
+    ) -> Result<PhotoUploadResponse, ClientError> {
+        let req = PhotoUploadRequest { count, profile };
+        self.client.raw_rpc(Opcode::PhotoUpload, &req).await
+    }
+
+    pub async fn request_file_upload(&self, count: i32) -> Result<FileUploadResponse, ClientError> {
+        let req = FileUploadRequest { count };
+        self.client.raw_rpc(Opcode::FileUpload, &req).await
+    }
+
+    pub async fn request_video_upload(
+        &self,
+        upload_type: i32,
+        count: i32,
+        uploader_type: Option<String>,
+    ) -> Result<VideoUploadResponse, ClientError> {
+        let req = VideoUploadRequest {
+            upload_type,
+            count,
+            uploader_type,
+        };
+        self.client.raw_rpc(Opcode::VideoUpload, &req).await
+    }
+
+    pub async fn file_download_url(
+        &self,
+        file_id: i64,
+        chat_id: i64,
+        message_id: i64,
+        post_id: Option<i64>,
+    ) -> Result<FileDownloadResponse, ClientError> {
+        let req = FileDownloadRequest {
+            file_id,
+            chat_id,
+            message_id,
+            post_id,
+        };
+        self.client.raw_rpc(Opcode::FileDownload, &req).await
+    }
+
+    pub async fn video_urls(
+        &self,
+        video_id: i64,
+        chat_id: Option<i64>,
+        message_id: Option<i64>,
+        token: Option<String>,
+    ) -> Result<VideoPlayResponse, ClientError> {
+        let req = VideoPlayRequest {
+            video_id,
+            chat_id,
+            message_id,
+            token,
+        };
+        self.client.raw_rpc(Opcode::VideoPlay, &req).await
+    }
+
+    pub async fn audio_url(
+        &self,
+        audio_id: i64,
+        chat_id: Option<i64>,
+        message_id: Option<i64>,
+        token: Option<String>,
+    ) -> Result<AudioPlayResponse, ClientError> {
+        let req = AudioPlayRequest {
+            audio_id,
+            chat_id,
+            message_id,
+            token,
+        };
+        self.client.raw_rpc(Opcode::AudioPlay, &req).await
+    }
+
+    #[cfg(feature = "media")]
+    pub async fn upload_photo_bytes(
+        &self,
+        filename: &str,
+        bytes: Vec<u8>,
+    ) -> Result<serde_json::Value, ClientError> {
+        let upload = self.request_photo_upload(1, None).await?;
+        let part = reqwest::multipart::Part::bytes(bytes).file_name(filename.to_owned());
+        let form = reqwest::multipart::Form::new().part("file", part);
+        let resp = reqwest::Client::new()
+            .post(&upload.url)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| ClientError::Http(e.to_string()))?;
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| ClientError::Http(e.to_string()))?;
+        if !status.is_success() {
+            return Err(ClientError::Http(format!("HTTP {status}: {body}")));
+        }
+        serde_json::from_str(&body).map_err(|e| ClientError::Http(e.to_string()))
+    }
+
+    #[cfg(feature = "media")]
+    pub async fn upload_file_bytes(
+        &self,
+        filename: &str,
+        bytes: Vec<u8>,
+    ) -> Result<(i64, Option<String>), ClientError> {
+        let upload = self.request_file_upload(1).await?;
+        let target = upload
+            .info
+            .into_iter()
+            .next()
+            .ok_or_else(|| ClientError::Http("FILE_UPLOAD returned empty info list".to_owned()))?;
+        let part = reqwest::multipart::Part::bytes(bytes).file_name(filename.to_owned());
+        let form = reqwest::multipart::Form::new().part("file", part);
+        let resp = reqwest::Client::new()
+            .post(&target.url)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| ClientError::Http(e.to_string()))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ClientError::Http(format!("HTTP {status}: {body}")));
+        }
+        Ok((target.file_id, target.token))
+    }
+
+    #[cfg(feature = "media")]
+    pub async fn upload_video_bytes(
+        &self,
+        filename: &str,
+        bytes: Vec<u8>,
+        video_type: i32,
+    ) -> Result<(i64, Option<String>), ClientError> {
+        let uploader_type = if video_type == 1 {
+            Some("VIDEO_MSG".to_owned())
+        } else {
+            None
+        };
+        let upload = self
+            .request_video_upload(video_type, 1, uploader_type)
+            .await?;
+        let target = upload
+            .info
+            .into_iter()
+            .next()
+            .ok_or_else(|| ClientError::Http("VIDEO_UPLOAD returned empty info list".to_owned()))?;
+        let part = reqwest::multipart::Part::bytes(bytes).file_name(filename.to_owned());
+        let form = reqwest::multipart::Form::new().part("file", part);
+        let resp = reqwest::Client::new()
+            .post(&target.url)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| ClientError::Http(e.to_string()))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ClientError::Http(format!("HTTP {status}: {body}")));
+        }
+        Ok((target.video_id, target.token))
+    }
+
+    #[cfg(feature = "media")]
+    pub async fn upload_and_send_photo(
+        &self,
+        chat_id: i64,
+        filename: &str,
+        bytes: Vec<u8>,
+        caption: Option<String>,
+    ) -> Result<MsgSendResponse, ClientError> {
+        let json = self.upload_photo_bytes(filename, bytes).await?;
+        let photo_token = extract_photo_token(&json).ok_or_else(|| {
+            ClientError::Http(format!("PHOTO_UPLOAD response missing photo token: {json}"))
+        })?;
+        let mut builder = SendMessageBuilder::new(chat_id).attach(OutgoingAttach::photo(photo_token));
+        if let Some(text) = caption {
+            builder = builder.text(text);
+        }
+        self.client.messages().send(builder).await
+    }
+
+    #[cfg(feature = "media")]
+    pub async fn upload_and_send_file(
+        &self,
+        chat_id: i64,
+        filename: &str,
+        bytes: Vec<u8>,
+        caption: Option<String>,
+    ) -> Result<MsgSendResponse, ClientError> {
+        let (file_id, token) = self.upload_file_bytes(filename, bytes).await?;
+        let mut builder =
+            SendMessageBuilder::new(chat_id).attach(OutgoingAttach::file(Some(file_id), token));
+        if let Some(text) = caption {
+            builder = builder.text(text);
+        }
+        self.client.messages().send(builder).await
+    }
+
+    #[cfg(feature = "media")]
+    pub async fn send_voice(
+        &self,
+        chat_id: i64,
+        filename: &str,
+        audio_bytes: Vec<u8>,
+        wave: Option<Vec<u8>>,
+        duration_ms: Option<i64>,
+    ) -> Result<MsgSendResponse, ClientError> {
+        let (audio_id, token) = self.upload_file_bytes(filename, audio_bytes).await?;
+        let builder = SendMessageBuilder::new(chat_id)
+            .attach(OutgoingAttach::audio(Some(audio_id), token, wave, duration_ms));
+        self.client.messages().send(builder).await
+    }
+
+    #[cfg(feature = "media")]
+    pub async fn send_video_circle(
+        &self,
+        chat_id: i64,
+        filename: &str,
+        video_bytes: Vec<u8>,
+        wave: Option<Vec<u8>>,
+        duration_ms: Option<i64>,
+        thumbhash: Option<Vec<u8>>,
+    ) -> Result<MsgSendResponse, ClientError> {
+        let (video_id, token) = self.upload_video_bytes(filename, video_bytes, 1).await?;
+        let builder = SendMessageBuilder::new(chat_id).attach(OutgoingAttach::video_circle(
+            Some(video_id),
+            token,
+            wave,
+            duration_ms,
+            thumbhash,
+        ));
+        self.client.messages().send(builder).await
+    }
+
+    #[cfg(all(feature = "media", feature = "media-encode"))]
+    pub async fn send_encoded_voice(
+        &self,
+        chat_id: i64,
+        input_bytes: &[u8],
+        input_ext: &str,
+    ) -> Result<MsgSendResponse, ClientError> {
+        let encoded = encode_voice_opus(input_bytes, input_ext).await?;
+        self.send_voice(
+            chat_id,
+            "voice.ogg",
+            encoded.bytes,
+            Some(encoded.wave),
+            Some(encoded.duration_ms),
+        )
+        .await
+    }
+
+    #[cfg(all(feature = "media", feature = "media-encode"))]
+    pub async fn send_encoded_video_circle(
+        &self,
+        chat_id: i64,
+        input_bytes: &[u8],
+        input_ext: &str,
+    ) -> Result<MsgSendResponse, ClientError> {
+        let encoded = encode_video_circle_mp4(input_bytes, input_ext).await?;
+        self.send_video_circle(
+            chat_id,
+            "circle.mp4",
+            encoded.bytes,
+            Some(encoded.wave),
+            Some(encoded.duration_ms),
+            Some(encoded.thumbhash),
+        )
+        .await
+    }
+
+    #[cfg(feature = "media")]
+    pub async fn download_url_to_bytes(&self, url: &str) -> Result<Vec<u8>, ClientError> {
+        let resp = reqwest::Client::new()
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| ClientError::Http(e.to_string()))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(ClientError::Http(format!("HTTP {status}")));
+        }
+        resp.bytes()
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|e| ClientError::Http(e.to_string()))
+    }
+}
+
+#[cfg(feature = "media")]
+fn extract_photo_token(json: &serde_json::Value) -> Option<String> {
+    if let Some(tok) = json.get("token").and_then(|v| v.as_str()) {
+        return Some(tok.to_owned());
+    }
+    if let Some(photos) = json.get("photos").and_then(|v| v.as_object()) {
+        for entry in photos.values() {
+            if let Some(tok) = entry.get("token").and_then(|v| v.as_str()) {
+                return Some(tok.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Encode raw audio bytes (WAV, MP3, M4A, OGG, etc.) into Opus/Ogg voice message bytes
+/// plus computed `wave` and `duration_ms` using `ffmpeg`.
+#[cfg(feature = "media-encode")]
+pub async fn encode_voice_opus(
+    input_bytes: &[u8],
+    input_ext: &str,
+) -> Result<EncodedVoice, ClientError> {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "max_voice_{}_{}",
+        std::process::id(),
+        input_bytes.len()
+    ));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let safe_ext = input_ext.trim_start_matches('.').chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>();
+    let ext = if safe_ext.is_empty() { "bin".to_owned() } else { safe_ext };
+    let in_path = tmp_dir.join(format!("input.{ext}"));
+    let pcm_path = tmp_dir.join("decoded.s16le");
+    let out_path = tmp_dir.join("output.ogg");
+    std::fs::write(&in_path, input_bytes)
+        .map_err(|e| ClientError::InvalidArgument(format!("write temp input: {e}")))?;
+
+    let opus_status = tokio::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-i",
+            &in_path.to_string_lossy(),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "48000",
+            "-c:a",
+            "libopus",
+            "-b:a",
+            "24k",
+            &out_path.to_string_lossy(),
+        ])
+        .output()
+        .await
+        .map_err(|e| ClientError::InvalidArgument(format!("failed to launch ffmpeg: {e}")))?;
+
+    if !opus_status.status.success() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(ClientError::InvalidArgument(format!(
+            "ffmpeg opus encode failed: {}",
+            String::from_utf8_lossy(&opus_status.stderr)
+        )));
+    }
+
+    let _ = tokio::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-i",
+            &in_path.to_string_lossy(),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "8000",
+            "-f",
+            "s16le",
+            &pcm_path.to_string_lossy(),
+        ])
+        .output()
+        .await;
+
+    let ogg_bytes = std::fs::read(&out_path)
+        .map_err(|e| ClientError::InvalidArgument(format!("read encoded opus: {e}")))?;
+    let pcm_raw = std::fs::read(&pcm_path).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let samples: Vec<i16> = pcm_raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| i16::from_le_bytes(c))
+        .collect();
+    let duration_ms = ((samples.len() as i64) * 1000) / 8000;
+    let wave = compute_wave(&samples, 32);
+    Ok(EncodedVoice {
+        bytes: ogg_bytes,
+        duration_ms: duration_ms.max(100),
+        wave,
+    })
+}
+
+/// Encode raw video bytes into a 384x384 square H.264/AAC MP4 video circle (`VIDEO_MSG`)
+/// plus computed `duration_ms`, `wave`, and `thumbhash`.
+#[cfg(feature = "media-encode")]
+pub async fn encode_video_circle_mp4(
+    input_bytes: &[u8],
+    input_ext: &str,
+) -> Result<EncodedVideoCircle, ClientError> {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "max_vcircle_{}_{}",
+        std::process::id(),
+        input_bytes.len()
+    ));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let safe_ext = input_ext.trim_start_matches('.').chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>();
+    let ext = if safe_ext.is_empty() { "mp4".to_owned() } else { safe_ext };
+    let in_path = tmp_dir.join(format!("input.{ext}"));
+    let out_path = tmp_dir.join("circle.mp4");
+    let thumb_path = tmp_dir.join("thumb.rgba");
+    let pcm_path = tmp_dir.join("audio.s16le");
+
+    std::fs::write(&in_path, input_bytes)
+        .map_err(|e| ClientError::InvalidArgument(format!("write temp video: {e}")))?;
+
+    let vf = "crop='min(iw,ih)':'min(iw,ih)',scale=384:384";
+    let status = tokio::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-i",
+            &in_path.to_string_lossy(),
+            "-vf",
+            vf,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ac",
+            "1",
+            "-ar",
+            "48000",
+            "-movflags",
+            "+faststart",
+            &out_path.to_string_lossy(),
+        ])
+        .output()
+        .await
+        .map_err(|e| ClientError::InvalidArgument(format!("failed to launch ffmpeg: {e}")))?;
+
+    if !status.status.success() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(ClientError::InvalidArgument(format!(
+            "ffmpeg video circle encode failed: {}",
+            String::from_utf8_lossy(&status.stderr)
+        )));
+    }
+
+    let _ = tokio::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-i",
+            &out_path.to_string_lossy(),
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=32:32",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            &thumb_path.to_string_lossy(),
+        ])
+        .output()
+        .await;
+
+    let _ = tokio::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-i",
+            &out_path.to_string_lossy(),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "8000",
+            "-f",
+            "s16le",
+            &pcm_path.to_string_lossy(),
+        ])
+        .output()
+        .await;
+
+    let mp4_bytes = std::fs::read(&out_path)
+        .map_err(|e| ClientError::InvalidArgument(format!("read encoded mp4: {e}")))?;
+    let thumb_rgba = std::fs::read(&thumb_path).unwrap_or_default();
+    let pcm_raw = std::fs::read(&pcm_path).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let samples: Vec<i16> = pcm_raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| i16::from_le_bytes(c))
+        .collect();
+    let duration_ms = ((samples.len() as i64) * 1000) / 8000;
+    let wave = compute_wave(&samples, 32);
+    let thumbhash = compute_thumbhash_preview(&thumb_rgba, 32, 32);
+    Ok(EncodedVideoCircle {
+        bytes: mp4_bytes,
+        duration_ms: duration_ms.max(100),
+        wave,
+        thumbhash,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave_and_thumbhash_helpers_produce_normalized_bytes() {
+        let pcm = vec![0i16, 16384, -32768, 8192];
+        let wave = compute_wave(&pcm, 4);
+        assert_eq!(wave, vec![0, 127, 255, 63]);
+
+        let rgba = [200u8, 100, 50, 255].repeat(16);
+        let th = compute_thumbhash_preview(&rgba, 4, 4);
+        assert!(th.len() >= 5);
+        assert_eq!(th[2], 200);
+        assert_eq!(th[3], 100);
+        assert_eq!(th[4], 50);
+    }
+
+    #[cfg(feature = "media-encode")]
+    #[tokio::test]
+    async fn encode_voice_opus_transcodes_synthetic_wav() {
+        // Generate 0.25s 8kHz mono PCM WAV in memory
+        let sample_rate = 8000u32;
+        let num_samples = 2000u32;
+        let data_size = num_samples * 2;
+        let mut wav = Vec::with_capacity(44 + data_size as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_size).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_size.to_le_bytes());
+        for i in 0..num_samples {
+            let s = if (i / 10) % 2 == 0 { 12000i16 } else { -12000i16 };
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+
+        let encoded = encode_voice_opus(&wav, "wav").await.unwrap();
+        assert!(encoded.bytes.starts_with(b"OggS"));
+        assert!(encoded.duration_ms >= 200);
+        assert_eq!(encoded.wave.len(), 32);
+    }
+}
