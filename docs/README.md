@@ -1,5 +1,8 @@
 # `max-rust` — нативный Rust SDK и CLI/TUI для протокола MAX
 
+[План 0.2.0](https://github.com/MaxRust-Labs/max-rust/blob/main/ROADMAP.ru.md) · [Milestone](https://github.com/MaxRust-Labs/max-rust/milestone/1) · [Все планы](https://github.com/MaxRust-Labs/.github/blob/main/ROADMAP.ru.md)
+
+
 Модульный, асинхронный и типобезопасный Rust SDK, а также полноценный консольный и терминальный клиент (TUI) для нативного бинарного мобильного протокола **MAX** (`26.45.0`, `buildNumber = 6960`, `ver = 10`). [Примеры для MAX 26.45](./max-26.45.md)
 
 Никаких headless-браузеров, WebSocket-обёрток и хрупкого парсинга веба — только прямой `TCP + TLS` бинарный протокол мобильного клиента.

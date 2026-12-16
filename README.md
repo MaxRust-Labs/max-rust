@@ -6,6 +6,9 @@
   </picture>
 </p>
 
+[0.2.0 roadmap](https://github.com/MaxRust-Labs/max-rust/blob/main/ROADMAP.md) · [Milestone](https://github.com/MaxRust-Labs/max-rust/milestone/1) · [All roadmaps](https://github.com/MaxRust-Labs/.github/blob/main/ROADMAP.md)
+
+
 <p align="center">
   <strong>English</strong> · <a href="./docs/README.md">Русская версия</a> &nbsp;·&nbsp; <a href="./docs/architecture.md">Architecture</a> &nbsp;·&nbsp; <a href="./docs/protocol.md">Protocol Spec</a> &nbsp;·&nbsp; <a href="./docs/cookbook.md">Cookbook</a>
 </p>
