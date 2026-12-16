@@ -35,3 +35,33 @@ jobs:
 
       - name: Run clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+  standalone-consumer:
+    name: Standalone SDK consumer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check minimal and default SDK from outside the workspace
+        shell: bash
+        run: |
+          consumer="$(mktemp -d)"
+          mkdir -p "$consumer/src"
+          cat > "$consumer/src/main.rs" <<'RS'
+          fn main() {
+              let _builder = max_client::MaxClient::builder();
+          }
+          RS
+          for default_features in false true; do
+            echo "Checking standalone consumer (default features: $default_features)"
+            cat > "$consumer/Cargo.toml" <<TOML
+          [package]
+          name = "max-sdk-smoke-consumer"
+          version = "0.0.0"
+          edition = "2021"
+
+          [dependencies]
+          max-client = { path = "$GITHUB_WORKSPACE/crates/max-client", default-features = $default_features }
+          TOML
+            cargo check --manifest-path "$consumer/Cargo.toml"
+          done
