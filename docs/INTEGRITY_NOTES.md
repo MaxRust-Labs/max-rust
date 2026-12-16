@@ -236,3 +236,14 @@ function calculateMeta(apkPath, ext, sizeLimit, filterByArch, abi) -> byte[32]:
   - `max-proto`: `MAX_APP_VERSION = "26.44.0"`, `MAX_BUILD_NUMBER = 6948`, добавлен `UserAgent::with_app_version`.
   - `max-core`: `MobileSession::new` подбирает baseline по `(user_agent.app_version, user_agent.arch)`.
   - `max-client`: при загрузке сохранённой сессии версии `26.43.0` (если не задан кастомный `--apk` или `integrity`) `MaxClientBuilder` автоматически обновляет `user_agent` до `26.44.0` (`6948`).
+
+## 6. MAX 26.45.0 (build 6960)
+
+| ABI / metadata | 26.44.1 (6954) | 26.45.0 (6960) |
+|---|---|---|
+| `sigHash` | `1684414033eb263e2c615f8b7df5ed8793850a07656304997fbf07e9e21e1e93` | `1684414033eb263e2c615f8b7df5ed8793850a07656304997fbf07e9e21e1e93` |
+| `dexMeta` | `2aadc7ce557b7f18d9ac5bbe6a7025db03a8b09815b42137a22d4ac1edd8b115` | `675258d5a39dd159bd84fa08bbbb826638717515328afe611df6215218bca7f2` |
+| `soMeta (arm64-v8a)` | `47c8190beb577ef74fecfc9d69908f792aa65606033df8e73a7cebcbe886c921` | `c786c1cc1da182d8770663d784915432847821ef8101cf3bc4cd9f0eeffd5789` |
+| `soMeta (armeabi-v7a)` | `b6bf1b42b27417216447ebe8927b304a629e321cc87061f613e47cac20492937` | `9412ac2bfc2b0cdf0581c9ded0dce806d6764c9e9053392372e813dab0c03f58` |
+| `soMeta (x86_64)` | `73afca8bfe6b1e993749bc0dfe99905b6dff9aed10f55add9538bc8d06209596` | `38e8e86bb5a6d4797a0f150d5dbb088b99f0e8c098b34b57e1eda9b28fb6fd28` |
+| `soMeta (x86)` | `a578d0c8160b2c317ba13b01509c7ad764aa10831668d27901bd581ae38b19a7` | `bb6b355c05b83b4e07d831909424e4ac6184c10a9620432fc57a68b2810050f5` |

@@ -11,6 +11,43 @@ use max_proto::Opcode;
 use crate::error::ClientError;
 use crate::MaxClient;
 
+/// Search section limits from MAX 26.45 PMS. Local results are filtered on the client.
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct SearchLimits {
+    pub local_collapsed_limit: usize,
+    pub global_collapsed_limit: i32,
+    pub global_expanded_limit: i32,
+}
+
+impl Default for SearchLimits {
+    fn default() -> Self {
+        Self {
+            local_collapsed_limit: 3,
+            global_collapsed_limit: 5,
+            global_expanded_limit: 20,
+        }
+    }
+}
+
+impl SearchLimits {
+    pub fn local<'a, T>(&self, results: &'a [T], expanded: bool) -> &'a [T] {
+        if expanded {
+            results
+        } else {
+            &results[..results.len().min(self.local_collapsed_limit)]
+        }
+    }
+
+    pub fn global_count(&self, expanded: bool) -> i32 {
+        if expanded {
+            self.global_expanded_limit.max(5)
+        } else {
+            self.global_collapsed_limit.max(1)
+        }
+    }
+}
+
 pub struct ChatsApi<'a> {
     client: &'a MaxClient,
 }
@@ -183,6 +220,17 @@ impl<'a> ChatsApi<'a> {
             marker,
         };
         self.client.raw_rpc(Opcode::ChatSearch, &req).await
+    }
+
+    pub async fn search_public_section(
+        &self,
+        query: impl Into<String>,
+        limits: SearchLimits,
+        expanded: bool,
+        marker: Option<i64>,
+    ) -> Result<PublicSearchResponse, ClientError> {
+        self.search_public(query, limits.global_count(expanded), marker)
+            .await
     }
 
     pub async fn search_public(

@@ -7,7 +7,7 @@ license.workspace = true
 [features]
 default = ["json-store"]
 json-store = []
-media = ["dep:reqwest"]
+media = ["dep:reqwest", "dep:bytes"]
 media-encode = []
 proxy = []
 sqlite = ["dep:sqlx"]
@@ -15,6 +15,7 @@ webrtc = ["dep:webrtc", "dep:async-trait"]
 e2ee = ["dep:x25519-dalek", "dep:chacha20poly1305", "dep:hkdf", "dep:sha2", "dep:rand_core"]
 
 [dependencies]
+bytes = { workspace = true, optional = true }
 async-trait = { version = "0.1", optional = true }
 chacha20poly1305 = { version = "0.10", optional = true }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

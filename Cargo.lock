@@ -1603,7 +1603,7 @@ dependencies = [
 
 [[package]]
 name = "max-android-ffi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "android_logger",
  "log",
@@ -1625,7 +1625,7 @@ dependencies = [
 
 [[package]]
 name = "max-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "clap",
@@ -1646,9 +1646,10 @@ dependencies = [
 
 [[package]]
 name = "max-client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
+ "bytes",
  "chacha20poly1305",
  "flate2",
  "hkdf",
@@ -1673,7 +1674,7 @@ dependencies = [
 
 [[package]]
 name = "max-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "max-integrity",
  "max-proto",
@@ -1685,7 +1686,7 @@ dependencies = [
 
 [[package]]
 name = "max-integrity"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "sha2",
  "thiserror 2.0.21",
@@ -1694,7 +1695,7 @@ dependencies = [
 
 [[package]]
 name = "max-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "lz4_flex",
@@ -1707,7 +1708,7 @@ dependencies = [
 
 [[package]]
 name = "max-transport-native"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "max-proto",
  "rustls",

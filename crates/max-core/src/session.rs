@@ -1014,7 +1014,7 @@ mod tests {
             other => panic!("expected SendPacket, got {other:?}"),
         };
         let decoded_auth_req: AuthRequest = auth_req_pkt.decode_msgpack().unwrap();
-        let expected_attest = IntegrityBaseline::max_26_44_1_arm64()
+        let expected_attest = IntegrityBaseline::latest_arm64()
             .compute_session_seed(42, &session.record().device_id)
             .to_vec();
         assert_eq!(
@@ -1667,6 +1667,6 @@ mod tests {
 
         let rec_new = SessionRecord::new_random(1_700_000_000_000);
         let s_new = MobileSession::new(rec_new);
-        assert_eq!(s_new.integrity, IntegrityBaseline::max_26_44_1_arm64());
+        assert_eq!(s_new.integrity, IntegrityBaseline::latest_arm64());
     }
 }

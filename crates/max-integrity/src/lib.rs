@@ -23,7 +23,7 @@ pub const DEX_META_SIZE_LIMIT: i32 = 20;
 pub const SO_META_SIZE_LIMIT: i32 = -1;
 
 /// Latest built-in MAX Android version for integrity baselines.
-pub const LATEST_MAX_VERSION: &str = "26.44.1";
+pub const LATEST_MAX_VERSION: &str = "26.45.0";
 
 /// Precomputed SHA-256 of the X.509 DER signing certificate in `MAX.apk` 26.43.0 (build 6941).
 pub const MAX_26_43_0_SIG_HASH: [u8; 32] = [
@@ -127,6 +127,39 @@ pub const MAX_26_44_1_SO_META_X86: [u8; 32] = [
     0x64, 0xaa, 0x10, 0x83, 0x16, 0x68, 0xd2, 0x79, 0x01, 0xbd, 0x58, 0x1a, 0xe3, 0x8b, 0x19, 0xa7,
 ];
 
+/// Precomputed SHA-256 of the X.509 DER signing certificate in `MAX 26.45.0.apk` 26.45.0 (build 6960).
+pub const MAX_26_45_0_SIG_HASH: [u8; 32] = MAX_26_44_1_SIG_HASH;
+
+/// Precomputed `calculateMeta(ctx, ".dex", 20, false)` for `MAX 26.45.0.apk` 26.45.0 (build 6960).
+pub const MAX_26_45_0_DEX_META: [u8; 32] = [
+    0x67, 0x52, 0x58, 0xd5, 0xa3, 0x9d, 0xd1, 0x59, 0xbd, 0x84, 0xfa, 0x8, 0xbb, 0xbb, 0x82, 0x66,
+    0x38, 0x71, 0x75, 0x15, 0x32, 0x8a, 0xfe, 0x61, 0x1d, 0xf6, 0x21, 0x52, 0x18, 0xbc, 0xa7, 0xf2,
+];
+
+/// Precomputed `calculateMeta(ctx, ".so", -1, true)` for `MAX 26.45.0.apk` 26.45.0 (`arm64-v8a`).
+pub const MAX_26_45_0_SO_META_ARM64_V8A: [u8; 32] = [
+    0xc7, 0x86, 0xc1, 0xcc, 0x1d, 0xa1, 0x82, 0xd8, 0x77, 0x6, 0x63, 0xd7, 0x84, 0x91, 0x54, 0x32,
+    0x84, 0x78, 0x21, 0xef, 0x81, 0x1, 0xcf, 0x3b, 0xc4, 0xcd, 0x9f, 0xe, 0xef, 0xfd, 0x57, 0x89,
+];
+
+/// Precomputed `calculateMeta(ctx, ".so", -1, true)` for `MAX 26.45.0.apk` 26.45.0 (`armeabi-v7a`).
+pub const MAX_26_45_0_SO_META_ARMEABI_V7A: [u8; 32] = [
+    0x94, 0x12, 0xac, 0x2b, 0xfc, 0x2b, 0xc, 0xdf, 0x5, 0x81, 0xc9, 0xde, 0xd0, 0xdc, 0xe8, 0x6,
+    0xd6, 0x76, 0x4c, 0x9e, 0x90, 0x53, 0x39, 0x23, 0x72, 0xe8, 0x13, 0xda, 0xb0, 0xc0, 0x3f, 0x58,
+];
+
+/// Precomputed `calculateMeta(ctx, ".so", -1, true)` for `MAX 26.45.0.apk` 26.45.0 (`x86_64`).
+pub const MAX_26_45_0_SO_META_X86_64: [u8; 32] = [
+    0x38, 0xe8, 0xe8, 0x6b, 0xb5, 0xa6, 0xd4, 0x79, 0x7a, 0xf, 0x15, 0xd, 0x5d, 0xbb, 0x8, 0x8b,
+    0x99, 0xf0, 0xe8, 0xc0, 0x98, 0xb3, 0x4b, 0x57, 0xe1, 0xed, 0xa9, 0xb2, 0x8f, 0xb6, 0xfd, 0x28,
+];
+
+/// Precomputed `calculateMeta(ctx, ".so", -1, true)` for `MAX 26.45.0.apk` 26.45.0 (`x86`).
+pub const MAX_26_45_0_SO_META_X86: [u8; 32] = [
+    0xbb, 0x6b, 0x35, 0x5c, 0x5, 0xb8, 0x3b, 0x4e, 0x7, 0xd8, 0x31, 0x90, 0x94, 0x24, 0xe4, 0xac,
+    0x61, 0x84, 0xc1, 0xa, 0x96, 0x20, 0x43, 0x2f, 0xc5, 0x7a, 0x68, 0xb2, 0x81, 0x0, 0x50, 0xf5,
+];
+
 #[derive(Debug, Error)]
 pub enum IntegrityError {
     #[error("I/O error: {0}")]
@@ -218,12 +251,37 @@ impl IntegrityBaseline {
         })
     }
 
-    /// Baseline matching `UserAgent::default_android()` (`MAX 2.44.1.apk` 26.44.1, `arm64-v8a`).
+    /// Baseline (`MAX 2.44.1.apk` 26.44.1, `arm64-v8a`).
     pub const fn max_26_44_1_arm64() -> Self {
         Self {
             sig_hash: MAX_26_44_1_SIG_HASH,
             dex_meta: MAX_26_44_1_DEX_META,
             so_meta: MAX_26_44_1_SO_META_ARM64_V8A,
+        }
+    }
+
+    /// Built-in baseline for `MAX 26.45.0.apk` 26.45.0 (build 6960) matching the requested Android ABI.
+    pub fn for_max_26_45_0(abi: &str) -> Option<Self> {
+        let so_meta = match abi {
+            "arm64-v8a" => MAX_26_45_0_SO_META_ARM64_V8A,
+            "armeabi-v7a" => MAX_26_45_0_SO_META_ARMEABI_V7A,
+            "x86_64" => MAX_26_45_0_SO_META_X86_64,
+            "x86" => MAX_26_45_0_SO_META_X86,
+            _ => return None,
+        };
+        Some(Self {
+            sig_hash: MAX_26_45_0_SIG_HASH,
+            dex_meta: MAX_26_45_0_DEX_META,
+            so_meta,
+        })
+    }
+
+    /// Baseline matching `UserAgent::default_android()` (`MAX 26.45.0.apk` 26.45.0, `arm64-v8a`).
+    pub const fn max_26_45_0_arm64() -> Self {
+        Self {
+            sig_hash: MAX_26_45_0_SIG_HASH,
+            dex_meta: MAX_26_45_0_DEX_META,
+            so_meta: MAX_26_45_0_SO_META_ARM64_V8A,
         }
     }
 
@@ -233,18 +291,19 @@ impl IntegrityBaseline {
             "26.43.0" => Self::for_max_26_43_0(abi),
             "26.44.0" => Self::for_max_26_44_0(abi),
             "26.44.1" => Self::for_max_26_44_1(abi),
+            "26.45.0" => Self::for_max_26_45_0(abi),
             _ => None,
         }
     }
 
-    /// Built-in baseline for the latest supported MAX version (`26.44.1`) and ABI.
+    /// Built-in baseline for the latest supported MAX version (`26.45.0`) and ABI.
     pub fn latest_for_abi(abi: &str) -> Option<Self> {
-        Self::for_max_26_44_1(abi)
+        Self::for_max_26_45_0(abi)
     }
 
-    /// Built-in `arm64-v8a` baseline for the latest supported MAX version (`26.44.1`).
+    /// Built-in `arm64-v8a` baseline for the latest supported MAX version (`26.45.0`).
     pub const fn latest_arm64() -> Self {
-        Self::max_26_44_1_arm64()
+        Self::max_26_45_0_arm64()
     }
 
     /// Compute a baseline directly from an APK file on disk for the given ABI (e.g. `"arm64-v8a"`).
@@ -398,7 +457,19 @@ mod tests {
             IntegrityBaseline::for_app_version("26.44.1", "arm64-v8a"),
             Some(b44_1)
         );
-        assert_eq!(IntegrityBaseline::default(), b44_1);
+        let latest = IntegrityBaseline::default();
+        assert_eq!(
+            to_hex(&latest.dex_meta),
+            "675258d5a39dd159bd84fa08bbbb826638717515328afe611df6215218bca7f2"
+        );
+        assert_eq!(
+            to_hex(&latest.so_meta),
+            "c786c1cc1da182d8770663d784915432847821ef8101cf3bc4cd9f0eeffd5789"
+        );
+        assert_eq!(
+            IntegrityBaseline::for_app_version("26.45.0", "arm64-v8a"),
+            Some(latest)
+        );
         assert!(IntegrityBaseline::for_max_26_44_0("mips").is_none());
         assert!(IntegrityBaseline::for_max_26_44_1("mips").is_none());
     }

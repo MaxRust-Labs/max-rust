@@ -37,7 +37,7 @@ struct Cli {
     #[arg(long, default_value = "max.session.json")]
     session_file: PathBuf,
 
-    /// Optional path to MAX.apk to derive integrity hashes dynamically (defaults to built-in 26.44.1 hashes)
+    /// Optional path to MAX.apk to derive integrity hashes dynamically (defaults to built-in 26.45.0 hashes)
     #[arg(long)]
     apk: Option<PathBuf>,
 

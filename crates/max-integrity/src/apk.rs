@@ -283,6 +283,10 @@ mod tests {
                 "MAX_APK_26_44_1",
                 IntegrityBaseline::for_max_26_44_1 as fn(&str) -> Option<IntegrityBaseline>,
             ),
+            (
+                "MAX_APK_26_45_0",
+                IntegrityBaseline::for_max_26_45_0 as fn(&str) -> Option<IntegrityBaseline>,
+            ),
         ];
 
         for (env_var, lookup) in cases {

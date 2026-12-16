@@ -5,10 +5,10 @@ use max_proto::payload::{
     ChatHistoryRequest, ChatHistoryResponse, ChatMarkRequest, ChatMarkResponse, DelayedAttributes,
     MessageElement, MsgCancelReactionRequest, MsgDeleteRequest, MsgDeleteResponse, MsgEditRequest,
     MsgEditResponse, MsgGetDetailedReactionsRequest, MsgGetDetailedReactionsResponse,
-    MsgGetRequest, MsgGetResponse, MsgReactionRequest, MsgReactionResponse, MsgSearchRequest,
-    MsgSearchResponse, MsgSendCallbackRequest, MsgSendCallbackResponse, MsgSendRequest,
-    MsgSendResponse, MsgTypingRequest, OutgoingAttach, TranscribeMediaRequest,
-    TranscribeMediaResponse,
+    MsgGetReactionsRequest, MsgGetReactionsResponse, MsgGetRequest, MsgGetResponse,
+    MsgReactionRequest, MsgReactionResponse, MsgSearchRequest, MsgSearchResponse,
+    MsgSendCallbackRequest, MsgSendCallbackResponse, MsgSendRequest, MsgSendResponse,
+    MsgTypingRequest, OutgoingAttach, TranscribeMediaRequest, TranscribeMediaResponse,
 };
 use max_proto::Opcode;
 
@@ -356,6 +356,36 @@ impl<'a> MessagesApi<'a> {
             marker,
         };
         self.client.raw_rpc(Opcode::MsgSearch, &req).await
+    }
+
+    /// Fetch reactions only for the supplied visible IDs. Empty views require no RPC.
+    pub async fn get_reactions(
+        &self,
+        chat_id: i64,
+        post_id: Option<i64>,
+        mut message_ids: Vec<i64>,
+    ) -> Result<MsgGetReactionsResponse, ClientError> {
+        message_ids.sort_unstable();
+        message_ids.dedup();
+        if message_ids.is_empty() {
+            return Ok(MsgGetReactionsResponse {
+                messages_reactions: Default::default(),
+            });
+        }
+        let req = MsgGetReactionsRequest {
+            chat_id,
+            post_id,
+            message_ids,
+        };
+        let resp: MsgGetReactionsResponse =
+            self.client.raw_rpc(Opcode::MsgGetReactions, &req).await?;
+        if post_id.is_none() {
+            let mut cache = self.client.shared.cache.write().unwrap();
+            for (&id, info) in &resp.messages_reactions {
+                cache.apply_message_reaction_info(chat_id, id, info.clone());
+            }
+        }
+        Ok(resp)
     }
 
     pub async fn react(

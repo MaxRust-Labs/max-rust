@@ -1,4 +1,4 @@
-# Спецификация мобильного протокола MAX (`26.44.0`)
+# Спецификация мобильного протокола MAX (`26.45.0`)
 
 Документировано по декомпилированным Android-клиентам MAX:
 - **`26.43.0`** (`versionCode = 6941`, `MAX.apk`)
@@ -76,7 +76,7 @@
 sequenceDiagram
     participant C as Клиент (max-core)
     participant S as Сервер (api2.oneme.ru)
-    C->>S: SESSION_INIT (6): userAgent (26.44.0 / 6948), deviceId, clientSessionId, mt_instanceid
+    C->>S: SESSION_INIT (6): userAgent (26.45.0 / 6960), deviceId, clientSessionId, mt_instanceid
     S-->>C: ResponseOk: callsSeed, location, app-update-type, reg-country-code, recovery-url, isVpn
     alt Есть login_token
         C->>S: LOGIN (19): token, chatCacheFingerprint (96B), sync-параметры, exp
@@ -101,12 +101,12 @@ sequenceDiagram
 
 ### Формат `UserAgent` в `SESSION_INIT (6)` (`xnm.java`, `znm.java`, `s7j.java`)
 
-| Поле | Значение по умолчанию в `26.44.0` | Примечание |
+| Поле | Значение по умолчанию в `26.45.0` | Примечание |
 | :--- | :--- | :--- |
 | `deviceType` | `"ANDROID"` | Константа |
 | `pushDeviceType` | `Some("GCM")` | Опционально |
-| `appVersion` | `"26.44.0"` | В `26.43.0` было `"26.43.0"` |
-| `buildNumber` | `6948` | В `26.43.0` было `6941` |
+| `appVersion` | `"26.45.0"` | В `26.43.0` было `"26.43.0"` |
+| `buildNumber` | `6960` | В `26.43.0` было `6941` |
 | `arch` | `"arm64-v8a"` | Также поддержаны `armeabi-v7a`, `x86_64`, `x86` |
 | `osVersion` | `"Android 14"` | Формат `"Android %s"` |
 | `locale` / `deviceLocale` | `"ru"` | Язык локали |
@@ -134,7 +134,7 @@ $$\text{out}[0..32] = \text{SHA256}(\text{sigHash} \parallel \text{seed}_{8} \pa
 $$\text{out}[32..64] = \text{SHA256}(\text{dexMeta} \parallel \text{seed}_{8} \parallel \text{deviceId})$$
 $$\text{out}[64..96] = \text{SHA256}(\text{soMeta} \parallel \text{seed}_{8} \parallel \text{deviceId})$$
 
-Актуальные хэши для `26.43.0` и `26.44.0` вынесены в [INTEGRITY_NOTES.md](./INTEGRITY_NOTES.md) и `crates/max-integrity`. При отсутствии корректного blob сервер может формально вернуть `OK` на `AUTH_REQUEST`, но молча не отправить SMS.
+Хэши для версий от `26.43.0` до `26.45.0` вынесены в [INTEGRITY_NOTES.md](./INTEGRITY_NOTES.md) и `crates/max-integrity`. При отсутствии корректного blob сервер может формально вернуть `OK` на `AUTH_REQUEST`, но молча не отправить SMS.
 
 ---
 

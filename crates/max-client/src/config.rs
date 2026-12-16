@@ -233,7 +233,10 @@ impl MaxClientBuilder {
 
         if self.config.integrity.is_none()
             && self.config.apk_path.is_none()
-            && matches!(record.user_agent.app_version.as_str(), "26.43.0" | "26.44.0")
+            && matches!(
+                record.user_agent.app_version.as_str(),
+                "26.43.0" | "26.44.0" | "26.44.1"
+            )
         {
             record.user_agent = record
                 .user_agent

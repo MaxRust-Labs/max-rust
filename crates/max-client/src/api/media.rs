@@ -80,13 +80,45 @@ pub fn compute_thumbhash_preview(rgba: &[u8], width: u32, height: u32) -> Vec<u8
     vec![0x01, luma, avg_r, avg_g, avg_b, aspect]
 }
 
+/// MAX 26.45 upload-retry-with-new-url configuration. At most one fresh URL per upload.
+#[cfg(feature = "media")]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct UploadRetryPolicy {
+    pub enabled: bool,
+    #[serde(rename = "http")]
+    pub http_status_codes: Vec<u16>,
+    #[serde(rename = "response")]
+    pub response_body_codes: Vec<i32>,
+}
+
+#[cfg(feature = "media")]
+enum UploadKind {
+    Photo,
+    File,
+    Video(i32),
+}
+
 pub struct MediaApi<'a> {
+    #[cfg(feature = "media")]
+    retry: UploadRetryPolicy,
     client: &'a MaxClient,
 }
 
 impl<'a> MediaApi<'a> {
     pub(crate) fn new(client: &'a MaxClient) -> Self {
-        Self { client }
+        Self {
+            client,
+            #[cfg(feature = "media")]
+            retry: UploadRetryPolicy::default(),
+        }
+    }
+
+    /// Apply a retry policy to uploads made through this handle, including upload_and_send_*.
+    #[cfg(feature = "media")]
+    pub fn with_upload_retry(mut self, policy: UploadRetryPolicy) -> Self {
+        self.retry = policy;
+        self
     }
 
     pub async fn request_photo_upload(
@@ -171,23 +203,9 @@ impl<'a> MediaApi<'a> {
         filename: &str,
         bytes: Vec<u8>,
     ) -> Result<serde_json::Value, ClientError> {
-        let upload = self.request_photo_upload(1, None).await?;
-        let part = reqwest::multipart::Part::bytes(bytes).file_name(filename.to_owned());
-        let form = reqwest::multipart::Form::new().part("file", part);
-        let resp = reqwest::Client::new()
-            .post(&upload.url)
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|e| ClientError::Http(e.to_string()))?;
-        let status = resp.status();
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| ClientError::Http(e.to_string()))?;
-        if !status.is_success() {
-            return Err(ClientError::Http(format!("HTTP {status}: {body}")));
-        }
+        let (_, _, body) = self
+            .upload_bytes(filename, bytes, UploadKind::Photo)
+            .await?;
         serde_json::from_str(&body).map_err(|e| ClientError::Http(e.to_string()))
     }
 
@@ -197,26 +215,8 @@ impl<'a> MediaApi<'a> {
         filename: &str,
         bytes: Vec<u8>,
     ) -> Result<(i64, Option<String>), ClientError> {
-        let upload = self.request_file_upload(1).await?;
-        let target = upload
-            .info
-            .into_iter()
-            .next()
-            .ok_or_else(|| ClientError::Http("FILE_UPLOAD returned empty info list".to_owned()))?;
-        let part = reqwest::multipart::Part::bytes(bytes).file_name(filename.to_owned());
-        let form = reqwest::multipart::Form::new().part("file", part);
-        let resp = reqwest::Client::new()
-            .post(&target.url)
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|e| ClientError::Http(e.to_string()))?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(ClientError::Http(format!("HTTP {status}: {body}")));
-        }
-        Ok((target.file_id, target.token))
+        let (id, token, _) = self.upload_bytes(filename, bytes, UploadKind::File).await?;
+        Ok((id, token))
     }
 
     #[cfg(feature = "media")]
@@ -226,33 +226,95 @@ impl<'a> MediaApi<'a> {
         bytes: Vec<u8>,
         video_type: i32,
     ) -> Result<(i64, Option<String>), ClientError> {
-        let uploader_type = if video_type == 1 {
-            Some("VIDEO_MSG".to_owned())
-        } else {
-            None
-        };
-        let upload = self
-            .request_video_upload(video_type, 1, uploader_type)
+        let (id, token, _) = self
+            .upload_bytes(filename, bytes, UploadKind::Video(video_type))
             .await?;
-        let target = upload
-            .info
-            .into_iter()
-            .next()
-            .ok_or_else(|| ClientError::Http("VIDEO_UPLOAD returned empty info list".to_owned()))?;
-        let part = reqwest::multipart::Part::bytes(bytes).file_name(filename.to_owned());
-        let form = reqwest::multipart::Form::new().part("file", part);
-        let resp = reqwest::Client::new()
-            .post(&target.url)
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|e| ClientError::Http(e.to_string()))?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(ClientError::Http(format!("HTTP {status}: {body}")));
+        Ok((id, token))
+    }
+
+    #[cfg(feature = "media")]
+    async fn upload_bytes(
+        &self,
+        filename: &str,
+        bytes: Vec<u8>,
+        kind: UploadKind,
+    ) -> Result<(i64, Option<String>, String), ClientError> {
+        let bytes = bytes::Bytes::from(bytes);
+        let http = reqwest::Client::new();
+        let mut can_refresh = self.retry.enabled;
+        loop {
+            let (url, id, token) = match kind {
+                UploadKind::Photo => (self.request_photo_upload(1, None).await?.url, 0, None),
+                UploadKind::File => {
+                    let target = self
+                        .request_file_upload(1)
+                        .await?
+                        .info
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| {
+                            ClientError::Http("FILE_UPLOAD returned empty info list".to_owned())
+                        })?;
+                    (target.url, target.file_id, target.token)
+                }
+                UploadKind::Video(video_type) => {
+                    let uploader = (video_type == 1).then(|| "VIDEO_MSG".to_owned());
+                    let target = self
+                        .request_video_upload(video_type, 1, uploader)
+                        .await?
+                        .info
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| {
+                            ClientError::Http("VIDEO_UPLOAD returned empty info list".to_owned())
+                        })?;
+                    (target.url, target.video_id, target.token)
+                }
+            };
+            let part =
+                reqwest::multipart::Part::stream_with_length(bytes.clone(), bytes.len() as u64)
+                    .file_name(filename.to_owned());
+            let form = reqwest::multipart::Form::new().part("file", part);
+            let resp = http
+                .post(url)
+                .multipart(form)
+                .send()
+                .await
+                .map_err(|e| ClientError::Http(e.to_string()))?;
+            let status = resp.status();
+            if can_refresh
+                && self.retry.http_status_codes.contains(&status.as_u16())
+                && !status.is_success()
+            {
+                can_refresh = false;
+                continue;
+            }
+            if status.is_success()
+                && !matches!(kind, UploadKind::Photo)
+                && (!self.retry.enabled || self.retry.response_body_codes.is_empty())
+            {
+                return Ok((id, token, String::new()));
+            }
+            let body = resp
+                .text()
+                .await
+                .map_err(|e| ClientError::Http(e.to_string()))?;
+            let retry_code = self.retry.enabled
+                && !self.retry.response_body_codes.is_empty()
+                && serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| v.get("code")?.as_i64())
+                    .and_then(|n| i32::try_from(n).ok())
+                    .is_some_and(|code| self.retry.response_body_codes.contains(&code));
+            if can_refresh && retry_code {
+                can_refresh = false;
+                continue;
+            }
+            if !status.is_success() || retry_code {
+                return Err(ClientError::Http(format!("HTTP {status}: {body}")));
+            }
+            return Ok((id, token, body));
         }
-        Ok((target.video_id, target.token))
     }
 
     #[cfg(feature = "media")]

@@ -236,6 +236,26 @@ pub struct ChatSearchResponse {
     pub marker: Option<String>,
 }
 
+/// MSG_GET_REACTIONS (180), including comment threads (ys5.java).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MsgGetReactionsRequest {
+    pub chat_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub post_id: Option<i64>,
+    pub message_ids: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MsgGetReactionsResponse {
+    #[serde(
+        rename = "messagesReactions",
+        default,
+        deserialize_with = "lenient::i64_map"
+    )]
+    pub messages_reactions: std::collections::BTreeMap<i64, MessageReactionInfo>,
+}
+
 /// Request payload for `PUBLIC_SEARCH (60)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicSearchRequest {

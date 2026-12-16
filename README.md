@@ -10,7 +10,7 @@
   <strong>English</strong> · <a href="./docs/README.md">Русская версия</a> &nbsp;·&nbsp; <a href="./docs/architecture.md">Architecture</a> &nbsp;·&nbsp; <a href="./docs/protocol.md">Protocol Spec</a> &nbsp;·&nbsp; <a href="./docs/cookbook.md">Cookbook</a>
 </p>
 
-Modular, async, type-safe Rust SDK, `sans-I/O` protocol core, and Ratatui terminal client for the native **MAX** binary mobile protocol (`26.44.0`, `buildNumber = 6948`, `ver = 10`).
+Modular, async, type-safe Rust SDK, `sans-I/O` protocol core, and Ratatui terminal client for the native **MAX** binary mobile protocol (`26.45.0`, `buildNumber = 6960`, `ver = 10`). [MAX 26.45 SDK examples](./docs/max-26.45.md)
 
 Direct `TCP + TLS` binary transport (`LZ4`/`Zstd` + `MessagePack`) — no headless browser, no WebSocket wrappers, and no fragile web scraping.
 
@@ -26,7 +26,7 @@ Direct `TCP + TLS` binary transport (`LZ4`/`Zstd` + `MessagePack`) — no headle
 ## Highlights
 
 - **Native binary transport (`ver = 10`):** raw `TCP + TLS` (`TLSv1.2`/`1.3`, `TCP_NODELAY`), 10-byte big-endian frame headers, `LZ4` / `Zstd` payload compression, and `MessagePack` serialization with proper `bin` encoding for `byte[]` fields and lenient response deserializers.
-- **Session seed attestation (`max-integrity`):** built-in `CallsSdkInitializer.initializeSessionSeed` constants for MAX `26.43.0` / `26.44.0` across 4 ABIs (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`), plus dynamic extraction directly from an `.apk` (`--apk` / `.apk_integrity(...)`).
+- **Session seed attestation (`max-integrity`):** built-in `CallsSdkInitializer.initializeSessionSeed` constants for MAX `26.43.0` / `26.44.0` / `26.44.1` / `26.45.0` across 4 ABIs (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`), plus dynamic extraction directly from an `.apk` (`--apk` / `.apk_integrity(...)`).
 - **Resilient networking (`max-transport-native`):** bundled Russian Ministry of Digital root CAs, `SOCKS5` / `HTTP CONNECT` proxying, fallback endpoint chains, and configurable reconnect backoff.
 - **Ergonomic async SDK (`max-client`):** lightweight `Clone` handle `MaxClient`, 11 domain APIs (`auth`, `messages`, `chats`, `contacts`, `folders`, `polls`, `sessions`, `media`, `stickers`, `stories`, `calls`), broadcast `Update` stream, automatic `NOTIF_MESSAGE` ACK, keepalive `PING`, in-memory `ClientCache`, and typed `raw_rpc::<Req, Resp>` for all **192 opcodes**.
 - **Optional Cargo features:** `sqlite` (`sqlx` cache, outbox, E2EE keys), `media` + `media-encode` (`ffmpeg` Opus voice & `384x384` MP4 video notes), `e2ee` (`X25519` + `HKDF-SHA256` + `ChaCha20-Poly1305`), `webrtc` (`CallMediaEngine`), and `proxy`.
@@ -126,7 +126,7 @@ Runnable examples in [`crates/max-client/examples`](./crates/max-client/examples
 | [docs/cookbook.md](./docs/cookbook.md) | SDK recipes, auth flows, media, SQLite, E2EE, `raw_rpc`, CLI & TUI shortcuts |
 | [docs/architecture.md](./docs/architecture.md) | Crate graph, Cargo features, `ActorRuntime` data flow, APK update guide |
 | [docs/protocol.md](./docs/protocol.md) | `ver = 10` wire spec, `LZ4`/`Zstd`, `MessagePack` nuances, 192 opcodes |
-| [docs/INTEGRITY_NOTES.md](./docs/INTEGRITY_NOTES.md) | `initializeSessionSeed` analysis & reference hashes (`26.43.0` / `26.44.0`) |
+| [docs/INTEGRITY_NOTES.md](./docs/INTEGRITY_NOTES.md) | `initializeSessionSeed` analysis & reference hashes (`26.43.0` / `26.44.0` / `26.44.1` / `26.45.0`) |
 
 ---
 

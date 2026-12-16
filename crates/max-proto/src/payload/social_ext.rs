@@ -446,6 +446,191 @@ pub struct StoryStats {
     pub replies: i32,
 }
 
+/// Numeric owner type from nok.java. Unknown types are preserved on receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct StoryOwnerKind(pub u8);
+
+impl StoryOwnerKind {
+    pub const USER: Self = Self(0);
+    pub const CHAT: Self = Self(1);
+    pub const CHANNEL: Self = Self(2);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoryOwner {
+    #[serde(rename = "ownerId", deserialize_with = "lenient::i64_lenient")]
+    pub owner_id: i64,
+    #[serde(rename = "type")]
+    pub kind: StoryOwnerKind,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StoriesByOwnersRequest {
+    pub owners: Vec<StoryOwner>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PeerStories {
+    pub owner: StoryOwner,
+    #[serde(default)]
+    pub stories: Vec<Story>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoriesByOwnersResponse {
+    #[serde(default)]
+    pub peer_stories: Vec<PeerStories>,
+    #[serde(default)]
+    pub stories_previews: Vec<rmpv::Value>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OwnerStoriesRequest {
+    pub owner: StoryOwner,
+    #[serde(rename = "storyIds")]
+    pub story_ids: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OwnerStoryRequest {
+    pub owner: StoryOwner,
+    #[serde(rename = "storyId")]
+    pub story_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reaction: Option<StoryReaction>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StoryReaction {
+    #[serde(rename = "reactionType")]
+    kind: u8,
+    pub id: String,
+}
+
+impl StoryReaction {
+    pub fn emoji(id: impl Into<String>) -> Self {
+        Self {
+            kind: 0,
+            id: id.into(),
+        }
+    }
+    pub fn sticker(id: impl Into<String>) -> Self {
+        Self {
+            kind: 1,
+            id: id.into(),
+        }
+    }
+}
+
+/// MAX 26.45 stories-default-ttl-options indexes durations in milliseconds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(i32)]
+pub enum StoryTtl {
+    Hours6 = 6 * 3_600_000,
+    Hours12 = 12 * 3_600_000,
+    #[default]
+    Hours24 = 24 * 3_600_000,
+    Hours48 = 48 * 3_600_000,
+}
+
+impl StoryTtl {
+    pub fn from_option(index: i32) -> Self {
+        match index {
+            0 => Self::Hours6,
+            1 => Self::Hours12,
+            3 => Self::Hours48,
+            _ => Self::Hours24,
+        }
+    }
+}
+
+impl Serialize for StoryTtl {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_i32(*self as i32)
+    }
+}
+
+/// Fractions of the story canvas. Rotation is measured in degrees.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct StoryCoordinates {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub rotation: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoryLink {
+    pub url: String,
+}
+
+/// Clickable LINK (0) or STICKERPOST (1) layer, as encoded by t1h.java.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoryLayer {
+    #[serde(rename = "type")]
+    kind: u8,
+    pub coordinates: StoryCoordinates,
+    pub clickable_link: StoryLink,
+}
+
+impl StoryLayer {
+    pub fn link(url: impl Into<String>, mut coordinates: StoryCoordinates) -> Self {
+        coordinates.rotation = coordinates.rotation.rem_euclid(360.0);
+        Self {
+            kind: 0,
+            coordinates,
+            clickable_link: StoryLink { url: url.into() },
+        }
+    }
+
+    /// Pass the stories-stickerpost-layer flag. Disabled clients send a regular link.
+    pub fn sticker_post(
+        url: impl Into<String>,
+        coordinates: StoryCoordinates,
+        enabled: bool,
+    ) -> Self {
+        Self {
+            kind: u8::from(enabled),
+            ..Self::link(url, coordinates)
+        }
+    }
+
+    pub fn is_sticker_post(&self) -> bool {
+        self.kind == 1
+    }
+}
+
+/// A story inside the 26.45 STORIES_SEND array. Settings are the Android bit mask.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoryDraft {
+    pub cid: i64,
+    pub settings: i32,
+    pub media: rmpv::Value,
+    pub expiration: StoryTtl,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<StoryLayer>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub blacklist_ids: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StoriesBatchRequest {
+    pub stories: Vec<StoryDraft>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoriesBatchResponse {
+    #[serde(default)]
+    pub stories: Vec<Story>,
+    pub stories_preview: Option<rmpv::Value>,
+}
+
 /// Story privacy / publishing settings inside `STORIES_SEND (215)`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct StorySettings {
@@ -468,6 +653,11 @@ pub struct StorySettings {
 /// Story item returned by `STORIES_*` endpoints and `NOTIF_STORIES_UPDATE (216)`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Story {
+    /// MAX 26.45 nested owner. Legacy payloads use the flat owner_id below.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<StoryOwner>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiration: Option<i64>,
     #[serde(default, deserialize_with = "lenient::i64_lenient")]
     pub id: i64,
     #[serde(
@@ -509,6 +699,20 @@ pub struct Story {
         skip_serializing_if = "Option::is_none"
     )]
     pub my_reaction: Option<Reaction>,
+}
+
+impl Story {
+    pub fn effective_owner_id(&self) -> i64 {
+        self.owner.map_or(self.owner_id, |owner| owner.owner_id)
+    }
+
+    /// Keep unknown layers in the raw payload and expose recognized clickable layers.
+    pub fn clickable_layers(&self) -> impl Iterator<Item = StoryLayer> + '_ {
+        self.layers.iter().filter_map(|raw| {
+            let layer: StoryLayer = rmpv::ext::from_value(raw.clone()).ok()?;
+            (layer.kind <= 1).then_some(layer)
+        })
+    }
 }
 
 /// Per-owner story feed inside `StoriesListResponse`.
