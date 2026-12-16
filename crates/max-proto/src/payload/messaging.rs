@@ -759,6 +759,41 @@ mod tests {
     use crate::{Opcode, Packet, PacketCmd};
 
     #[test]
+    fn typing_event_ignores_unknown_nested_fields() {
+        #[derive(Serialize)]
+        struct FutureMetadata {
+            indicator: bool,
+        }
+
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct FutureTypingEvent {
+            chat_id: i64,
+            user_id: i64,
+            #[serde(rename = "type")]
+            typing_type: &'static str,
+            extra: FutureMetadata,
+        }
+
+        let event = FutureTypingEvent {
+            chat_id: 42,
+            user_id: 7,
+            typing_type: "typing",
+            extra: FutureMetadata { indicator: true },
+        };
+        let encoded = rmp_serde::to_vec_named(&event).unwrap();
+        let decoded: NotifTyping = rmp_serde::from_slice(&encoded).unwrap();
+        assert_eq!(
+            decoded,
+            NotifTyping {
+                chat_id: 42,
+                user_id: 7,
+                typing_type: Some("typing".into()),
+            }
+        );
+    }
+
+    #[test]
     fn messaging_requests_roundtrip_msgpack() {
         let hist = ChatHistoryRequest::new(100, 1_700_000_000_000, 40, 0);
         let pkt =
