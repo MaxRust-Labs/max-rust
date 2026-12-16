@@ -6,6 +6,7 @@ license.workspace = true
 
 [features]
 default = ["json-store"]
+full = ["json-store", "media", "media-encode", "proxy", "sqlite", "webrtc", "e2ee"]
 json-store = []
 media = ["dep:reqwest", "dep:bytes"]
 media-encode = []
