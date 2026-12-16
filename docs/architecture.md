@@ -1,6 +1,6 @@
 # Архитектура `max-rust`
 
-`max-rust` — модульный Rust SDK и CLI/TUI-клиент для нативного мобильного протокола MAX (`26.44.0`, `buildNumber = 6948`, `ver = 10`).
+`max-rust` — модульный Rust SDK для нативного мобильного протокола MAX (`26.45.0`, `buildNumber = 6960`, `ver = 10`).
 
 > [!NOTE]
 > `max-rust` — независимая неофициальная разработка. Проект и его авторы **никак не связаны и не аффилированы с VK, MAX** или ООО «Коммуникационная платформа». Подробнее — в [README.md](./README.md).
@@ -9,7 +9,7 @@
 
 ## 1. Структура Workspace
 
-Workspace разделён на 7 сфокусированных крейтов так, чтобы вы могли взять как готовый высокоуровневый SDK (`max-client`), так и чистое протокольное или `sans-I/O` ядро (`max-proto`, `max-core`) без привязки к `tokio` и сети.
+Workspace разделён на 5 крейтов так, чтобы вы могли взять как готовый высокоуровневый SDK (`max-client`), так и чистое протокольное или `sans-I/O` ядро (`max-proto`, `max-core`) без привязки к `tokio` и сети.
 
 ```mermaid
 flowchart LR
@@ -18,25 +18,21 @@ flowchart LR
     core["max-core\n(sans-I/O MobileSession, state machine)"]
     transport["max-transport-native\n(TCP+TLS, Минцифры CA, SOCKS5/HTTP proxy)"]
     client["max-client\n(async MaxClient, RPC, Cache, SQLite, Media, E2EE, Calls)"]
-    cli["max-cli\n(CLI-команды + Ratatui TUI)"]
 
     proto --> core
     integrity --> core
     proto --> transport
     core --> client
     transport --> client
-    client --> cli
 ```
 
 | Крейт | Назначение | Ключевые модули и типы |
 | :--- | :--- | :--- |
 | **`max-proto`** | Проволочный формат, сериализация и все типы протокола | `frame.rs` (`Packet`, `PacketHeader`, `PacketCmd`), `opcode.rs` (`Opcode`), `payload/{auth,session,error,messaging,social,social_ext,types}.rs`, `DevicePreset`, `OutgoingAttach` |
-| **`max-integrity`** | Аттестация `CallsSdkInitializer.initializeSessionSeed` | `lib.rs` (встроенные константы `26.43.0` и `26.44.0`, `IntegrityBaseline`), `apk.rs` (фича `apk` по умолчанию: чтение APK Signing Block v2/v3 и `.dex`/`.so`) |
+| **`max-integrity`** | Аттестация `CallsSdkInitializer.initializeSessionSeed` | `lib.rs` (встроенные константы от `26.43.0` до `26.45.0`, `IntegrityBaseline`), `apk.rs` (фича `apk` по умолчанию: чтение APK Signing Block v2/v3 и `.dex`/`.so`) |
 | **`max-core`** | Чистое **sans-I/O** ядро протокольной сессии | `session.rs` (`MobileSession`, `SessionAction`, `SessionEvent`, авто-ACK на `NOTIF_MESSAGE`, выбор baseline по `appVersion`), `traits.rs` (`SessionRecord`, `AuthCheckpoint`, `SessionStore`, `MemoryStore`) |
 | **`max-transport-native`** | Асинхронный транспорт TCP + TLS и прокси | `tls.rs` (`TcpTlsTransport`, `TrustConfig`, `GenericPacketReader`/`Writer`), `proxy.rs` (`ProxyConfig`: `SOCKS5`, `HTTP CONNECT`) |
 | **`max-client`** | Высокоуровневый async SDK (`Clone`-хэндл `MaxClient`) | `api/*`, `config.rs` (`MaxClientBuilder`), `runtime.rs` (`ActorRuntime`, `oneshot` RPC, keepalive, авто-реконнект), `cache.rs` (`ClientCache`), `store/{mod,sqlite}.rs`, `e2ee.rs`, `update.rs` (`Update`) |
-| **`max-cli`** | Консольный клиент и терминальный мессенджер | `main.rs` (27 подкоманд), `state.rs`, `tui/*` (Ratatui TUI) |
-| **`max-android-ffi`** | UniFFI-мост для нативного Android-приложения | `bridge.rs`, `dto.rs`, `lib.rs`, `uniffi-bindgen` |
 
 ---
 
@@ -84,7 +80,6 @@ sequenceDiagram
 | `webrtc` | Нет | Интеграция `WebRtcCallSession` (`CallMediaEngine`) для звонков |
 | `e2ee` | Нет | Клиентское сквозное шифрование `E2eeManager` (`X25519` + `HKDF-SHA256` + `ChaCha20-Poly1305`) |
 
-> `crates/max-cli` включает `sqlite`, `proxy`, `media`, `media-encode` и `e2ee`.
 > `crates/max-integrity` имеет фичу `apk` (включена по умолчанию); `max-core` подключает её с `default-features = false`, сохраняя чистый `sans-I/O` без файловой системы и `zip`.
 
 ---
@@ -112,17 +107,9 @@ sequenceDiagram
 
 ---
 
-## 5. Команды `max-cli`
+## 5. Приложения
 
-- **Сессия и интерфейс:** `probe`, `auth`, `login`, `tui` (`chat`), `sessions`, `sessions-terminate`, `two-fa`.
-- **Чаты и сообщения:** `chats`, `history`, `send` (`--silent`, `--schedule`, `--no-notify-sender`), `send-contact`, `search`, `react`, `msg-get`, `send-media`, `transcribe`.
-- **Контакты, папки, ссылки:** `whois`, `folders`, `folder-update` (`--include`, `--exclude`, `--filters`, `--options`, `--emoji`), `folder-delete`, `links`, `link-create`, `link-info`.
-- **Медиа-сервисы и безопасность:** `stickers`, `stories`, `calls`, `e2ee`.
-- **Общие флаги:** `--host`, `--port`, `--session-file`, `--sqlite`, `--apk <PATH>`, `--proxy <URL>`, `--fallback <HOST:PORT>`.
-
-Подробные флаги и горячие клавиши TUI описаны в [cookbook.md](./cookbook.md#8-шпаргалка-по-max-cli-и-горячим-клавишам-tui).
-
----
+[MaxCLI](https://github.com/MaxRust-Labs/max-cli) и [MaxGram](https://github.com/MaxRust-Labs/max-android) подключают SDK как внешнюю зависимость. Мост UniFFI находится в [репозитории Android](https://github.com/MaxRust-Labs/max-android/tree/main/rust/max-android-ffi).
 
 ## 6. Обновление под новые версии APK
 

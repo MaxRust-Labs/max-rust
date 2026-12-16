@@ -1,0 +1,15 @@
+# Changelog
+
+## 0.1.2
+
+The workspace now contains five Rust libraries for the MAX mobile protocol.
+The public library API and session formats are unchanged from 0.1.1.
+
+- Build the [terminal client](https://github.com/MaxRust-Labs/max-cli) in its own repository.
+- Build [MaxGram and its UniFFI bridge](https://github.com/MaxRust-Labs/max-android) from the Android repository.
+- CLI and Android dependencies no longer enable optional SDK features implicitly in workspace builds. Select the features your application uses explicitly.
+- CI tests both the default workspace and the optional features used by the applications.
+
+## 0.1.1
+
+[Mobile SDK for MAX 26.45.0](docs/max-26.45.md)

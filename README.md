@@ -8,12 +8,11 @@
 
 [0.2.0 roadmap](https://github.com/MaxRust-Labs/max-rust/blob/main/ROADMAP.md) · [Milestone](https://github.com/MaxRust-Labs/max-rust/milestone/1) · [All roadmaps](https://github.com/MaxRust-Labs/.github/blob/main/ROADMAP.md)
 
-
 <p align="center">
   <strong>English</strong> · <a href="./docs/README.md">Русская версия</a> &nbsp;·&nbsp; <a href="./docs/architecture.md">Architecture</a> &nbsp;·&nbsp; <a href="./docs/protocol.md">Protocol Spec</a> &nbsp;·&nbsp; <a href="./docs/cookbook.md">Cookbook</a>
 </p>
 
-Modular, async, type-safe Rust SDK, `sans-I/O` protocol core, and Ratatui terminal client for the native **MAX** binary mobile protocol (`26.45.0`, `buildNumber = 6960`, `ver = 10`). [MAX 26.45 SDK examples](./docs/max-26.45.md)
+Modular, async, type-safe Rust SDK with a `sans-I/O` protocol core for the native **MAX** binary mobile protocol (`26.45.0`, `buildNumber = 6960`, `ver = 10`). [MAX 26.45 SDK examples](./docs/max-26.45.md)
 
 Direct `TCP + TLS` binary transport (`LZ4`/`Zstd` + `MessagePack`) — no headless browser, no WebSocket wrappers, and no fragile web scraping.
 
@@ -29,12 +28,11 @@ Direct `TCP + TLS` binary transport (`LZ4`/`Zstd` + `MessagePack`) — no headle
 ## Highlights
 
 - **Native binary transport (`ver = 10`):** raw `TCP + TLS` (`TLSv1.2`/`1.3`, `TCP_NODELAY`), 10-byte big-endian frame headers, `LZ4` / `Zstd` payload compression, and `MessagePack` serialization with proper `bin` encoding for `byte[]` fields and lenient response deserializers.
-- **Session seed attestation (`max-integrity`):** built-in `CallsSdkInitializer.initializeSessionSeed` constants for MAX `26.43.0` / `26.44.0` / `26.44.1` / `26.45.0` across 4 ABIs (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`), plus dynamic extraction directly from an `.apk` (`--apk` / `.apk_integrity(...)`).
+- **Session seed attestation (`max-integrity`):** built-in `CallsSdkInitializer.initializeSessionSeed` constants for MAX `26.43.0` / `26.44.0` / `26.44.1` / `26.45.0` across 4 ABIs (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`), plus dynamic extraction directly from an `.apk` (`.apk_integrity(...)`).
 - **Resilient networking (`max-transport-native`):** bundled Russian Ministry of Digital root CAs, `SOCKS5` / `HTTP CONNECT` proxying, fallback endpoint chains, and configurable reconnect backoff.
 - **Ergonomic async SDK (`max-client`):** lightweight `Clone` handle `MaxClient`, 11 domain APIs (`auth`, `messages`, `chats`, `contacts`, `folders`, `polls`, `sessions`, `media`, `stickers`, `stories`, `calls`), broadcast `Update` stream, automatic `NOTIF_MESSAGE` ACK, keepalive `PING`, in-memory `ClientCache`, and typed `raw_rpc::<Req, Resp>` for all **192 opcodes**.
 - **Optional Cargo features:** `sqlite` (`sqlx` cache, outbox, E2EE keys), `media` + `media-encode` (`ffmpeg` Opus voice & `384x384` MP4 video notes), `e2ee` (`X25519` + `HKDF-SHA256` + `ChaCha20-Poly1305`), `webrtc` (`CallMediaEngine`), and `proxy`.
 - **Clean `sans-I/O` core (`max-core`):** pluggable into custom event loops, transports, or FFI targets without Tokio.
-- **Terminal messenger (`max-cli tui`):** interactive Ratatui client with history, replies, edits, deletes, reactions, search, and mouse support.
 
 ---
 
@@ -47,31 +45,18 @@ Direct `TCP + TLS` binary transport (`LZ4`/`Zstd` + `MessagePack`) — no headle
 | [`max-core`](./crates/max-core) | Pure `sans-I/O` `MobileSession` state machine and session traits |
 | [`max-transport-native`](./crates/max-transport-native) | Async `TCP + TLS` transport, bundled root CAs, and `SOCKS5` / `HTTP CONNECT` |
 | [`max-client`](./crates/max-client) | High-level async `MaxClient`, actor runtime, cache, SQLite, media, E2EE, calls |
-| [`max-cli`](./crates/max-cli) | CLI subcommands (`probe`, `auth`, `login`, `tui`, etc.) and Ratatui TUI |
-| [`max-android-ffi`](./crates/max-android-ffi) | UniFFI bridge bindings for native mobile targets |
 
 ---
 
 ## 60-Second Quick Start
 
-### Try the CLI & TUI
+Applications · [MaxCLI](https://github.com/MaxRust-Labs/max-cli) · [MaxGram / UniFFI](https://github.com/MaxRust-Labs/max-android)
 
-```sh
-# 1. Verify TCP+TLS + SESSION_INIT + PING against api2.oneme.ru:443
-cargo run -p max-cli -- probe
-
-# 2. Authenticate via SMS code (and 2FA password if enabled); saves max.session.json
-cargo run -p max-cli -- auth --phone +79990001122
-
-# 3. Launch the terminal messenger
-cargo run -p max-cli -- tui
-```
-
-### Use `max-client` in Rust
+### Use the SDK
 
 ```toml
 [dependencies]
-max-client = { git = "https://github.com/stipic159/max-rust" }
+max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", tag = "v0.1.2" }
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -126,7 +111,7 @@ Runnable examples in [`crates/max-client/examples`](./crates/max-client/examples
 | Document | Contents |
 | :--- | :--- |
 | [docs/README.md](./docs/README.md) | Russian overview & quick start |
-| [docs/cookbook.md](./docs/cookbook.md) | SDK recipes, auth flows, media, SQLite, E2EE, `raw_rpc`, CLI & TUI shortcuts |
+| [docs/cookbook.md](./docs/cookbook.md) | SDK recipes, auth flows, media, SQLite, E2EE, `raw_rpc` |
 | [docs/architecture.md](./docs/architecture.md) | Crate graph, Cargo features, `ActorRuntime` data flow, APK update guide |
 | [docs/protocol.md](./docs/protocol.md) | `ver = 10` wire spec, `LZ4`/`Zstd`, `MessagePack` nuances, 192 opcodes |
 | [docs/INTEGRITY_NOTES.md](./docs/INTEGRITY_NOTES.md) | `initializeSessionSeed` analysis & reference hashes (`26.43.0` / `26.44.0` / `26.44.1` / `26.45.0`) |

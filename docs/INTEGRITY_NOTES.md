@@ -194,7 +194,7 @@ function calculateMeta(apkPath, ext, sizeLimit, filterByArch, abi) -> byte[32]:
 - **`max-proto` (`crates/max-proto/src/payload/session.rs`) & `max-core` (`crates/max-core/src/traits.rs`, `session.rs`) — выравнивание `SESSION_INIT (6)` с реальным APK (`hyl.java`, `rn6.java`, `c7d.java`, `f5o.java`):**
   - `osVersion`: `"Android 14"` (было `"14"`), `deviceLocale`: `"ru"` (было `"ru_RU"`), `deviceName`: `"Google Pixel 8"` (было `"Pixel 8"`), `screen`: `"420dpi 420dpi 1080x2400"` (было невозможным `"xxhdpi 420dpi 1080x2400"`), `pushDeviceType`: `Some("GCM")`.
   - `deviceId`: 16-символьный lowercase hex (`ANDROID_ID`, было UUIDv4), `clientSessionId`: `1` (счётчик, было timestamp), `mt_instanceid`: `Some(UUIDv4)`.
-- **`max-cli` (`crates/max-cli/src/main.rs`):**
+- **`max-cli` ([src/main.rs](https://github.com/MaxRust-Labs/max-cli/blob/main/src/main.rs)):**
   - Добавлен опциональный флаг `--apk <PATH>` для динамического расчёта `IntegrityBaseline::from_apk` под `user_agent.arch`; без флага используются встроенные константы MAX 26.43.0.
 - Проверка всего workspace: `cargo test --workspace` — 13/13 тестов пройдены без предупреждений.
 
