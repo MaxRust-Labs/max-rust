@@ -118,6 +118,14 @@ Runnable examples in [`crates/max-client/examples`](./crates/max-client/examples
 
 ---
 
+## Try it without a MAX account
+
+[This integration test](./crates/max-client/tests/mock_client.rs#L125-L187) runs the real client against an in-memory server. It sends folder and session requests concurrently, then replies in reverse order. The test checks that each caller gets the right result. No MAX account or connection to MAX is required.
+
+```sh
+cargo test -p max-client --test mock_client session_init_login_and_out_of_order_concurrent_rpcs
+```
+
 ## Build & Verification
 
 ```sh
