@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: ["main"]
+    branches: ["main", "ci/sdk-0.2-integration"]
   pull_request:
     branches: ["main"]
 
@@ -42,7 +42,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Check minimal and default SDK from outside the workspace
+      - name: Check SDK feature combinations from outside the workspace
         shell: bash
         run: |
           consumer="$(mktemp -d)"
@@ -52,8 +52,16 @@ jobs:
               let _builder = max_client::MaxClient::builder();
           }
           RS
-          for default_features in false true; do
-            echo "Checking standalone consumer (default features: $default_features)"
+          failures=0
+          for config in minimal default json-store media media-encode proxy sqlite webrtc e2ee full; do
+            default_features=false
+            features='[]'
+            case "$config" in
+              default) default_features=true ;;
+              minimal) ;;
+              *) features="[\"$config\"]" ;;
+            esac
+            echo "Checking standalone consumer: $config"
             cat > "$consumer/Cargo.toml" <<TOML
           [package]
           name = "max-sdk-smoke-consumer"
@@ -61,7 +69,11 @@ jobs:
           edition = "2021"
 
           [dependencies]
-          max-client = { path = "$GITHUB_WORKSPACE/crates/max-client", default-features = $default_features }
+          max-client = { path = "$GITHUB_WORKSPACE/crates/max-client", default-features = $default_features, features = $features }
           TOML
-            cargo check --manifest-path "$consumer/Cargo.toml"
+            if ! cargo check --manifest-path "$consumer/Cargo.toml"; then
+              echo "::error::Standalone SDK configuration failed: $config"
+              failures=1
+            fi
           done
+          exit "$failures"

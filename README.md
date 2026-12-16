@@ -106,6 +106,24 @@ Runnable examples in [`crates/max-client/examples`](./crates/max-client/examples
 
 ---
 
+## Client configuration and feature limits
+
+The [builder](./crates/max-client/src/config.rs) uses an in-memory store unless you select another one. The default `json-store` feature makes `json_store()` available; it does not create a file by itself.
+
+| What you can configure | Builder methods | Required feature |
+| --- | --- | --- |
+| Store supplied by the caller | `store`, `store_arc` | None |
+| Connection, request, and keepalive timeouts | `connect_timeout`, `request_timeout`, `keepalive_interval` | None |
+| Automatic reconnect and backoff | `auto_reconnect`, `reconnect_backoff` | None |
+| Connector supplied by the caller | `connector`, `connector_arc` | None |
+| JSON file storage | `json_store` | `json-store` (enabled by default) |
+| SQLite storage | `sqlite_store`, `sqlite_path` | `sqlite` |
+| Proxy configuration | `proxy`, `proxy_url` | `proxy` |
+
+The `full` feature enables every optional `max-client` feature. By default, only `json-store` is enabled. Optional APIs are separate from builder settings. Enable `media` for upload helpers and `media-encode` for encoding helpers that invoke FFmpeg at runtime. Methods that encode and upload in one call need both flags. The [cookbook](./docs/cookbook.md) has configuration and media examples, and the [mock client tests](./crates/max-client/tests/mock_client.rs) demonstrate a caller-supplied connector without a live service.
+
+A successful standalone build verifies SDK integration, not compatibility with the current live service. See the [release checks](./ROADMAP.md) for what still requires live verification.
+
 ## Documentation
 
 | Document | Contents |
