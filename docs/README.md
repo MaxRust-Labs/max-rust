@@ -108,6 +108,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ---
 
+## Проверка без аккаунта MAX
+
+[Интеграционный тест](../crates/max-client/tests/mock_client.rs#L125-L187) запускает настоящий клиент с тестовым сервером в памяти. Клиент одновременно запрашивает папки и сессии, а сервер отвечает в обратном порядке. Тест проверяет, что каждый вызов получает свой ответ. Аккаунт и подключение к MAX не нужны.
+
+```sh
+cargo test -p max-client --test mock_client session_init_login_and_out_of_order_concurrent_rpcs
+```
+
 ## Проверка и сборка workspace
 
 ```bash
