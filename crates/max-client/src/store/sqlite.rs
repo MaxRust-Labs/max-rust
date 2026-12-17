@@ -1194,6 +1194,25 @@ mod tests {
     use max_proto::payload::Message;
 
     #[tokio::test]
+    async fn outbox_survives_reopen_and_repeated_migration() {
+        let path = std::env::temp_dir().join(format!("max-reopen-{}-{}.sqlite",
+            std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let store = SqliteStore::open(&path).await.unwrap();
+        let req = MsgSendRequest::text(500, None, 777, "offline".into(), None);
+        let id = store.enqueue_outbox(500, 777, &req, 100).await.unwrap();
+        store.mark_outbox_retry(id, 1, 200, "offline").await.unwrap();
+        store.pool().close().await;
+        let reopened = SqliteStore::open(&path).await.unwrap();
+        reopened.migrate().await.unwrap();
+        assert!(reopened.due_outbox(199, 10).await.unwrap().is_empty());
+        let items = reopened.due_outbox(200, 10).await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!((items[0].id, items[0].cid, items[0].attempts), (id, 777, 1));
+        reopened.pool().close().await;
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
     async fn sqlite_store_session_cache_hydration_pagination_and_outbox() {
         let store = SqliteStore::open_in_memory().await.unwrap();
         assert!(store.load().unwrap().is_none());

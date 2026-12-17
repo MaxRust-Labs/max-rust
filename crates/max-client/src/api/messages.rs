@@ -220,11 +220,8 @@ impl<'a> MessagesApi<'a> {
                 #[cfg(feature = "sqlite")]
                 if matches!(err, ClientError::Disconnected | ClientError::Timeout { .. }) {
                     if let Some(sqlite) = self.client.shared.sqlite.clone() {
-                        let chat_id = builder.chat_id;
-                        let req_clone = req.clone();
-                        tokio::spawn(async move {
-                            let _ = sqlite.enqueue_outbox(chat_id, cid, &req_clone, now_ms).await;
-                        });
+                        // Return only after the retry survives a process restart.
+                        sqlite.enqueue_outbox(builder.chat_id, cid, &req, now_ms).await?;
                     }
                 }
                 self.client

@@ -2,6 +2,8 @@
 
 # max-rust · 0.2.0
 
+[Migration, limits and measurements](docs/sdk-0.2.md) · [Changelog](CHANGELOG.md)
+
 Ship the standalone Rust SDK for the mobile protocol.
 
 Each row links to its GitHub issue. Versions are targets, not published tags.

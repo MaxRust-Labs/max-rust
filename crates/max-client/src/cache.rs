@@ -2,9 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use max_proto::payload::{
-    Chat, Contact, Folder, LoginResponse, Message, MessageLink, MessageReactionInfo,
-    NotifFolders, NotifMark, NotifMessage, NotifMsgDelete, NotifMsgReactionsChanged,
-    NotifMsgYouReacted, NotifPresence, NotifProfile, NotifTyping, Presence,
+    Chat, Contact, Folder, LoginResponse, Message, MessageLink, MessageReactionInfo, NotifFolders,
+    NotifMark, NotifMessage, NotifMsgDelete, NotifMsgReactionsChanged, NotifMsgYouReacted,
+    NotifPresence, NotifProfile, NotifTyping, Presence,
 };
 use serde::Serialize;
 
@@ -81,6 +81,9 @@ pub struct ClientCache {
     pub folders: Vec<Folder>,
     pub folders_order: Vec<String>,
     pub folder_sync: i64,
+    /// Maximum confirmed messages retained per chat. Pending sends are kept separately.
+    #[serde(skip)]
+    pub message_limit: Option<usize>,
     pub history_loaded: HashSet<i64>,
     pub history_loading: HashSet<i64>,
     pub history_exhausted: HashSet<i64>,
@@ -169,12 +172,7 @@ impl ClientCache {
         }
     }
 
-    pub fn apply_chat_history(
-        &mut self,
-        chat_id: i64,
-        chat: Option<Chat>,
-        messages: Vec<Message>,
-    ) {
+    pub fn apply_chat_history(&mut self, chat_id: i64, chat: Option<Chat>, messages: Vec<Message>) {
         self.history_loading.remove(&chat_id);
         self.history_loaded.insert(chat_id);
         if messages.is_empty() {
@@ -491,9 +489,7 @@ impl ClientCache {
             return Vec::new();
         }
         let ids = std::mem::take(&mut self.pending_contact_ids);
-        ids.chunks(CONTACT_BATCH_SIZE)
-            .map(|c| c.to_vec())
-            .collect()
+        ids.chunks(CONTACT_BATCH_SIZE).map(|c| c.to_vec()).collect()
     }
 
     /// Collect all unknown contact IDs from current chats and messages into `pending_contact_ids`.
@@ -587,6 +583,7 @@ impl ClientCache {
                 }
                 list[pos] = entry;
                 sort_messages(list);
+                trim_confirmed(list, self.message_limit);
                 return;
             }
         }
@@ -597,11 +594,13 @@ impl ClientCache {
             {
                 list[pos] = entry;
                 sort_messages(list);
+                trim_confirmed(list, self.message_limit);
                 return;
             }
         }
         list.push(entry);
         sort_messages(list);
+        trim_confirmed(list, self.message_limit);
     }
 
     fn reconcile_sent_message(
@@ -617,14 +616,16 @@ impl ClientCache {
             }
         }
         let list = self.messages.entry(target_chat_id).or_default();
-        if let Some(pos) = list.iter().position(|m| {
-            (confirmed.id != 0 && m.msg.id == confirmed.id) || m.msg.cid == Some(cid)
-        }) {
+        if let Some(pos) = list
+            .iter()
+            .position(|m| (confirmed.id != 0 && m.msg.id == confirmed.id) || m.msg.cid == Some(cid))
+        {
             list[pos] = CachedMessage::sent(confirmed);
         } else {
             list.push(CachedMessage::sent(confirmed));
         }
         sort_messages(list);
+        trim_confirmed(list, self.message_limit);
     }
 
     fn remove_messages(&mut self, chat_id: i64, ids: &[i64]) {
@@ -817,7 +818,12 @@ impl ClientCache {
                 if chat.is_service_chat() {
                     "служебный".to_owned()
                 } else if let Some(pid) = chat.dialog_partner_id(self.my_id) {
-                    if self.contacts.get(&pid).map(Contact::is_bot).unwrap_or(false) {
+                    if self
+                        .contacts
+                        .get(&pid)
+                        .map(Contact::is_bot)
+                        .unwrap_or(false)
+                    {
                         "бот".to_owned()
                     } else {
                         "диалог".to_owned()
@@ -912,4 +918,45 @@ fn sort_messages(list: &mut [CachedMessage]) {
             .then_with(|| a.msg.id.cmp(&b.msg.id))
             .then_with(|| a.msg.cid.cmp(&b.msg.cid))
     });
+}
+
+fn trim_confirmed(list: &mut Vec<CachedMessage>, limit: Option<usize>) {
+    let Some(limit) = limit else { return };
+    if list.len() <= limit {
+        return;
+    }
+    let mut excess = list
+        .iter()
+        .filter(|m| m.msg.id != 0)
+        .count()
+        .saturating_sub(limit);
+    list.retain(|m| {
+        if excess > 0 && m.msg.id != 0 {
+            excess -= 1;
+            false
+        } else {
+            true
+        }
+    });
+}
+
+#[test]
+fn bounded_history_preserves_pending_and_newest_confirmations() {
+    let mut cache = ClientCache {
+        message_limit: Some(128),
+        ..Default::default()
+    };
+    for id in 0..10_000 {
+        let msg = Message {
+            id,
+            time: id,
+            ..Default::default()
+        };
+        cache.upsert_message(5, CachedMessage::sent(msg));
+    }
+    let rows = &cache.messages[&5];
+    assert_eq!(rows.len(), 129);
+    assert_eq!(rows[0].msg.id, 0);
+    assert_eq!(rows[1].msg.id, 9872);
+    assert_eq!(rows.last().unwrap().msg.id, 9999);
 }

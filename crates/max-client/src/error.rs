@@ -19,6 +19,9 @@ pub enum ClientError {
     #[error("request {opcode} timed out after {duration:?}")]
     Timeout { opcode: Opcode, duration: Duration },
 
+    #[error("client request capacity reached")]
+    Overloaded,
+
     #[error("client disconnected before response arrived")]
     Disconnected,
 
@@ -33,6 +36,9 @@ pub enum ClientError {
 
     #[error("session state machine error: {0}")]
     Core(#[from] CoreError),
+
+    #[error("malformed response for opcode {opcode}")]
+    MalformedResponse { opcode: Opcode },
 
     #[error("protocol error: {0}")]
     Proto(#[from] ProtoError),

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0
+
+- Five standalone Mobile SDK crates. Use the Git tag `v0.2.0` and select optional features explicitly. `full` includes all modules.
+- Added Compact, Standard and Desktop resource profiles, bounded command and SQLite writer queues, per-chat confirmed history limits and overload reporting.
+- Added configurable reconnect budgets, handshake and caller deadlines, cancellation on abandoned initial connections and shutdown waiting for the actor.
+- Centralized legacy Mobile session migration. Explicit configuration wins. SQLite retry records are persisted before returning from failed sends.
+- Added offline tests for protocol changes, session migration, cancellation and outbox recovery, plus an opt-in Mobile smoke example.
+- See [compatibility and limits](docs/sdk-0.2.md) before upgrading. No server, CLI, Web or Android runtime is bundled.
+
 ## 0.1.2
 
 The workspace now contains five Rust libraries for the MAX mobile protocol.

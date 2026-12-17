@@ -11,7 +11,6 @@ pub mod stickers;
 pub mod stories;
 
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -78,7 +77,7 @@ impl MaxClient {
 
     /// Request an immediate transport reconnect.
     pub fn reconnect(&self) {
-        let _ = self.shared.cmd_tx.send(ActorCommand::Reconnect);
+        let _ = self.shared.cmd_tx.try_send(ActorCommand::Reconnect);
     }
 
     /// Alias for `reconnect()` for immediate network-change recovery.
@@ -88,24 +87,27 @@ impl MaxClient {
 
     /// Gracefully shut down the client background actor.
     pub async fn shutdown(&self) {
-        let _ = self.shared.cmd_tx.send(ActorCommand::Shutdown);
-        // Yield briefly so the actor can flush socket shutdown.
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        let tx = &self.shared.cmd_tx;
+        let _ = tx.send(ActorCommand::Shutdown).await;
+        tx.closed().await;
     }
 
     /// Send a `PING (1)` frame and await the matching `Pong` sequence number.
     pub async fn ping(&self, interactive: Option<bool>) -> Result<u16, ClientError> {
         let timeout = self.shared.request_timeout;
         let (tx, rx) = oneshot::channel();
-        self.shared
-            .cmd_tx
-            .send(ActorCommand::Ping {
-                interactive,
-                reply: tx,
-                timeout,
-            })
-            .map_err(|_| ClientError::Disconnected)?;
-        rx.await.map_err(|_| ClientError::Disconnected)?
+        self.shared.enqueue(ActorCommand::Ping {
+            interactive,
+            reply: tx,
+            timeout,
+        })?;
+        tokio::time::timeout(timeout, rx)
+            .await
+            .map_err(|_| ClientError::Timeout {
+                opcode: Opcode::Ping,
+                duration: timeout,
+            })?
+            .map_err(|_| ClientError::Disconnected)?
     }
 
     /// Execute a typed `oneshot` request/response RPC for any MAX protocol opcode.
@@ -117,17 +119,21 @@ impl MaxClient {
         let payload = rmp_serde::to_vec_named(body).map_err(max_proto::ProtoError::from)?;
         let timeout = self.shared.request_timeout;
         let (tx, rx) = oneshot::channel();
-        self.shared
-            .cmd_tx
-            .send(ActorCommand::RawRpc {
+        self.shared.enqueue(ActorCommand::RawRpc {
+            opcode,
+            payload,
+            reply: tx,
+            timeout,
+        })?;
+        let pkt = tokio::time::timeout(timeout, rx)
+            .await
+            .map_err(|_| ClientError::Timeout {
                 opcode,
-                payload,
-                reply: tx,
-                timeout,
-            })
-            .map_err(|_| ClientError::Disconnected)?;
-        let pkt = rx.await.map_err(|_| ClientError::Disconnected)??;
-        Ok(pkt.decode_msgpack()?)
+                duration: timeout,
+            })?
+            .map_err(|_| ClientError::Disconnected)??;
+        pkt.decode_msgpack()
+            .map_err(|_| ClientError::MalformedResponse { opcode })
     }
 
     /// Execute a typed RPC and ignore an empty response payload.
@@ -139,16 +145,19 @@ impl MaxClient {
         let payload = rmp_serde::to_vec_named(body).map_err(max_proto::ProtoError::from)?;
         let timeout = self.shared.request_timeout;
         let (tx, rx) = oneshot::channel();
-        self.shared
-            .cmd_tx
-            .send(ActorCommand::RawRpc {
+        self.shared.enqueue(ActorCommand::RawRpc {
+            opcode,
+            payload,
+            reply: tx,
+            timeout,
+        })?;
+        let _ = tokio::time::timeout(timeout, rx)
+            .await
+            .map_err(|_| ClientError::Timeout {
                 opcode,
-                payload,
-                reply: tx,
-                timeout,
-            })
-            .map_err(|_| ClientError::Disconnected)?;
-        let _ = rx.await.map_err(|_| ClientError::Disconnected)??;
+                duration: timeout,
+            })?
+            .map_err(|_| ClientError::Disconnected)??;
         Ok(())
     }
 

@@ -1371,3 +1371,83 @@ async fn preserve_deleted_messages_and_edit_history_over_mock_server() {
 
     client.shutdown().await;
 }
+
+#[tokio::test]
+async fn unknown_notifications_and_invalid_payloads_do_not_break_later_requests() {
+    let connector = MockConnector::new(|_, stream| async move {
+        let (mut r, mut w) = split_server(stream);
+        perform_mock_handshake(&mut r, &mut w).await;
+        let req = r.recv_packet().await.unwrap();
+        w.send_packet(&Packet::new(PacketCmd::RequestOrNotif, 42, Opcode::Unknown(65000), vec![0x80])).await.unwrap();
+        w.send_packet(&Packet::from_msgpack(PacketCmd::ResponseOk, req.seq, req.opcode_enum(), &"synthetic-private-value").unwrap()).await.unwrap();
+        let req = r.recv_packet().await.unwrap();
+        let reply = serde_json::json!({"sessions": [], "futureField": 123});
+        w.send_packet(&Packet::from_msgpack(PacketCmd::ResponseOk, req.seq, req.opcode_enum(), &reply).unwrap()).await.unwrap();
+    });
+    let client = MaxClient::builder().store(logged_in_store()).connector(connector)
+        .auto_reconnect(false).connect().await.unwrap();
+    let err = client.sessions().list().await.unwrap_err();
+    assert!(matches!(err, ClientError::MalformedResponse { opcode: Opcode::SessionsInfo }));
+    assert!(!format!("{err:?}").contains("synthetic-private-value"));
+    assert!(client.sessions().list().await.unwrap().sessions.is_empty());
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn stalled_handshake_expires_and_closes_transport() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let connector = MockConnector::new(move |_, stream| {
+        let tx = tx.clone();
+        async move {
+            let (mut r, _w) = split_server(stream);
+            r.recv_packet().await.unwrap();
+            tx.send(r.recv_packet().await.is_err()).await.unwrap();
+        }
+    });
+    let result = MaxClient::builder().connector(connector)
+        .connect_timeout(Duration::from_millis(100))
+        .request_timeout(Duration::from_millis(100))
+        .connect_for_auth().await;
+    assert!(matches!(result, Err(ClientError::Timeout { .. })));
+    assert_eq!(tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap(), Some(true));
+}
+
+#[tokio::test]
+async fn reconnect_budget_stops_after_two_failed_retries() {
+    let connector = Arc::new(MockConnector::new(|attempt, stream| async move {
+        if attempt == 0 {
+            let (mut r, mut w) = split_server(stream);
+            perform_mock_handshake(&mut r, &mut w).await;
+            let _ = r.recv_packet().await;
+        }
+    }));
+    let client = MaxClient::builder().store(logged_in_store()).connector_arc(connector.clone())
+        .max_reconnect_attempts(2).reconnect_backoff(vec![Duration::from_millis(5)])
+        .connect().await.unwrap();
+    assert!(client.sessions().list().await.is_err());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !matches!(client.connection_state(), max_client::ConnectionState::Disconnected) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(connector.attempt.load(Ordering::SeqCst), 3);
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelled_connect_releases_unready_actor() {
+    let (tx, mut rx) = mpsc::channel(2);
+    let connector = MockConnector::new(move |_, stream| {
+        let tx = tx.clone();
+        async move {
+            let (mut r, _w) = split_server(stream);
+            r.recv_packet().await.unwrap();
+            tx.send(true).await.unwrap();
+            tx.send(r.recv_packet().await.is_err()).await.unwrap();
+        }
+    });
+    let connecting = tokio::spawn(MaxClient::builder().connector(connector).connect_for_auth());
+    assert_eq!(tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap(), Some(true));
+    connecting.abort();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap(), Some(true));
+}

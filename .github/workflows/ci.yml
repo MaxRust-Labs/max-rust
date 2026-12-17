@@ -24,6 +24,9 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --locked
 
+      - name: Verify public documentation
+        run: cargo doc --locked --workspace --no-deps
+
       - name: Check examples
         run: cargo check --workspace --examples --locked
 
@@ -35,6 +38,34 @@ jobs:
 
       - name: Run clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+  portability:
+    name: SDK on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --locked
+      - run: cargo check --locked -p max-client --examples --features sqlite,media,proxy,e2ee
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Check Android SDK consumer
+        run: |
+          export CC_aarch64_linux_android="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
+          export AR_aarch64_linux_android="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
+          cargo check --locked --target aarch64-linux-android -p max-client --no-default-features --features sqlite,media,proxy,e2ee
 
   standalone-consumer:
     name: Standalone SDK consumer

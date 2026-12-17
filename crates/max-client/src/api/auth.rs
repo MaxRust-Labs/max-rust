@@ -60,33 +60,37 @@ impl<'a> AuthApi<'a> {
         let timeout = self.client.shared.request_timeout;
         let now_ms = SystemClock.now_millis();
         let (tx, rx) = oneshot::channel();
-        self.client
-            .shared
-            .cmd_tx
-            .send(ActorCommand::RequestAuthCode {
-                phone: phone.into(),
-                resend,
-                now_ms,
-                reply: tx,
-                timeout,
-            })
-            .map_err(|_| ClientError::Disconnected)?;
-        rx.await.map_err(|_| ClientError::Disconnected)?
+        self.client.shared.enqueue(ActorCommand::RequestAuthCode {
+            phone: phone.into(),
+            resend,
+            now_ms,
+            reply: tx,
+            timeout,
+        })?;
+        tokio::time::timeout(timeout, rx)
+            .await
+            .map_err(|_| ClientError::Timeout {
+                opcode: Opcode::AuthRequest,
+                duration: timeout,
+            })?
+            .map_err(|_| ClientError::Disconnected)?
     }
 
     pub async fn verify_code(&self, code: impl Into<String>) -> Result<AuthOutcome, ClientError> {
         let timeout = self.client.shared.request_timeout;
         let (tx, rx) = oneshot::channel();
-        self.client
-            .shared
-            .cmd_tx
-            .send(ActorCommand::VerifyAuthCode {
-                code: code.into(),
-                reply: tx,
-                timeout,
-            })
-            .map_err(|_| ClientError::Disconnected)?;
-        let resp = rx.await.map_err(|_| ClientError::Disconnected)??;
+        self.client.shared.enqueue(ActorCommand::VerifyAuthCode {
+            code: code.into(),
+            reply: tx,
+            timeout,
+        })?;
+        let resp = tokio::time::timeout(timeout, rx)
+            .await
+            .map_err(|_| ClientError::Timeout {
+                opcode: Opcode::Auth,
+                duration: timeout,
+            })?
+            .map_err(|_| ClientError::Disconnected)??;
         if let Some(tok) = resp.login_token() {
             Ok(AuthOutcome::LoggedIn {
                 token: tok.to_owned(),
@@ -112,14 +116,18 @@ impl<'a> AuthApi<'a> {
         let (tx, rx) = oneshot::channel();
         self.client
             .shared
-            .cmd_tx
-            .send(ActorCommand::VerifyAuthPassword {
+            .enqueue(ActorCommand::VerifyAuthPassword {
                 password: password.into(),
                 reply: tx,
                 timeout,
-            })
-            .map_err(|_| ClientError::Disconnected)?;
-        rx.await.map_err(|_| ClientError::Disconnected)?
+            })?;
+        tokio::time::timeout(timeout, rx)
+            .await
+            .map_err(|_| ClientError::Timeout {
+                opcode: Opcode::AuthLoginCheckPassword,
+                duration: timeout,
+            })?
+            .map_err(|_| ClientError::Disconnected)?
     }
 
     pub async fn confirm_registration(
@@ -131,30 +139,36 @@ impl<'a> AuthApi<'a> {
         let (tx, rx) = oneshot::channel();
         self.client
             .shared
-            .cmd_tx
-            .send(ActorCommand::ConfirmRegistration {
+            .enqueue(ActorCommand::ConfirmRegistration {
                 first_name: first_name.into(),
                 last_name,
                 reply: tx,
                 timeout,
-            })
-            .map_err(|_| ClientError::Disconnected)?;
-        rx.await.map_err(|_| ClientError::Disconnected)?
+            })?;
+        tokio::time::timeout(timeout, rx)
+            .await
+            .map_err(|_| ClientError::Timeout {
+                opcode: Opcode::AuthConfirm,
+                duration: timeout,
+            })?
+            .map_err(|_| ClientError::Disconnected)?
     }
 
     pub async fn login(&self, interactive: bool) -> Result<LoginResponse, ClientError> {
         let timeout = self.client.shared.request_timeout;
         let (tx, rx) = oneshot::channel();
-        self.client
-            .shared
-            .cmd_tx
-            .send(ActorCommand::Login {
-                interactive,
-                reply: tx,
-                timeout,
-            })
-            .map_err(|_| ClientError::Disconnected)?;
-        rx.await.map_err(|_| ClientError::Disconnected)?
+        self.client.shared.enqueue(ActorCommand::Login {
+            interactive,
+            reply: tx,
+            timeout,
+        })?;
+        tokio::time::timeout(timeout, rx)
+            .await
+            .map_err(|_| ClientError::Timeout {
+                opcode: Opcode::Login,
+                duration: timeout,
+            })?
+            .map_err(|_| ClientError::Disconnected)?
     }
 
     /// Create a short-lived 2FA management track (`AUTH_CREATE_TRACK (112)`).

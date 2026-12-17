@@ -16,6 +16,25 @@ use crate::store::JsonFileStore;
 #[cfg(feature = "sqlite")]
 use crate::store::SqliteStore;
 
+/// Bounded in-memory working sets. Persistent history is never evicted by this policy.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum ResourceProfile {
+    Compact,
+    #[default]
+    Standard,
+    Desktop,
+}
+
+impl ResourceProfile {
+    pub(crate) fn capacity(self) -> usize {
+        match self {
+            Self::Compact => 128,
+            Self::Standard => 512,
+            Self::Desktop => 2048,
+        }
+    }
+}
+
 /// Runtime configuration for `MaxClient`.
 pub struct ClientConfig {
     pub endpoint: Endpoint,
@@ -32,6 +51,8 @@ pub struct ClientConfig {
     pub request_timeout: Duration,
     pub keepalive_interval: Duration,
     pub auto_reconnect: bool,
+    pub resource_profile: ResourceProfile,
+    pub max_reconnect_attempts: Option<usize>,
     pub reconnect_backoff: Vec<Duration>,
     pub preserve_deleted_messages: bool,
 }
@@ -57,6 +78,8 @@ impl Default for ClientConfig {
             request_timeout: Duration::from_secs(20),
             keepalive_interval: Duration::from_secs(25),
             auto_reconnect: true,
+            resource_profile: ResourceProfile::default(),
+            max_reconnect_attempts: None,
             reconnect_backoff: vec![
                 Duration::from_secs(1),
                 Duration::from_secs(2),
@@ -202,6 +225,18 @@ impl MaxClientBuilder {
         self
     }
 
+    /// Select per-chat confirmed message and channel capacities.
+    pub fn resource_profile(mut self, profile: ResourceProfile) -> Self {
+        self.config.resource_profile = profile;
+        self
+    }
+
+    /// Limit consecutive automatic retries. Zero disables them until a fresh connect.
+    pub fn max_reconnect_attempts(mut self, limit: usize) -> Self {
+        self.config.max_reconnect_attempts = Some(limit);
+        self
+    }
+
     pub fn reconnect_backoff(mut self, delays: Vec<Duration>) -> Self {
         if !delays.is_empty() {
             self.config.reconnect_backoff = delays;
@@ -233,10 +268,8 @@ impl MaxClientBuilder {
 
         if self.config.integrity.is_none()
             && self.config.apk_path.is_none()
-            && matches!(
-                record.user_agent.app_version.as_str(),
-                "26.43.0" | "26.44.0" | "26.44.1"
-            )
+            && max_proto::payload::LEGACY_MOBILE_VERSIONS
+                .contains(&record.user_agent.app_version.as_str())
         {
             record.user_agent = record
                 .user_agent
@@ -247,8 +280,9 @@ impl MaxClientBuilder {
         if self.config.integrity.is_none() {
             if let Some(apk_path) = &self.config.apk_path {
                 let abi = &record.user_agent.arch;
-                let baseline = IntegrityBaseline::from_apk(apk_path, abi)
-                    .map_err(|e| ClientError::InvalidArgument(format!("APK integrity error: {e}")))?;
+                let baseline = IntegrityBaseline::from_apk(apk_path, abi).map_err(|e| {
+                    ClientError::InvalidArgument(format!("APK integrity error: {e}"))
+                })?;
                 self.config.integrity = Some(baseline);
             }
         }
@@ -284,5 +318,42 @@ impl MaxClientBuilder {
 impl Default for MaxClientBuilder {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn legacy_sessions_migrate_once_and_explicit_configuration_wins() {
+        assert_eq!(MAX_APP_VERSION, max_integrity::LATEST_MAX_VERSION);
+        for version in max_proto::payload::LEGACY_MOBILE_VERSIONS {
+            let store = Arc::new(MemoryStore::default());
+            let mut record = SessionRecord::new_random(123);
+            record.login_token = Some("fixture".into());
+            record.user_agent = record.user_agent.with_app_version(*version, 1);
+            store.save(&record).unwrap();
+            let baseline = IntegrityBaseline::for_app_version(version, "arm64-v8a").unwrap();
+            let (_, pinned, _) = MaxClientBuilder::new()
+                .store_arc(store.clone())
+                .integrity(baseline)
+                .build_session_and_connector()
+                .await
+                .unwrap();
+            assert_eq!(pinned.user_agent.app_version, *version);
+            assert_eq!(store.load().unwrap().unwrap().user_agent.build_number, 1);
+            for _ in 0..2 {
+                MaxClientBuilder::new()
+                    .store_arc(store.clone())
+                    .build_session_and_connector()
+                    .await
+                    .unwrap();
+                let saved = store.load().unwrap().unwrap();
+                assert_eq!(saved.user_agent.app_version, MAX_APP_VERSION);
+                assert_eq!(saved.user_agent.build_number, MAX_BUILD_NUMBER);
+                assert_eq!(saved.login_token.as_deref(), Some("fixture"));
+            }
+        }
     }
 }

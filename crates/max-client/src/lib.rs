@@ -24,7 +24,7 @@ pub use api::stickers::{decode_lottie_bytes, StickersApi};
 pub use api::stories::StoriesApi;
 pub use api::MaxClient;
 pub use cache::{CachedMessage, ClientCache, ClientCacheSnapshot, SendStatus, TypingEntry};
-pub use config::{ClientConfig, MaxClientBuilder};
+pub use config::{ClientConfig, MaxClientBuilder, ResourceProfile};
 pub use error::ClientError;
 pub use store::{MemoryStore, SessionRecord, SessionStore, StoreError};
 pub use transport::{BoxedTransport, NativeTlsConnector, TransportConnector};

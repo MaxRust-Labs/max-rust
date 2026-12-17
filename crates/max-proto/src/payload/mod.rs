@@ -25,7 +25,7 @@ pub use messaging::{
 };
 pub use session::{
     DevicePreset, PingRequest, SessionInitRequest, SessionInitResponse, UserAgent,
-    MAX_APP_VERSION, MAX_BUILD_NUMBER,
+    LEGACY_MOBILE_VERSIONS, MAX_APP_VERSION, MAX_BUILD_NUMBER,
 };
 pub use social::{
     AudioPlayRequest, AudioPlayResponse, AuthQrApproveRequest, ChatClearRequest,

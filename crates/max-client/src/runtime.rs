@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use max_core::{Clock, MobileSession, SessionAction, SessionEvent, SessionRecord, SessionState, SystemClock};
+use max_core::{
+    Clock, MobileSession, SessionAction, SessionEvent, SessionRecord, SessionState, SystemClock,
+};
 use max_proto::payload::{
     AuthConfirmResponse, AuthLoginCheckPasswordResponse, AuthRequestResponse, AuthResponse,
     LoginResponse,
@@ -11,9 +13,9 @@ use max_proto::{Opcode, Packet};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{debug, info, warn};
 
-use crate::cache::ClientCache;
 #[cfg(feature = "sqlite")]
 use crate::cache::CachedMessage;
+use crate::cache::ClientCache;
 use crate::config::ClientConfig;
 use crate::error::ClientError;
 #[cfg(feature = "sqlite")]
@@ -22,7 +24,14 @@ use crate::transport::{BoxedTransport, BoxedWriter, TransportConnector};
 use crate::update::{ConnectionState, Update};
 use crate::MaxClient;
 
-const UPDATE_CHANNEL_CAPACITY: usize = 512;
+struct AbortOnDrop(Option<tokio::task::AbortHandle>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
 
 pub(crate) enum ActorCommand {
     RawRpc {
@@ -77,7 +86,7 @@ pub(crate) struct SharedState {
     #[cfg(feature = "sqlite")]
     pub(crate) sqlite: Option<SqliteStore>,
     pub(crate) updates_tx: broadcast::Sender<Update>,
-    pub(crate) cmd_tx: mpsc::UnboundedSender<ActorCommand>,
+    pub(crate) cmd_tx: mpsc::Sender<ActorCommand>,
 }
 
 struct PendingRpc {
@@ -147,8 +156,8 @@ enum DbWriteOp {
 }
 
 #[cfg(feature = "sqlite")]
-fn spawn_db_writer(sqlite: SqliteStore) -> mpsc::UnboundedSender<DbWriteOp> {
-    let (tx, mut rx) = mpsc::unbounded_channel::<DbWriteOp>();
+fn spawn_db_writer(sqlite: SqliteStore, capacity: usize) -> mpsc::Sender<DbWriteOp> {
+    let (tx, mut rx) = mpsc::channel::<DbWriteOp>(capacity);
     tokio::spawn(async move {
         while let Some(op) = rx.recv().await {
             match op {
@@ -208,8 +217,9 @@ pub(crate) async fn spawn_client(
     connector: Arc<dyn TransportConnector>,
     auto_login: bool,
 ) -> Result<MaxClient, ClientError> {
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-    let (updates_tx, _) = broadcast::channel(UPDATE_CHANNEL_CAPACITY);
+    let capacity = config.resource_profile.capacity();
+    let (cmd_tx, cmd_rx) = mpsc::channel(capacity);
+    let (updates_tx, _) = broadcast::channel(capacity);
     let (ready_tx, ready_rx) = oneshot::channel();
 
     let mut session = match config.integrity {
@@ -219,7 +229,10 @@ pub(crate) async fn spawn_client(
     let _ = &mut session;
 
     #[cfg_attr(not(feature = "sqlite"), allow(unused_mut))]
-    let mut initial_cache = ClientCache::new();
+    let mut initial_cache = ClientCache {
+        message_limit: Some(capacity),
+        ..Default::default()
+    };
     #[cfg(feature = "sqlite")]
     if let Some(sqlite) = &config.sqlite {
         if let Err(err) = sqlite.hydrate_cache(&mut initial_cache, 100).await {
@@ -240,7 +253,7 @@ pub(crate) async fn spawn_client(
     });
 
     #[cfg(feature = "sqlite")]
-    let db_tx = config.sqlite.clone().map(spawn_db_writer);
+    let db_tx = config.sqlite.clone().map(|s| spawn_db_writer(s, capacity));
 
     let rt = ActorRuntime {
         config,
@@ -253,10 +266,24 @@ pub(crate) async fn spawn_client(
         #[cfg(feature = "sqlite")]
         db_tx,
     };
-    tokio::spawn(run_actor(rt, connector, cmd_rx));
-
-    match ready_rx.await {
-        Ok(Ok(())) => Ok(MaxClient::from_shared(shared)),
+    let duration = rt
+        .config
+        .endpoint
+        .connect_timeout
+        .saturating_add(rt.config.request_timeout);
+    let task = tokio::spawn(run_actor(rt, connector, cmd_rx));
+    let mut guard = AbortOnDrop(Some(task.abort_handle()));
+    let ready = tokio::time::timeout(duration, ready_rx)
+        .await
+        .map_err(|_| ClientError::Timeout {
+            opcode: Opcode::SessionInit,
+            duration,
+        })?;
+    match ready {
+        Ok(Ok(())) => {
+            guard.0.take();
+            Ok(MaxClient::from_shared(shared))
+        }
         Ok(Err(err)) => Err(err),
         Err(_) => Err(ClientError::Disconnected),
     }
@@ -277,7 +304,7 @@ struct ActorRuntime {
     pending_lifecycle: Vec<(Opcode, PendingLifecycle)>,
     initial_ready: Option<oneshot::Sender<Result<(), ClientError>>>,
     #[cfg(feature = "sqlite")]
-    db_tx: Option<mpsc::UnboundedSender<DbWriteOp>>,
+    db_tx: Option<mpsc::Sender<DbWriteOp>>,
 }
 
 impl ActorRuntime {
@@ -308,6 +335,7 @@ impl ActorRuntime {
     }
 
     fn sweep_expired(&mut self, now: Instant) {
+        self.pending_rpc.retain(|_, p| !p.reply.is_closed());
         let expired_seqs: Vec<u16> = self
             .pending_rpc
             .iter()
@@ -354,14 +382,17 @@ impl ActorRuntime {
 async fn run_actor(
     mut rt: ActorRuntime,
     connector: Arc<dyn TransportConnector>,
-    mut cmd_rx: mpsc::UnboundedReceiver<ActorCommand>,
+    mut cmd_rx: mpsc::Receiver<ActorCommand>,
 ) {
     let mut backoff_idx = 0usize;
+    let mut attempts = 0usize;
 
     loop {
         rt.set_connection_state(ConnectionState::Connecting);
         let connect_res = tokio::select! {
-            res = connector.connect() => Some(res),
+            res = tokio::time::timeout(rt.config.endpoint.connect_timeout, connector.connect()) => {
+                Some(res.unwrap_or_else(|_| Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())))
+            },
             cmd = cmd_rx.recv() => {
                 match cmd {
                     None | Some(ActorCommand::Shutdown) => {
@@ -372,7 +403,7 @@ async fn run_actor(
                         return;
                     }
                     Some(other) => {
-                        reject_command_while_disconnected(other);
+                        reject_command(other, ClientError::Disconnected);
                         None
                     }
                 }
@@ -389,10 +420,16 @@ async fn run_actor(
                     rt.set_connection_state(ConnectionState::Disconnected);
                     return;
                 }
-                if !rt.config.auto_reconnect {
+                if !rt.config.auto_reconnect
+                    || rt
+                        .config
+                        .max_reconnect_attempts
+                        .is_some_and(|max| attempts >= max)
+                {
                     rt.set_connection_state(ConnectionState::Disconnected);
                     return;
                 }
+                attempts += 1;
                 let delay = rt.config.reconnect_backoff[backoff_idx];
                 backoff_idx = (backoff_idx + 1).min(rt.config.reconnect_backoff.len() - 1);
                 if !wait_backoff(&rt, delay, reason, &mut cmd_rx, &mut backoff_idx).await {
@@ -404,7 +441,14 @@ async fn run_actor(
             None => continue,
         };
 
-        let outcome = run_single_connection(transport, &mut rt, &mut cmd_rx, &mut backoff_idx).await;
+        let outcome =
+            run_single_connection(transport, &mut rt, &mut cmd_rx, &mut backoff_idx).await;
+        if matches!(
+            *rt.shared.connection_state.read().unwrap(),
+            ConnectionState::Connected
+        ) {
+            attempts = 0;
+        }
         rt.session.on_disconnected();
 
         match outcome {
@@ -428,7 +472,12 @@ async fn run_actor(
                     rt.set_connection_state(ConnectionState::Disconnected);
                     return;
                 }
-                if !rt.config.auto_reconnect {
+                if !rt.config.auto_reconnect
+                    || rt
+                        .config
+                        .max_reconnect_attempts
+                        .is_some_and(|max| attempts >= max)
+                {
                     rt.set_connection_state(ConnectionState::Disconnected);
                     return;
                 }
@@ -436,6 +485,7 @@ async fn run_actor(
                     backoff_idx = 0;
                     continue;
                 }
+                attempts += 1;
                 let delay = rt.config.reconnect_backoff[backoff_idx];
                 backoff_idx = (backoff_idx + 1).min(rt.config.reconnect_backoff.len() - 1);
                 if !wait_backoff(&rt, delay, reason, &mut cmd_rx, &mut backoff_idx).await {
@@ -447,28 +497,28 @@ async fn run_actor(
     }
 }
 
-fn reject_command_while_disconnected(cmd: ActorCommand) {
+fn reject_command(cmd: ActorCommand, reason: ClientError) {
     match cmd {
         ActorCommand::RawRpc { reply, .. } => {
-            let _ = reply.send(Err(ClientError::Disconnected));
+            let _ = reply.send(Err(reason));
         }
         ActorCommand::Ping { reply, .. } => {
-            let _ = reply.send(Err(ClientError::Disconnected));
+            let _ = reply.send(Err(reason));
         }
         ActorCommand::RequestAuthCode { reply, .. } => {
-            let _ = reply.send(Err(ClientError::Disconnected));
+            let _ = reply.send(Err(reason));
         }
         ActorCommand::VerifyAuthCode { reply, .. } => {
-            let _ = reply.send(Err(ClientError::Disconnected));
+            let _ = reply.send(Err(reason));
         }
         ActorCommand::VerifyAuthPassword { reply, .. } => {
-            let _ = reply.send(Err(ClientError::Disconnected));
+            let _ = reply.send(Err(reason));
         }
         ActorCommand::ConfirmRegistration { reply, .. } => {
-            let _ = reply.send(Err(ClientError::Disconnected));
+            let _ = reply.send(Err(reason));
         }
         ActorCommand::Login { reply, .. } => {
-            let _ = reply.send(Err(ClientError::Disconnected));
+            let _ = reply.send(Err(reason));
         }
         ActorCommand::Reconnect | ActorCommand::Shutdown => {}
     }
@@ -478,7 +528,7 @@ async fn wait_backoff(
     rt: &ActorRuntime,
     delay: Duration,
     reason: String,
-    cmd_rx: &mut mpsc::UnboundedReceiver<ActorCommand>,
+    cmd_rx: &mut mpsc::Receiver<ActorCommand>,
     backoff_idx: &mut usize,
 ) -> bool {
     rt.set_connection_state(ConnectionState::Reconnecting {
@@ -497,7 +547,7 @@ async fn wait_backoff(
                         *backoff_idx = 0;
                         return true;
                     }
-                    Some(other) => reject_command_while_disconnected(other),
+                    Some(other) => reject_command(other, ClientError::Disconnected),
                 }
             }
         }
@@ -507,7 +557,7 @@ async fn wait_backoff(
 async fn run_single_connection(
     transport: BoxedTransport,
     rt: &mut ActorRuntime,
-    cmd_rx: &mut mpsc::UnboundedReceiver<ActorCommand>,
+    cmd_rx: &mut mpsc::Receiver<ActorCommand>,
     backoff_idx: &mut usize,
 ) -> LoopOutcome {
     let mut reader = transport.reader;
@@ -516,12 +566,12 @@ async fn run_single_connection(
     match rt.session.on_connected() {
         Ok(actions) => {
             if let Some(outcome) = execute_actions(actions, rt, &mut writer, backoff_idx).await {
-                let _ = writer.shutdown().await;
+                let _ = tokio::time::timeout(rt.config.request_timeout, writer.shutdown()).await;
                 return outcome;
             }
         }
         Err(err) => {
-            let _ = writer.shutdown().await;
+            let _ = tokio::time::timeout(rt.config.request_timeout, writer.shutdown()).await;
             return LoopOutcome::Reconnect {
                 immediate: false,
                 reason: err.to_string(),
@@ -541,24 +591,35 @@ async fn run_single_connection(
         .max(Duration::from_millis(25));
     let mut sweep_interval = tokio::time::interval(sweep_period);
     sweep_interval.tick().await;
+    let handshake = tokio::time::sleep(rt.config.request_timeout);
+    tokio::pin!(handshake);
 
     loop {
         tokio::select! {
+            _ = &mut handshake, if !matches!(*rt.shared.connection_state.read().unwrap(), ConnectionState::Connected) => {
+                if let Some(tx) = rt.initial_ready.take() {
+                    let _ = tx.send(Err(ClientError::Timeout {
+                        opcode: Opcode::SessionInit, duration: rt.config.request_timeout,
+                    }));
+                }
+                return LoopOutcome::Reconnect { immediate: false, reason: "handshake timed out".into() };
+            }
+
             pkt_res = reader.recv_packet() => {
                 match pkt_res {
                     Ok(pkt) => {
                         match rt.session.on_packet(pkt) {
                             Ok(actions) => {
                                 if let Some(outcome) = execute_actions(actions, rt, &mut writer, backoff_idx).await {
-                                    let _ = writer.shutdown().await;
+                                    let _ = tokio::time::timeout(rt.config.request_timeout, writer.shutdown()).await;
                                     return outcome;
                                 }
                             }
-                            Err(err) => {
-                                warn!(error = %err, "failed to process incoming packet");
+                            Err(_) => {
+                                warn!("failed to process incoming packet");
                                 let _ = rt.shared.updates_tx.send(Update::Error {
                                     opcode: None,
-                                    error: err.to_string(),
+                                    error: "malformed incoming packet".into(),
                                     api_error: None,
                                 });
                             }
@@ -567,7 +628,7 @@ async fn run_single_connection(
                     Err(err) => {
                         let reason = err.to_string();
                         warn!(%reason, "read error, will reconnect");
-                        let _ = writer.shutdown().await;
+                        let _ = tokio::time::timeout(rt.config.request_timeout, writer.shutdown()).await;
                         return LoopOutcome::Reconnect {
                             immediate: false,
                             reason,
@@ -578,16 +639,16 @@ async fn run_single_connection(
 
             maybe_cmd = cmd_rx.recv() => {
                 let Some(cmd) = maybe_cmd else {
-                    let _ = writer.shutdown().await;
+                    let _ = tokio::time::timeout(rt.config.request_timeout, writer.shutdown()).await;
                     return LoopOutcome::Shutdown;
                 };
                 match cmd {
                     ActorCommand::Shutdown => {
-                        let _ = writer.shutdown().await;
+                        let _ = tokio::time::timeout(rt.config.request_timeout, writer.shutdown()).await;
                         return LoopOutcome::Shutdown;
                     }
                     ActorCommand::Reconnect => {
-                        let _ = writer.shutdown().await;
+                        let _ = tokio::time::timeout(rt.config.request_timeout, writer.shutdown()).await;
                         return LoopOutcome::Reconnect {
                             immediate: true,
                             reason: "manual reconnect".to_owned(),
@@ -595,7 +656,7 @@ async fn run_single_connection(
                     }
                     other => {
                         if let Some(outcome) = handle_actor_command(other, rt, &mut writer, backoff_idx).await {
-                            let _ = writer.shutdown().await;
+                            let _ = tokio::time::timeout(rt.config.request_timeout, writer.shutdown()).await;
                             return outcome;
                         }
                     }
@@ -607,7 +668,7 @@ async fn run_single_connection(
                     debug!("sending keepalive PING");
                     if let Ok(actions) = rt.session.request_ping(Some(true)) {
                         if let Some(outcome) = execute_actions(actions, rt, &mut writer, backoff_idx).await {
-                            let _ = writer.shutdown().await;
+                            let _ = tokio::time::timeout(rt.config.request_timeout, writer.shutdown()).await;
                             return outcome;
                         }
                     }
@@ -627,6 +688,10 @@ async fn handle_actor_command(
     writer: &mut BoxedWriter,
     backoff_idx: &mut usize,
 ) -> Option<LoopOutcome> {
+    if rt.pending_rpc.len() + rt.pending_lifecycle.len() >= rt.config.resource_profile.capacity() {
+        reject_command(cmd, ClientError::Overloaded);
+        return None;
+    }
     match cmd {
         ActorCommand::RawRpc {
             opcode,
@@ -634,6 +699,9 @@ async fn handle_actor_command(
             reply,
             timeout,
         } => {
+            if reply.is_closed() {
+                return None;
+            }
             let (seq, pkt) = match rt.session.build_raw_rpc_packet(opcode, payload) {
                 Ok(v) => v,
                 Err(err) => {
@@ -649,7 +717,7 @@ async fn handle_actor_command(
                     deadline: Instant::now() + timeout,
                 },
             );
-            if let Err(err) = writer.send_packet(&pkt).await {
+            if let Err(err) = send_with_timeout(writer, &pkt, rt.config.request_timeout).await {
                 if let Some(p) = rt.pending_rpc.remove(&seq) {
                     let _ = p.reply.send(Err(ClientError::Disconnected));
                 }
@@ -809,7 +877,9 @@ async fn execute_actions(
         for action in queue {
             match action {
                 SessionAction::SendPacket(pkt) => {
-                    if let Err(err) = writer.send_packet(&pkt).await {
+                    if let Err(err) =
+                        send_with_timeout(writer, &pkt, rt.config.request_timeout).await
+                    {
                         let reason = format!("write failed: {err}");
                         warn!(%reason);
                         return Some(LoopOutcome::Reconnect {
@@ -837,7 +907,8 @@ async fn execute_actions(
                     });
                 }
                 SessionAction::Event(ev) => {
-                    if let Some(outcome) = handle_session_event(ev, rt, &mut next_queue, backoff_idx)
+                    if let Some(outcome) =
+                        handle_session_event(ev, rt, &mut next_queue, backoff_idx).await
                     {
                         return Some(outcome);
                     }
@@ -849,7 +920,7 @@ async fn execute_actions(
     None
 }
 
-fn handle_session_event(
+async fn handle_session_event(
     ev: SessionEvent,
     rt: &mut ActorRuntime,
     next_queue: &mut Vec<SessionAction>,
@@ -915,11 +986,13 @@ fn handle_session_event(
             #[cfg(feature = "sqlite")]
             if let Some(db_tx) = &rt.db_tx {
                 let my_id = rt.shared.cache.read().unwrap().my_id;
-                let _ = db_tx.send(DbWriteOp::LoggedIn {
-                    resp: resp.clone(),
-                    my_id,
-                    shared: Arc::clone(&rt.shared),
-                });
+                let _ = db_tx
+                    .send(DbWriteOp::LoggedIn {
+                        resp: resp.clone(),
+                        my_id,
+                        shared: Arc::clone(&rt.shared),
+                    })
+                    .await;
             }
             rt.set_connection_state(ConnectionState::Connected);
             if let Some(tx) = rt.initial_ready.take() {
@@ -969,11 +1042,13 @@ fn handle_session_event(
                 .apply_incoming_message(&notif);
             #[cfg(feature = "sqlite")]
             if let Some(db_tx) = &rt.db_tx {
-                let _ = db_tx.send(DbWriteOp::IncomingMessage {
-                    chat_id: notif.chat_id,
-                    chat: notif.chat.clone().map(Box::new),
-                    msg: Box::new(notif.message.clone()),
-                });
+                let _ = db_tx
+                    .send(DbWriteOp::IncomingMessage {
+                        chat_id: notif.chat_id,
+                        chat: notif.chat.clone().map(Box::new),
+                        msg: Box::new(notif.message.clone()),
+                    })
+                    .await;
             }
             let _ = rt.shared.updates_tx.send(Update::NewMessage(notif));
         }
@@ -1010,12 +1085,14 @@ fn handle_session_event(
             }
             #[cfg(feature = "sqlite")]
             if let Some(db_tx) = &rt.db_tx {
-                let _ = db_tx.send(DbWriteOp::MessagesDeleted {
-                    chat_id: notif.chat_id,
-                    ids: notif.message_ids.clone(),
-                    preserve: rt.config.preserve_deleted_messages,
-                    deleted_at_ms: now_ms,
-                });
+                let _ = db_tx
+                    .send(DbWriteOp::MessagesDeleted {
+                        chat_id: notif.chat_id,
+                        ids: notif.message_ids.clone(),
+                        preserve: rt.config.preserve_deleted_messages,
+                        deleted_at_ms: now_ms,
+                    })
+                    .await;
             }
             let _ = rt.shared.updates_tx.send(Update::MessagesDeleted(notif));
         }
@@ -1144,5 +1221,28 @@ async fn flush_due_outbox(sqlite: SqliteStore, shared: Arc<SharedState>) {
                     .await;
             }
         }
+    }
+}
+
+async fn send_with_timeout(
+    writer: &mut BoxedWriter,
+    pkt: &Packet,
+    duration: Duration,
+) -> Result<(), ClientError> {
+    tokio::time::timeout(duration, writer.send_packet(pkt))
+        .await
+        .map_err(|_| ClientError::Timeout {
+            opcode: pkt.opcode_enum(),
+            duration,
+        })??;
+    Ok(())
+}
+
+impl SharedState {
+    pub(crate) fn enqueue(&self, command: ActorCommand) -> Result<(), ClientError> {
+        self.cmd_tx.try_send(command).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => ClientError::Overloaded,
+            mpsc::error::TrySendError::Closed(_) => ClientError::Disconnected,
+        })
     }
 }

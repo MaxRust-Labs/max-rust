@@ -56,7 +56,7 @@ Applications · [MaxCLI](https://github.com/MaxRust-Labs/max-cli) · [MaxGram / 
 
 ```toml
 [dependencies]
-max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", tag = "v0.1.2" }
+max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", tag = "v0.2.0" }
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -108,13 +108,16 @@ Runnable examples in [`crates/max-client/examples`](./crates/max-client/examples
 
 ## Client configuration and feature limits
 
+See [0.2.0 limits, compatibility and migration](docs/sdk-0.2.md).
+
 The [builder](./crates/max-client/src/config.rs) uses an in-memory store unless you select another one. The default `json-store` feature makes `json_store()` available; it does not create a file by itself.
 
 | What you can configure | Builder methods | Required feature |
 | --- | --- | --- |
 | Store supplied by the caller | `store`, `store_arc` | None |
 | Connection, request, and keepalive timeouts | `connect_timeout`, `request_timeout`, `keepalive_interval` | None |
-| Automatic reconnect and backoff | `auto_reconnect`, `reconnect_backoff` | None |
+| Automatic reconnect and backoff | `auto_reconnect`, `reconnect_backoff`, `max_reconnect_attempts` | None |
+| Cache, command, update and database capacities | `resource_profile(ResourceProfile::Compact)` | Database writer requires `sqlite` |
 | Connector supplied by the caller | `connector`, `connector_arc` | None |
 | JSON file storage | `json_store` | `json-store` (enabled by default) |
 | SQLite storage | `sqlite_store`, `sqlite_path` | `sqlite` |

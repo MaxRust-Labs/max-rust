@@ -6,6 +6,9 @@ pub const MAX_APP_VERSION: &str = "26.45.0";
 /// Default MAX Android `buildNumber` sent in `SESSION_INIT (6)` (`e6j.java` / `s7j.java`).
 pub const MAX_BUILD_NUMBER: i32 = 6960;
 
+/// Stored Mobile versions eligible for automatic migration to the current default.
+pub const LEGACY_MOBILE_VERSIONS: &[&str] = &["26.43.0", "26.44.0", "26.44.1"];
+
 /// Supported realistic Android device presets matching `MAX` 26.45.0 fingerprints.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
