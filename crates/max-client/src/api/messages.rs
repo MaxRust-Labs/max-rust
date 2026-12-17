@@ -377,9 +377,19 @@ impl<'a> MessagesApi<'a> {
         let resp: MsgGetReactionsResponse =
             self.client.raw_rpc(Opcode::MsgGetReactions, &req).await?;
         if post_id.is_none() {
-            let mut cache = self.client.shared.cache.write().unwrap();
-            for (&id, info) in &resp.messages_reactions {
-                cache.apply_message_reaction_info(chat_id, id, info.clone());
+            {
+                let mut cache = self.client.shared.cache.write().unwrap();
+                for (&id, info) in &resp.messages_reactions {
+                    cache.apply_message_reaction_info(chat_id, id, info.clone());
+                }
+            }
+            #[cfg(feature = "sqlite")]
+            if let Some(sqlite) = self.client.shared.sqlite.clone() {
+                for (&id, info) in &resp.messages_reactions {
+                    let _ = sqlite
+                        .update_message_reaction_info(chat_id, id, Some(info))
+                        .await;
+                }
             }
         }
         Ok(resp)
@@ -400,6 +410,12 @@ impl<'a> MessagesApi<'a> {
                 .write()
                 .unwrap()
                 .apply_message_reaction_info(chat_id, message_id, info.clone());
+            #[cfg(feature = "sqlite")]
+            if let Some(sqlite) = self.client.shared.sqlite.clone() {
+                let _ = sqlite
+                    .update_message_reaction_info(chat_id, message_id, Some(info))
+                    .await;
+            }
         }
         Ok(resp)
     }
@@ -423,6 +439,12 @@ impl<'a> MessagesApi<'a> {
                 .write()
                 .unwrap()
                 .apply_message_reaction_info(chat_id, message_id, info.clone());
+            #[cfg(feature = "sqlite")]
+            if let Some(sqlite) = self.client.shared.sqlite.clone() {
+                let _ = sqlite
+                    .update_message_reaction_info(chat_id, message_id, Some(info))
+                    .await;
+            }
         }
         Ok(resp)
     }

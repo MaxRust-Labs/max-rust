@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use max_core::{Clock, IntegrityBaseline, MemoryStore, SessionRecord, SessionStore, SystemClock};
-use max_proto::payload::{DevicePreset, MAX_APP_VERSION, MAX_BUILD_NUMBER};
+use max_proto::payload::{DevicePreset, UserAgent, MAX_APP_VERSION, MAX_BUILD_NUMBER};
 use max_transport_native::{Endpoint, ProxyConfig, TrustConfig, DEFAULT_HOST, DEFAULT_PORT};
 
 use crate::error::ClientError;
@@ -45,6 +45,9 @@ pub struct ClientConfig {
     #[cfg(feature = "sqlite")]
     pub sqlite: Option<SqliteStore>,
     pub device_preset: DevicePreset,
+    pub user_agent: Option<UserAgent>,
+    pub device_id: Option<String>,
+    pub mt_instance_id: Option<String>,
     pub integrity: Option<IntegrityBaseline>,
     pub apk_path: Option<PathBuf>,
     pub connector: Option<Arc<dyn TransportConnector>>,
@@ -72,6 +75,9 @@ impl Default for ClientConfig {
             #[cfg(feature = "sqlite")]
             sqlite: None,
             device_preset: DevicePreset::Pixel8,
+            user_agent: None,
+            device_id: None,
+            mt_instance_id: None,
             integrity: None,
             apk_path: None,
             connector: None,
@@ -185,6 +191,30 @@ impl MaxClientBuilder {
         self
     }
 
+    /// Override the full `UserAgent` fingerprint sent in `SESSION_INIT (6)`.
+    pub fn user_agent(mut self, user_agent: UserAgent) -> Self {
+        self.config.user_agent = Some(user_agent);
+        self
+    }
+
+    /// Override the `deviceId` sent in `SESSION_INIT (6)` (persisted into `SessionRecord`).
+    pub fn device_id(mut self, device_id: impl Into<String>) -> Self {
+        let id = device_id.into();
+        if !id.trim().is_empty() {
+            self.config.device_id = Some(id);
+        }
+        self
+    }
+
+    /// Override `mt_instanceid` sent in `SESSION_INIT (6)` (persisted into `SessionRecord`).
+    pub fn mt_instance_id(mut self, mt_instance_id: impl Into<String>) -> Self {
+        let id = mt_instance_id.into();
+        if !id.trim().is_empty() {
+            self.config.mt_instance_id = Some(id);
+        }
+        self
+    }
+
     pub fn integrity(mut self, baseline: IntegrityBaseline) -> Self {
         self.config.integrity = Some(baseline);
         self
@@ -257,16 +287,41 @@ impl MaxClientBuilder {
         }
 
         let clock = SystemClock;
-        let mut record = match self.config.store.load()? {
-            Some(rec) => rec,
+        let explicit_user_agent = self.config.user_agent.is_some();
+        let (mut record, mut dirty) = match self.config.store.load()? {
+            Some(rec) => (rec, false),
             None => {
-                let rec = SessionRecord::with_preset(self.config.device_preset, clock.now_millis());
-                self.config.store.save(&rec)?;
-                rec
+                let ua = self
+                    .config
+                    .user_agent
+                    .clone()
+                    .unwrap_or_else(|| UserAgent::from_preset(self.config.device_preset));
+                let rec = SessionRecord::with_user_agent(ua, clock.now_millis());
+                (rec, true)
             }
         };
 
-        if self.config.integrity.is_none()
+        if let Some(custom_ua) = self.config.user_agent.clone() {
+            if record.user_agent != custom_ua {
+                record.user_agent = custom_ua;
+                dirty = true;
+            }
+        }
+        if let Some(custom_device_id) = self.config.device_id.clone() {
+            if record.device_id != custom_device_id {
+                record.device_id = custom_device_id;
+                dirty = true;
+            }
+        }
+        if let Some(custom_mt_id) = self.config.mt_instance_id.clone() {
+            if record.mt_instance_id.as_deref() != Some(custom_mt_id.as_str()) {
+                record.mt_instance_id = Some(custom_mt_id);
+                dirty = true;
+            }
+        }
+
+        if !explicit_user_agent
+            && self.config.integrity.is_none()
             && self.config.apk_path.is_none()
             && max_proto::payload::LEGACY_MOBILE_VERSIONS
                 .contains(&record.user_agent.app_version.as_str())
@@ -274,6 +329,10 @@ impl MaxClientBuilder {
             record.user_agent = record
                 .user_agent
                 .with_app_version(MAX_APP_VERSION, MAX_BUILD_NUMBER);
+            dirty = true;
+        }
+
+        if dirty {
             self.config.store.save(&record)?;
         }
 
@@ -355,5 +414,44 @@ mod tests {
                 assert_eq!(saved.login_token.as_deref(), Some("fixture"));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn custom_user_agent_and_device_ids_apply_and_persist() {
+        let store = Arc::new(MemoryStore::default());
+        let custom_ua = UserAgent::default()
+            .with_device_name("HONOR BRP-NX1")
+            .with_os_version("Android 16")
+            .with_screen("480dpi 480dpi 1264x2780")
+            .with_locale("en")
+            .with_device_locale("en")
+            .with_timezone("Europe/Berlin");
+
+        let (_, record, _) = MaxClientBuilder::new()
+            .store_arc(store.clone())
+            .user_agent(custom_ua.clone())
+            .device_id("0123456789abcdef")
+            .mt_instance_id("custom-mt-instance")
+            .build_session_and_connector()
+            .await
+            .unwrap();
+
+        assert_eq!(record.user_agent, custom_ua);
+        assert_eq!(record.device_id, "0123456789abcdef");
+        assert_eq!(record.mt_instance_id.as_deref(), Some("custom-mt-instance"));
+        assert_eq!(store.load().unwrap().unwrap().user_agent, custom_ua);
+
+        // Explicit UserAgent with older app_version is not overwritten by legacy migration.
+        let legacy_custom = UserAgent::default()
+            .with_device_name("Custom Phone")
+            .with_app_version("26.44.1", 6954);
+        let (_, updated, _) = MaxClientBuilder::new()
+            .store_arc(store.clone())
+            .user_agent(legacy_custom.clone())
+            .build_session_and_connector()
+            .await
+            .unwrap();
+        assert_eq!(updated.user_agent, legacy_custom);
+        assert_eq!(updated.device_id, "0123456789abcdef");
     }
 }

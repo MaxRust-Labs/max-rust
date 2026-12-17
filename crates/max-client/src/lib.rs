@@ -46,4 +46,8 @@ pub use api::calls::webrtc_engine::WebRtcCallSession;
 pub use e2ee::{E2eeEnvelope, E2eeManager};
 
 pub use max_core::{self, AuthCheckpoint, IntegrityBaseline};
-pub use max_proto::{self, payload::DevicePreset, payload::OutgoingAttach, Opcode};
+pub use max_proto::{
+    self,
+    payload::{DevicePreset, OutgoingAttach, UserAgent, MAX_APP_VERSION, MAX_BUILD_NUMBER},
+    Opcode,
+};

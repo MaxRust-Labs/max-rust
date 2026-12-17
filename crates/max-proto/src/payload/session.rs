@@ -83,6 +83,57 @@ impl UserAgent {
         self.build_number = build_number;
         self
     }
+
+    pub fn with_device_type(mut self, device_type: impl Into<String>) -> Self {
+        self.device_type = device_type.into();
+        self
+    }
+
+    pub fn with_push_device_type(mut self, push_device_type: Option<String>) -> Self {
+        self.push_device_type = push_device_type;
+        self
+    }
+
+    pub fn with_arch(mut self, arch: impl Into<String>) -> Self {
+        self.arch = arch.into();
+        self
+    }
+
+    pub fn with_os_version(mut self, os_version: impl Into<String>) -> Self {
+        self.os_version = os_version.into();
+        self
+    }
+
+    pub fn with_locale(mut self, locale: impl Into<String>) -> Self {
+        self.locale = locale.into();
+        self
+    }
+
+    pub fn with_device_locale(mut self, device_locale: impl Into<String>) -> Self {
+        self.device_locale = device_locale.into();
+        self
+    }
+
+    pub fn with_device_name(mut self, device_name: impl Into<String>) -> Self {
+        self.device_name = device_name.into();
+        self
+    }
+
+    pub fn with_screen(mut self, screen: impl Into<String>) -> Self {
+        self.screen = screen.into();
+        self
+    }
+
+    pub fn with_timezone(mut self, timezone: impl Into<String>) -> Self {
+        self.timezone = timezone.into();
+        self
+    }
+}
+
+impl Default for UserAgent {
+    fn default() -> Self {
+        Self::default_android()
+    }
 }
 
 /// Request payload for `SESSION_INIT (6)` (`nki.java:135-157`).
@@ -158,5 +209,27 @@ mod tests {
         assert_ne!(x.screen, p.screen);
         assert_eq!(o.app_version, MAX_APP_VERSION);
         assert_eq!(o.build_number, MAX_BUILD_NUMBER);
+    }
+
+    #[test]
+    fn custom_user_agent_builders_override_individual_fields() {
+        let ua = UserAgent::default()
+            .with_device_type("ANDROID")
+            .with_push_device_type(None)
+            .with_arch("x86_64")
+            .with_os_version("Android 16")
+            .with_locale("en")
+            .with_device_locale("en")
+            .with_device_name("HONOR BRP-NX1")
+            .with_screen("480dpi 480dpi 1264x2780")
+            .with_timezone("UTC");
+        assert_eq!(ua.push_device_type, None);
+        assert_eq!(ua.arch, "x86_64");
+        assert_eq!(ua.os_version, "Android 16");
+        assert_eq!(ua.locale, "en");
+        assert_eq!(ua.device_locale, "en");
+        assert_eq!(ua.device_name, "HONOR BRP-NX1");
+        assert_eq!(ua.screen, "480dpi 480dpi 1264x2780");
+        assert_eq!(ua.timezone, "UTC");
     }
 }

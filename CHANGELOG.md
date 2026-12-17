@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1
+
+- Added `MaxClientBuilder::user_agent`, `device_id`, and `mt_instance_id` (plus `ClientConfig` fields and fluent `UserAgent` builder helpers) so library consumers can supply custom device/app parameters instead of relying only on `DevicePreset`. Re-exported `UserAgent`, `MAX_APP_VERSION`, and `MAX_BUILD_NUMBER` from `max_client`.
+- Preserved explicit `user_agent` overrides against automatic legacy version migration on session load.
+- Persisted message reaction updates (`ReactionsChanged`, `YouReacted`, `react`, `cancel_reaction`, `get_reactions`) to `SqliteStore` and added `SqliteStore::list_messages_after` for bidirectional local paging.
+- Emitted `Update::MessageEdited` when incoming or response-backed message edits are received in `ActorRuntime`.
+
 ## 0.2.0
 
 - Five standalone Mobile SDK crates. Use the Git tag `v0.2.0` and select optional features explicitly. `full` includes all modules.

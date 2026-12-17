@@ -3,7 +3,9 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use max_core::{Clock, IntegrityBaseline, SessionRecord, SessionStore, StoreError, SystemClock};
-use max_proto::payload::{Chat, Contact, Folder, Message, MsgSendRequest};
+use max_proto::payload::{
+    Chat, Contact, Folder, Message, MessageReactionInfo, MsgSendRequest, NotifMsgReactionsChanged,
+};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
 use tokio::runtime::{Handle, RuntimeFlavor};
@@ -777,32 +779,111 @@ impl SqliteStore {
 
         let mut out = Vec::with_capacity(rows.len());
         for row in rows.into_iter().rev() {
-            let status_str: String = row.try_get("status").map_err(map_sqlx_err)?;
-            let payload_json: String = row.try_get("payload_json").map_err(map_sqlx_err)?;
-            let deleted_remotely_at: Option<i64> = row
-                .try_get("deleted_remotely_at")
-                .map_err(map_sqlx_err)?;
-            let edit_count: i32 = row.try_get("edit_count").map_err(map_sqlx_err)?;
-            let decrypted_text: Option<String> =
-                row.try_get("decrypted_text").map_err(map_sqlx_err)?;
-            let msg = serde_json::from_str(&payload_json)
-                .map_err(|e| StoreError::Serde(e.to_string()))?;
-            let status = if status_str == "pending" {
-                SendStatus::Pending
-            } else if let Some(reason) = status_str.strip_prefix("failed:") {
-                SendStatus::Failed(reason.to_owned())
-            } else {
-                SendStatus::Sent
-            };
-            out.push(CachedMessage {
-                msg,
-                status,
-                deleted_remotely_at,
-                edit_count,
-                decrypted_text,
-            });
+            out.push(decode_message_row(&row)?);
         }
         Ok(out)
+    }
+
+    /// Fetch up to `limit` messages for `chat_id` strictly after `after_time`,
+    /// returned in chronological order `(time ASC, seq ASC)`.
+    pub async fn list_messages_after(
+        &self,
+        chat_id: i64,
+        after_time: i64,
+        limit: i64,
+    ) -> Result<Vec<CachedMessage>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT status, payload_json, deleted_remotely_at, edit_count, decrypted_text FROM messages
+             WHERE chat_id = ? AND time > ?
+             ORDER BY time ASC, seq ASC, message_id ASC
+             LIMIT ?",
+        )
+        .bind(chat_id)
+        .bind(after_time)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(decode_message_row(&row)?);
+        }
+        Ok(out)
+    }
+
+    pub async fn update_message_reaction_info(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        info: Option<&MessageReactionInfo>,
+    ) -> Result<(), StoreError> {
+        let Some(row) = sqlx::query(
+            "SELECT payload_json FROM messages WHERE chat_id = ? AND message_id = ?",
+        )
+        .bind(chat_id)
+        .bind(message_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?
+        else {
+            return Ok(());
+        };
+
+        let payload_json: String = row.try_get("payload_json").map_err(map_sqlx_err)?;
+        let mut msg: Message =
+            serde_json::from_str(&payload_json).map_err(|e| StoreError::Serde(e.to_string()))?;
+        msg.reaction_info = info.cloned();
+        let updated_json =
+            serde_json::to_string(&msg).map_err(|e| StoreError::Serde(e.to_string()))?;
+        sqlx::query("UPDATE messages SET payload_json = ? WHERE chat_id = ? AND message_id = ?")
+            .bind(updated_json)
+            .bind(chat_id)
+            .bind(message_id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    pub async fn apply_reactions_changed(
+        &self,
+        notif: &NotifMsgReactionsChanged,
+    ) -> Result<(), StoreError> {
+        let Some(row) = sqlx::query(
+            "SELECT payload_json FROM messages WHERE chat_id = ? AND message_id = ?",
+        )
+        .bind(notif.chat_id)
+        .bind(notif.message_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?
+        else {
+            return Ok(());
+        };
+
+        let payload_json: String = row.try_get("payload_json").map_err(map_sqlx_err)?;
+        let mut msg: Message =
+            serde_json::from_str(&payload_json).map_err(|e| StoreError::Serde(e.to_string()))?;
+        let your_reaction = msg
+            .reaction_info
+            .as_ref()
+            .and_then(|r| r.your_reaction.clone());
+        msg.reaction_info = Some(MessageReactionInfo {
+            counters: notif.counters.clone(),
+            total_count: notif.total_count,
+            your_reaction,
+        });
+        let updated_json =
+            serde_json::to_string(&msg).map_err(|e| StoreError::Serde(e.to_string()))?;
+        sqlx::query("UPDATE messages SET payload_json = ? WHERE chat_id = ? AND message_id = ?")
+            .bind(updated_json)
+            .bind(notif.chat_id)
+            .bind(notif.message_id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+        Ok(())
     }
 
     pub async fn save_folders(
@@ -1188,6 +1269,31 @@ fn sanitize_fts_query(raw: &str) -> String {
         .join(" ")
 }
 
+fn decode_message_row(row: &sqlx::sqlite::SqliteRow) -> Result<CachedMessage, StoreError> {
+    let status_str: String = row.try_get("status").map_err(map_sqlx_err)?;
+    let payload_json: String = row.try_get("payload_json").map_err(map_sqlx_err)?;
+    let deleted_remotely_at: Option<i64> = row
+        .try_get("deleted_remotely_at")
+        .map_err(map_sqlx_err)?;
+    let edit_count: i32 = row.try_get("edit_count").map_err(map_sqlx_err)?;
+    let decrypted_text: Option<String> = row.try_get("decrypted_text").map_err(map_sqlx_err)?;
+    let msg = serde_json::from_str(&payload_json).map_err(|e| StoreError::Serde(e.to_string()))?;
+    let status = if status_str == "pending" {
+        SendStatus::Pending
+    } else if let Some(reason) = status_str.strip_prefix("failed:") {
+        SendStatus::Failed(reason.to_owned())
+    } else {
+        SendStatus::Sent
+    };
+    Ok(CachedMessage {
+        msg,
+        status,
+        deleted_remotely_at,
+        edit_count,
+        decrypted_text,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1209,7 +1315,9 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!((items[0].id, items[0].cid, items[0].attempts), (id, 777, 1));
         reopened.pool().close().await;
-        std::fs::remove_file(path).unwrap();
+        drop(reopened);
+        drop(store);
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]
@@ -1378,5 +1486,55 @@ mod tests {
             .unwrap();
         assert_eq!(loaded_bl.0, "26.45.0");
         assert_eq!(loaded_bl.1, baseline);
+    }
+
+    #[tokio::test]
+    async fn sqlite_persists_reactions_and_pages_after_time() {
+        use max_proto::payload::{Reaction, ReactionCounter};
+
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        for i in 1..=5_i64 {
+            let msg = CachedMessage::sent(Message {
+                id: i,
+                time: i * 1_000,
+                sender: 10,
+                text: format!("msg {i}"),
+                ..Default::default()
+            });
+            store.upsert_message(900, &msg).await.unwrap();
+        }
+
+        let info = MessageReactionInfo {
+            counters: vec![ReactionCounter {
+                reaction: Reaction::emoji("❤️"),
+                count: 2,
+            }],
+            total_count: 2,
+            your_reaction: Some(Reaction::emoji("❤️")),
+        };
+        store
+            .update_message_reaction_info(900, 3, Some(&info))
+            .await
+            .unwrap();
+
+        let notif = NotifMsgReactionsChanged {
+            chat_id: 900,
+            post_id: None,
+            message_id: 3,
+            total_count: 3,
+            counters: vec![ReactionCounter {
+                reaction: Reaction::emoji("❤️"),
+                count: 3,
+            }],
+        };
+        store.apply_reactions_changed(&notif).await.unwrap();
+
+        let after = store.list_messages_after(900, 2_000, 2).await.unwrap();
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0].msg.id, 3);
+        assert_eq!(after[1].msg.id, 4);
+        let rx = after[0].msg.reaction_info.as_ref().unwrap();
+        assert_eq!(rx.total_count, 3);
+        assert_eq!(rx.your_reaction.as_ref().unwrap().id, "❤️");
     }
 }

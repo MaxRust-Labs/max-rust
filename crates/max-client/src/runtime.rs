@@ -153,6 +153,14 @@ enum DbWriteOp {
         preserve: bool,
         deleted_at_ms: i64,
     },
+    ReactionsChanged {
+        notif: max_proto::payload::NotifMsgReactionsChanged,
+    },
+    ReactionInfo {
+        chat_id: i64,
+        message_id: i64,
+        info: Box<max_proto::payload::MessageReactionInfo>,
+    },
 }
 
 #[cfg(feature = "sqlite")]
@@ -204,6 +212,18 @@ fn spawn_db_writer(sqlite: SqliteStore, capacity: usize) -> mpsc::Sender<DbWrite
                     } else {
                         let _ = sqlite.delete_messages(chat_id, &ids).await;
                     }
+                }
+                DbWriteOp::ReactionsChanged { notif } => {
+                    let _ = sqlite.apply_reactions_changed(&notif).await;
+                }
+                DbWriteOp::ReactionInfo {
+                    chat_id,
+                    message_id,
+                    info,
+                } => {
+                    let _ = sqlite
+                        .update_message_reaction_info(chat_id, message_id, Some(&info))
+                        .await;
                 }
             }
         }
@@ -1035,6 +1055,7 @@ async fn handle_session_event(
             }
         }
         SessionEvent::IncomingMessage(notif) => {
+            let is_edit = notif.message.is_edited();
             rt.shared
                 .cache
                 .write()
@@ -1050,7 +1071,37 @@ async fn handle_session_event(
                     })
                     .await;
             }
-            let _ = rt.shared.updates_tx.send(Update::NewMessage(notif));
+            if is_edit {
+                let _ = rt.shared.updates_tx.send(Update::MessageEdited {
+                    chat_id: notif.chat_id,
+                    message: Box::new(notif.message.clone()),
+                });
+            } else {
+                let _ = rt.shared.updates_tx.send(Update::NewMessage(notif));
+            }
+        }
+        SessionEvent::MessageEdited { chat_id, response } => {
+            if let Some(msg) = response.message {
+                rt.shared
+                    .cache
+                    .write()
+                    .unwrap()
+                    .apply_message_edited(chat_id, msg.clone());
+                #[cfg(feature = "sqlite")]
+                if let Some(db_tx) = &rt.db_tx {
+                    let _ = db_tx
+                        .send(DbWriteOp::IncomingMessage {
+                            chat_id,
+                            chat: None,
+                            msg: Box::new(msg.clone()),
+                        })
+                        .await;
+                }
+                let _ = rt.shared.updates_tx.send(Update::MessageEdited {
+                    chat_id,
+                    message: Box::new(msg),
+                });
+            }
         }
         SessionEvent::TypingUpdate(notif) => {
             rt.shared
@@ -1106,10 +1157,28 @@ async fn handle_session_event(
                 .write()
                 .unwrap()
                 .apply_reactions_changed(&notif);
+            #[cfg(feature = "sqlite")]
+            if let Some(db_tx) = &rt.db_tx {
+                let _ = db_tx
+                    .send(DbWriteOp::ReactionsChanged {
+                        notif: notif.clone(),
+                    })
+                    .await;
+            }
             let _ = rt.shared.updates_tx.send(Update::ReactionsChanged(notif));
         }
         SessionEvent::YouReacted(notif) => {
             rt.shared.cache.write().unwrap().apply_you_reacted(&notif);
+            #[cfg(feature = "sqlite")]
+            if let (Some(db_tx), Some(info)) = (&rt.db_tx, notif.reaction_info.clone()) {
+                let _ = db_tx
+                    .send(DbWriteOp::ReactionInfo {
+                        chat_id: notif.chat_id,
+                        message_id: notif.message_id,
+                        info: Box::new(info),
+                    })
+                    .await;
+            }
             let _ = rt.shared.updates_tx.send(Update::YouReacted(notif));
         }
         SessionEvent::FoldersUpdated(notif) => {

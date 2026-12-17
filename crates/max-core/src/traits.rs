@@ -133,7 +133,11 @@ impl SessionRecord {
         Self::with_preset(DevicePreset::Pixel8, now_ms)
     }
 
-    pub fn with_preset(preset: DevicePreset, _now_ms: i64) -> Self {
+    pub fn with_preset(preset: DevicePreset, now_ms: i64) -> Self {
+        Self::with_user_agent(UserAgent::from_preset(preset), now_ms)
+    }
+
+    pub fn with_user_agent(user_agent: UserAgent, _now_ms: i64) -> Self {
         // Real Android `rn6.a()` uses `Settings.Secure.ANDROID_ID` (16 lowercase hex chars).
         let android_id = format!("{:016x}", Uuid::new_v4().as_u128() as u64);
         Self {
@@ -142,11 +146,24 @@ impl SessionRecord {
             client_session_id: 1,
             // Real APK `b5d.a()` -> `f5o.b()` persists a random UUIDv4 as `mt_instanceid`.
             mt_instance_id: Some(Uuid::new_v4().to_string()),
-            user_agent: UserAgent::from_preset(preset),
+            user_agent,
             login_token: None,
             auth_checkpoint: None,
             last_login_ms: None,
         }
+    }
+
+    pub fn with_device_id(mut self, device_id: impl Into<String>) -> Self {
+        let id = device_id.into();
+        if !id.trim().is_empty() {
+            self.device_id = id;
+        }
+        self
+    }
+
+    pub fn with_mt_instance_id(mut self, mt_instance_id: Option<String>) -> Self {
+        self.mt_instance_id = mt_instance_id;
+        self
     }
 }
 
