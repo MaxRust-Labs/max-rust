@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0
+
+- Exported `MessageCursor` and `OutboxStatus` (under `sqlite`), `Update::OutboxConfirmed`, `Update::OutboxFailed`, `Update::StorageError`, and `ClientError::is_permanent_send_failure`.
+- Implemented `SDK-01..05` and `SDK-08` reliability updates across `max-proto` and `max-client`: composite keyset cursor pagination `(time, seq, message_id)`, lag reconciliation, outbox `(chat_id, cid)` tracking and permanent error classification, observable SQLite write errors, transactional message upserts with edit history / anti-delete tombstones, and resilient attachment decoding preserving message text.
+- Improved avatar/photo/profile decoding and contact resolution across `chats`, `contacts`, `folders`, `cache`, and `runtime`.
+- Added expanded `mock_client` tests and the `sdk_04_stress` 10,000-event deterministic stress test.
+
 ## 0.2.1
 
 - Added `MaxClientBuilder::user_agent`, `device_id`, and `mt_instance_id` (plus `ClientConfig` fields and fluent `UserAgent` builder helpers) so library consumers can supply custom device/app parameters instead of relying only on `DevicePreset`. Re-exported `UserAgent`, `MAX_APP_VERSION`, and `MAX_BUILD_NUMBER` from `max_client`.

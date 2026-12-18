@@ -56,7 +56,7 @@ Applications · [MaxCLI](https://github.com/MaxRust-Labs/max-cli) · [MaxGram / 
 
 ```toml
 [dependencies]
-max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", tag = "v0.2.0" }
+max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", tag = "v0.3.0" }
 tokio = { version = "1", features = ["full"] }
 ```
 
