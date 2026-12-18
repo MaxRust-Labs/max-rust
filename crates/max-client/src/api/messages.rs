@@ -1,18 +1,27 @@
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Duration;
 
 use max_core::{Clock, SystemClock};
 use max_proto::payload::{
     ChatHistoryRequest, ChatHistoryResponse, ChatMarkRequest, ChatMarkResponse, DelayedAttributes,
-    MessageElement, MsgCancelReactionRequest, MsgDeleteRequest, MsgDeleteResponse, MsgEditRequest,
-    MsgEditResponse, MsgGetDetailedReactionsRequest, MsgGetDetailedReactionsResponse,
-    MsgGetReactionsRequest, MsgGetReactionsResponse, MsgGetRequest, MsgGetResponse,
-    MsgReactionRequest, MsgReactionResponse, MsgSearchRequest, MsgSearchResponse,
-    MsgSendCallbackRequest, MsgSendCallbackResponse, MsgSendRequest, MsgSendResponse,
-    MsgTypingRequest, OutgoingAttach, TranscribeMediaRequest, TranscribeMediaResponse,
+    Message, MessageElement, MessageLink, MsgCancelReactionRequest, MsgDeleteRequest,
+    MsgDeleteResponse, MsgEditRequest, MsgEditResponse, MsgGetDetailedReactionsRequest,
+    MsgGetDetailedReactionsResponse, MsgGetReactionsRequest, MsgGetReactionsResponse,
+    MsgGetRequest, MsgGetResponse, MsgReactionRequest, MsgReactionResponse, MsgSearchRequest,
+    MsgSearchResponse, MsgSendCallbackRequest, MsgSendCallbackResponse, MsgSendRequest,
+    MsgSendResponse, MsgTypingRequest, OutgoingAttach, TranscribeMediaRequest,
+    TranscribeMediaResponse,
 };
 use max_proto::Opcode;
 
+use crate::cache::{CachedMessage, SendStatus};
 use crate::error::ClientError;
+#[cfg(feature = "sqlite")]
+use crate::runtime::{flush_due_outbox, map_storage_error, report_storage_error};
+#[cfg(feature = "sqlite")]
+use crate::store::OutboxStatus;
+use crate::update::{ConnectionState, Update};
 use crate::MaxClient;
 
 /// Fluent builder for `client.messages().send(...)`.
@@ -129,18 +138,28 @@ impl<'a> MessagesApi<'a> {
 
     /// Send a text, reply, forward, or attachment message (`MSG_SEND (64)`).
     /// Automatically assigns `cid`, resolves `user_id` for Saved Messages (`chat_id == 0`),
-    /// updates `ClientCache`, and retries once after 400ms on `not.ready`.
+    /// persists local `Sending` state before network I/O, updates `ClientCache`,
+    /// and classifies permanent vs uncertain/retryable failures.
     pub async fn send(&self, builder: SendMessageBuilder) -> Result<MsgSendResponse, ClientError> {
         let now_ms = SystemClock.now_millis();
-        let (cid, user_id) = {
+        let session_epoch = self.client.shared.session_epoch.load(Ordering::SeqCst);
+        let (cid, user_id, my_id, reply_target) = {
             let mut cache = self.client.shared.cache.write().unwrap();
             let cid = builder.cid.unwrap_or_else(|| cache.next_cid(now_ms));
             let user_id = builder
                 .user_id
                 .or_else(|| cache.send_target_user_id(builder.chat_id));
-            (cid, user_id)
+            let reply_target = builder.reply_to.and_then(|rid| {
+                cache
+                    .messages
+                    .get(&builder.chat_id)
+                    .and_then(|list| list.iter().find(|m| m.msg.id == rid))
+                    .map(|cm| cm.msg.clone())
+            });
+            (cid, user_id, cache.my_id, reply_target)
         };
 
+        let local_text = builder.text.clone().unwrap_or_default();
         let mut req = if let Some((from_chat_id, msg_id)) = builder.forward {
             MsgSendRequest::forward(
                 builder.chat_id,
@@ -155,7 +174,7 @@ impl<'a> MessagesApi<'a> {
                 builder.chat_id,
                 user_id,
                 cid,
-                builder.text.unwrap_or_default(),
+                local_text.clone(),
                 builder.reply_to,
             )
         };
@@ -174,6 +193,72 @@ impl<'a> MessagesApi<'a> {
             req = req.with_delayed(delayed);
         }
 
+        #[cfg(feature = "sqlite")]
+        let mut outbox_row_id: Option<i64> = None;
+
+        if !is_scheduled {
+            let link = reply_target.map(|target| MessageLink {
+                link_type: "REPLY".to_owned(),
+                chat_id: if builder.chat_id != 0 {
+                    Some(builder.chat_id)
+                } else {
+                    None
+                },
+                message_id: Some(target.id),
+                message: Some(Box::new(target)),
+            });
+            let local_msg = Message {
+                id: 0,
+                time: now_ms,
+                update_time: None,
+                sender: my_id,
+                cid: Some(cid),
+                text: local_text,
+                msg_type: Some("USER".to_owned()),
+                status: None,
+                attaches: Vec::new(),
+                link,
+                elements: Vec::new(),
+                options: None,
+                reaction_info: None,
+                delayed_attributes: None,
+            };
+            let local_cm = CachedMessage {
+                msg: local_msg.clone(),
+                status: SendStatus::Sending,
+                deleted_remotely_at: None,
+                edit_count: 0,
+                decrypted_text: None,
+            };
+            {
+                let mut cache = self.client.shared.cache.write().unwrap();
+                cache.upsert_message(builder.chat_id, local_cm.clone());
+                if let Some(chat) = cache.chats.get_mut(&builder.chat_id) {
+                    chat.last_message = Some(local_msg);
+                    if now_ms > chat.last_event_time {
+                        chat.last_event_time = now_ms;
+                    }
+                }
+            }
+            #[cfg(feature = "sqlite")]
+            if let Some(sqlite) = self.client.shared.sqlite.clone() {
+                sqlite.upsert_message(builder.chat_id, &local_cm).await?;
+                outbox_row_id = Some(
+                    sqlite
+                        .enqueue_outbox_with_meta(
+                            builder.chat_id,
+                            cid,
+                            &req,
+                            now_ms,
+                            OutboxStatus::Sending,
+                            my_id,
+                            session_epoch,
+                        )
+                        .await?,
+                );
+            }
+        }
+
         let res: Result<MsgSendResponse, ClientError> =
             match self.client.raw_rpc(Opcode::MsgSend, &req).await {
                 Err(err) if err.is_retryable() => {
@@ -184,8 +269,18 @@ impl<'a> MessagesApi<'a> {
             };
 
         match res {
-            Ok(resp) => {
+            Ok(mut resp) => {
                 if !is_scheduled {
+                    let resolved_chat = if resp.chat_id != 0 {
+                        resp.chat_id
+                    } else {
+                        builder.chat_id
+                    };
+                    if let Some(m) = resp.message.as_mut() {
+                        if m.cid.is_none() {
+                            m.cid = Some(cid);
+                        }
+                    }
                     self.client.shared.cache.write().unwrap().apply_message_sent(
                         builder.chat_id,
                         resp.chat_id,
@@ -196,43 +291,162 @@ impl<'a> MessagesApi<'a> {
                     );
                     #[cfg(feature = "sqlite")]
                     if let Some(sqlite) = self.client.shared.sqlite.clone() {
-                        let resolved_chat = if resp.chat_id != 0 {
-                            resp.chat_id
+                        if let Some(row_id) = outbox_row_id {
+                            report_storage_error(
+                                &self.client.shared,
+                                "mark_outbox_sent",
+                                sqlite.mark_outbox_sent(row_id).await,
+                            );
                         } else {
-                            builder.chat_id
-                        };
+                            report_storage_error(
+                                &self.client.shared,
+                                "mark_outbox_sent_by_cid",
+                                sqlite.mark_outbox_sent_by_cid(builder.chat_id, cid).await,
+                            );
+                        }
                         if let Some(c) = &resp.chat {
-                            let _ = sqlite.upsert_chat(c).await;
+                            report_storage_error(
+                                &self.client.shared,
+                                "upsert_chat",
+                                sqlite.upsert_chat(c).await,
+                            );
                         }
                         if let Some(m) = &resp.message {
-                            let _ = sqlite
-                                .upsert_message(
-                                    resolved_chat,
-                                    &crate::cache::CachedMessage::sent(m.clone()),
-                                )
-                                .await;
+                            report_storage_error(
+                                &self.client.shared,
+                                "upsert_message",
+                                sqlite
+                                    .upsert_message(resolved_chat, &CachedMessage::sent(m.clone()))
+                                    .await,
+                            );
                         }
+                    }
+                    if let Some(m) = &resp.message {
+                        let _ = self.client.shared.updates_tx.send(Update::OutboxConfirmed {
+                            chat_id: resolved_chat,
+                            cid,
+                            message: Box::new(m.clone()),
+                        });
                     }
                 }
                 Ok(resp)
             }
             Err(err) => {
-                #[cfg(feature = "sqlite")]
-                if matches!(err, ClientError::Disconnected | ClientError::Timeout { .. }) {
+                if !is_scheduled
+                    && !self.client.shared.shutting_down.load(Ordering::SeqCst)
+                    && self.client.shared.session_epoch.load(Ordering::SeqCst) == session_epoch
+                {
+                    let reason = err.to_string();
+                    let permanent = err.is_permanent_send_failure();
+                    let is_uncertain = !permanent
+                        && matches!(
+                            err,
+                            ClientError::Disconnected
+                                | ClientError::Timeout { .. }
+                                | ClientError::Transport(_)
+                        );
+                    let next_send_status = if permanent {
+                        SendStatus::Failed(reason.clone())
+                    } else if is_uncertain {
+                        SendStatus::Uncertain(reason.clone())
+                    } else {
+                        SendStatus::Pending
+                    };
+
+                    self.client
+                        .shared
+                        .cache
+                        .write()
+                        .unwrap()
+                        .set_message_send_status(builder.chat_id, cid, next_send_status.clone());
+
+                    #[cfg(feature = "sqlite")]
                     if let Some(sqlite) = self.client.shared.sqlite.clone() {
-                        // Return only after the retry survives a process restart.
-                        sqlite.enqueue_outbox(builder.chat_id, cid, &req, now_ms).await?;
+                        report_storage_error(
+                            &self.client.shared,
+                            "update_message_send_status_by_cid",
+                            sqlite
+                                .update_message_send_status_by_cid(
+                                    builder.chat_id,
+                                    cid,
+                                    &next_send_status,
+                                )
+                                .await,
+                        );
+                        if let Some(row_id) = outbox_row_id {
+                            if permanent {
+                                report_storage_error(
+                                    &self.client.shared,
+                                    "mark_outbox_failed",
+                                    sqlite.mark_outbox_failed(row_id, &reason).await,
+                                );
+                            } else {
+                                let outbox_status = if is_uncertain {
+                                    OutboxStatus::Uncertain
+                                } else {
+                                    OutboxStatus::Pending
+                                };
+                                let next_retry = SystemClock.now_millis().saturating_add(5_000);
+                                report_storage_error(
+                                    &self.client.shared,
+                                    "mark_outbox_retry_with_status",
+                                    sqlite
+                                        .mark_outbox_retry_with_status(
+                                            row_id,
+                                            outbox_status,
+                                            1,
+                                            next_retry,
+                                            &reason,
+                                        )
+                                        .await,
+                                );
+                            }
+                        }
                     }
+
+                    let _ = self.client.shared.updates_tx.send(Update::OutboxFailed {
+                        chat_id: builder.chat_id,
+                        cid,
+                        reason,
+                        permanent,
+                    });
                 }
-                self.client
-                    .shared
-                    .cache
-                    .write()
-                    .unwrap()
-                    .apply_message_send_failed(builder.chat_id, cid, err.to_string());
                 Err(err)
             }
         }
+    }
+
+    #[cfg(feature = "sqlite")]
+    pub async fn retry_outbox(&self, chat_id: i64, cid: i64) -> Result<bool, ClientError> {
+        let Some(sqlite) = self.client.shared.sqlite.clone() else {
+            return Ok(false);
+        };
+        let now_ms = SystemClock.now_millis();
+        let requeued = sqlite.requeue_outbox_item(chat_id, cid, now_ms).await?;
+        if requeued {
+            self.client
+                .shared
+                .cache
+                .write()
+                .unwrap()
+                .set_message_send_status(chat_id, cid, SendStatus::Pending);
+            sqlite
+                .update_message_send_status_by_cid(chat_id, cid, &SendStatus::Pending)
+                .await
+                .map_err(|err| {
+                    map_storage_error(&self.client.shared, "update_message_send_status_by_cid", err)
+                })?;
+            if matches!(
+                *self.client.shared.connection_state.read().unwrap(),
+                ConnectionState::Connected
+            ) {
+                let shared = Arc::clone(&self.client.shared);
+                tokio::spawn(async move {
+                    flush_due_outbox(sqlite, shared).await;
+                });
+            }
+        }
+        Ok(requeued)
     }
 
     pub async fn history(
@@ -253,12 +467,16 @@ impl<'a> MessagesApi<'a> {
         #[cfg(feature = "sqlite")]
         if let Some(sqlite) = self.client.shared.sqlite.clone() {
             if let Some(c) = &resp.chat {
-                let _ = sqlite.upsert_chat(c).await;
+                sqlite
+                    .upsert_chat(c)
+                    .await
+                    .map_err(|err| map_storage_error(&self.client.shared, "upsert_chat", err))?;
             }
             for m in &resp.messages {
-                let _ = sqlite
+                sqlite
                     .upsert_message(chat_id, &crate::cache::CachedMessage::sent(m.clone()))
-                    .await;
+                    .await
+                    .map_err(|err| map_storage_error(&self.client.shared, "upsert_message", err))?;
             }
         }
         Ok(resp)
@@ -286,9 +504,10 @@ impl<'a> MessagesApi<'a> {
                 .apply_message_edited(chat_id, msg.clone());
             #[cfg(feature = "sqlite")]
             if let Some(sqlite) = self.client.shared.sqlite.clone() {
-                let _ = sqlite
+                sqlite
                     .upsert_message(chat_id, &crate::cache::CachedMessage::sent(msg.clone()))
-                    .await;
+                    .await
+                    .map_err(|err| map_storage_error(&self.client.shared, "upsert_message", err))?;
             }
         }
         Ok(resp)
@@ -305,12 +524,24 @@ impl<'a> MessagesApi<'a> {
         }
         let req = MsgDeleteRequest::regular(chat_id, message_ids, for_me);
         let resp: MsgDeleteResponse = self.client.raw_rpc(Opcode::MsgDelete, &req).await?;
+        let target_chat = if resp.chat_id != 0 {
+            resp.chat_id
+        } else {
+            chat_id
+        };
         self.client
             .shared
             .cache
             .write()
             .unwrap()
-            .apply_messages_deleted(resp.chat_id, &resp.message_ids);
+            .apply_messages_deleted(target_chat, &resp.message_ids);
+        #[cfg(feature = "sqlite")]
+        if let Some(sqlite) = self.client.shared.sqlite.clone() {
+            sqlite
+                .delete_messages(target_chat, &resp.message_ids)
+                .await
+                .map_err(|err| map_storage_error(&self.client.shared, "delete_messages", err))?;
+        }
         Ok(resp)
     }
 
@@ -386,9 +617,13 @@ impl<'a> MessagesApi<'a> {
             #[cfg(feature = "sqlite")]
             if let Some(sqlite) = self.client.shared.sqlite.clone() {
                 for (&id, info) in &resp.messages_reactions {
-                    let _ = sqlite
-                        .update_message_reaction_info(chat_id, id, Some(info))
-                        .await;
+                    report_storage_error(
+                        &self.client.shared,
+                        "update_message_reaction_info",
+                        sqlite
+                            .update_message_reaction_info(chat_id, id, Some(info))
+                            .await,
+                    );
                 }
             }
         }
@@ -412,9 +647,13 @@ impl<'a> MessagesApi<'a> {
                 .apply_message_reaction_info(chat_id, message_id, info.clone());
             #[cfg(feature = "sqlite")]
             if let Some(sqlite) = self.client.shared.sqlite.clone() {
-                let _ = sqlite
-                    .update_message_reaction_info(chat_id, message_id, Some(info))
-                    .await;
+                report_storage_error(
+                    &self.client.shared,
+                    "update_message_reaction_info",
+                    sqlite
+                        .update_message_reaction_info(chat_id, message_id, Some(info))
+                        .await,
+                );
             }
         }
         Ok(resp)
@@ -441,9 +680,13 @@ impl<'a> MessagesApi<'a> {
                 .apply_message_reaction_info(chat_id, message_id, info.clone());
             #[cfg(feature = "sqlite")]
             if let Some(sqlite) = self.client.shared.sqlite.clone() {
-                let _ = sqlite
-                    .update_message_reaction_info(chat_id, message_id, Some(info))
-                    .await;
+                report_storage_error(
+                    &self.client.shared,
+                    "update_message_reaction_info",
+                    sqlite
+                        .update_message_reaction_info(chat_id, message_id, Some(info))
+                        .await,
+                );
             }
         }
         Ok(resp)

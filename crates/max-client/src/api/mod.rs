@@ -10,6 +10,7 @@ pub mod sessions;
 pub mod stickers;
 pub mod stories;
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 
 use serde::de::DeserializeOwned;
@@ -87,9 +88,15 @@ impl MaxClient {
 
     /// Gracefully shut down the client background actor.
     pub async fn shutdown(&self) {
+        self.shared.shutting_down.store(true, Ordering::SeqCst);
+        self.shared.session_epoch.fetch_add(1, Ordering::SeqCst);
         let tx = &self.shared.cmd_tx;
         let _ = tx.send(ActorCommand::Shutdown).await;
         tx.closed().await;
+    }
+
+    pub fn session_epoch(&self) -> u64 {
+        self.shared.session_epoch.load(Ordering::SeqCst)
     }
 
     /// Send a `PING (1)` frame and await the matching `Pong` sequence number.
@@ -208,5 +215,109 @@ impl MaxClient {
     #[cfg(feature = "sqlite")]
     pub fn sqlite(&self) -> Option<&crate::store::SqliteStore> {
         self.shared.sqlite.as_ref()
+    }
+
+    /// Reconcile chats, folders, and an optional active chat snapshot after broadcast lag or reconnect,
+    /// respecting Komet's 2-minute settle window before marking missing settled rows deleted.
+    pub async fn reconcile_after_lag(&self, active_chat_id: Option<i64>) -> Result<(), ClientError> {
+        use std::collections::HashSet;
+        use max_core::{Clock, SystemClock};
+
+        let sync = self.shared.cache.read().unwrap().folder_sync;
+        if let Ok(f_resp) = self.folders().list(sync).await {
+            #[cfg(feature = "sqlite")]
+            if let Some(sqlite) = &self.shared.sqlite {
+                crate::runtime::report_storage_error(
+                    &self.shared,
+                    "save_folders",
+                    sqlite
+                        .save_folders(f_resp.folder_sync, &f_resp.folders, &f_resp.folders_order)
+                        .await,
+                );
+            }
+        }
+
+        let chat_ids: Vec<i64> = {
+            let cache = self.shared.cache.read().unwrap();
+            cache.chats.keys().copied().collect()
+        };
+        for chunk in chat_ids.chunks(100) {
+            if let Ok(info_resp) = self.chats().info(chunk.to_vec()).await {
+                #[cfg(feature = "sqlite")]
+                if let Some(sqlite) = &self.shared.sqlite {
+                    crate::runtime::report_storage_error(
+                        &self.shared,
+                        "upsert_chats",
+                        sqlite.upsert_chats(&info_resp.chats).await,
+                    );
+                }
+            }
+        }
+
+        if let Some(chat_id) = active_chat_id {
+            let now_ms = SystemClock.now_millis();
+            let resp = self
+                .messages()
+                .history(chat_id, now_ms.saturating_add(60_000), 50, 0)
+                .await?;
+            if let (Some(oldest), Some(newest)) = (
+                resp.messages.iter().map(|m| m.time).min(),
+                resp.messages.iter().map(|m| m.time).max(),
+            ) {
+                let remote_ids: HashSet<i64> = resp.messages.iter().map(|m| m.id).collect();
+                let settled_before = now_ms.saturating_sub(120_000);
+                #[cfg(feature = "sqlite")]
+                if let Some(sqlite) = &self.shared.sqlite {
+                    let local_rows = sqlite
+                        .list_messages_in_time_range(chat_id, oldest, newest)
+                        .await?;
+                    let missing_ids: Vec<i64> = local_rows
+                        .into_iter()
+                        .filter(|cm| {
+                            cm.msg.id != 0
+                                && matches!(cm.status, crate::cache::SendStatus::Sent)
+                                && cm.deleted_remotely_at.is_none()
+                                && cm.msg.time >= oldest
+                                && cm.msg.time < settled_before
+                                && !remote_ids.contains(&cm.msg.id)
+                        })
+                        .map(|cm| cm.msg.id)
+                        .collect();
+                    if !missing_ids.is_empty() {
+                        if self.shared.preserve_deleted_messages {
+                            crate::runtime::report_storage_error(
+                                &self.shared,
+                                "mark_messages_deleted_remotely",
+                                sqlite
+                                    .mark_messages_deleted_remotely(chat_id, &missing_ids, now_ms)
+                                    .await,
+                            );
+                            let notif = max_proto::payload::NotifMsgDelete {
+                                chat_id,
+                                message_ids: missing_ids,
+                                ..Default::default()
+                            };
+                            self.shared
+                                .cache
+                                .write()
+                                .unwrap()
+                                .apply_notif_delete_preserving(&notif, now_ms);
+                        } else {
+                            crate::runtime::report_storage_error(
+                                &self.shared,
+                                "delete_messages",
+                                sqlite.delete_messages(chat_id, &missing_ids).await,
+                            );
+                            self.shared
+                                .cache
+                                .write()
+                                .unwrap()
+                                .apply_messages_deleted(chat_id, &missing_ids);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }

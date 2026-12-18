@@ -1451,3 +1451,669 @@ async fn cancelled_connect_releases_unready_actor() {
     connecting.abort();
     assert_eq!(tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap(), Some(true));
 }
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sdk_05_ack_loss_marks_uncertain_and_reconciles_cid_without_duplicate_send() {
+    use max_client::{OutboxStatus, SendStatus, SqliteStore};
+    use max_proto::payload::ChatHistoryResponse;
+
+    let sqlite = SqliteStore::open_in_memory().await.unwrap();
+    let mut rec = SessionRecord::new_random(1_700_000_000_000);
+    rec.login_token = Some("valid_test_token".to_owned());
+    sqlite.save_session_async(&rec).await.unwrap();
+
+    let send_count = Arc::new(AtomicUsize::new(0));
+    let send_count_srv = Arc::clone(&send_count);
+    let history_checked = Arc::new(AtomicUsize::new(0));
+    let history_checked_srv = Arc::clone(&history_checked);
+
+    let connector = Arc::new(MockConnector::new(move |attempt, stream| {
+        let send_count_srv = Arc::clone(&send_count_srv);
+        let history_checked_srv = Arc::clone(&history_checked_srv);
+        async move {
+            let (mut r, mut w) = split_server(stream);
+            perform_mock_handshake(&mut r, &mut w).await;
+
+            while let Ok(pkt) = r.recv_packet().await {
+                match pkt.opcode_enum() {
+                    Opcode::MsgSend => {
+                        send_count_srv.fetch_add(1, Ordering::SeqCst);
+                        if attempt == 0 {
+                            // Simulate ACK loss: server persisted the message, but dropped connection.
+                            break;
+                        }
+                    }
+                    Opcode::ChatHistory => {
+                        history_checked_srv.fetch_add(1, Ordering::SeqCst);
+                        let resp = ChatHistoryResponse {
+                            chat: None,
+                            messages: vec![Message {
+                                id: 9001,
+                                time: 1_710_000_005_000,
+                                sender: 10,
+                                cid: Some(7001),
+                                text: "ack lost once".into(),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        };
+                        w.send_packet(
+                            &Packet::from_msgpack(
+                                PacketCmd::ResponseOk,
+                                pkt.seq,
+                                Opcode::ChatHistory,
+                                &resp,
+                            )
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }));
+
+    let client = MaxClient::builder()
+        .sqlite_store(sqlite.clone())
+        .connector_arc(connector)
+        .reconnect_backoff(vec![Duration::from_millis(20)])
+        .connect()
+        .await
+        .unwrap();
+
+    let mut rx = client.subscribe();
+    let err = client
+        .messages()
+        .send(SendMessageBuilder::new(500).cid(7001).text("ack lost once"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ClientError::Disconnected));
+
+    // Marked Uncertain locally & in outbox_queue.
+    {
+        let cache = client.cache().read().unwrap();
+        let cm = cache.find_message_by_cid(500, 7001).unwrap();
+        assert!(matches!(cm.status, SendStatus::Uncertain(_)));
+    }
+    let outbox = sqlite.list_outbox_for_chat(500).await.unwrap();
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(outbox[0].status, OutboxStatus::Uncertain);
+
+    // Wait for reconnect + automatic outbox reconcile (requeues to now_ms on next_retry_at or periodic tick).
+    sqlite.requeue_outbox_item(500, 7001, 0).await.unwrap();
+    // Wait until OutboxConfirmed arrives from reconnect flush (max 8s for 5s periodic interval if needed).
+    let confirmed = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            match rx.recv().await {
+                Ok(Update::OutboxConfirmed {
+                    chat_id: 500,
+                    cid: 7001,
+                    message,
+                }) => break message,
+                Ok(_) => continue,
+                Err(_) => panic!("update channel closed"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(confirmed.id, 9001);
+    assert_eq!(send_count.load(Ordering::SeqCst), 1);
+    assert!(history_checked.load(Ordering::SeqCst) >= 1);
+    assert!(sqlite.list_outbox_for_chat(500).await.unwrap().is_empty());
+
+    client.shutdown().await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sdk_05_permanent_tam_error_marks_failed_and_skips_auto_retry() {
+    use max_client::{OutboxStatus, SendStatus, SqliteStore};
+
+    let sqlite = SqliteStore::open_in_memory().await.unwrap();
+    let mut rec = SessionRecord::new_random(1_700_000_000_000);
+    rec.login_token = Some("valid_test_token".to_owned());
+    sqlite.save_session_async(&rec).await.unwrap();
+
+    let connector = MockConnector::new(|_, stream| async move {
+        let (mut r, mut w) = split_server(stream);
+        perform_mock_handshake(&mut r, &mut w).await;
+        while let Ok(pkt) = r.recv_packet().await {
+            if pkt.opcode_enum() == Opcode::MsgSend {
+                let err = TamError {
+                    error: "chat.denied".into(),
+                    localized_message: Some("Нет доступа к чату".into()),
+                    ..Default::default()
+                };
+                w.send_packet(
+                    &Packet::from_msgpack(PacketCmd::ResponseErr, pkt.seq, Opcode::MsgSend, &err)
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            }
+        }
+    });
+
+    let client = MaxClient::builder()
+        .sqlite_store(sqlite.clone())
+        .connector(connector)
+        .connect()
+        .await
+        .unwrap();
+
+    let mut rx = client.subscribe();
+    let err = client
+        .messages()
+        .send(SendMessageBuilder::new(600).cid(7002).text("blocked"))
+        .await
+        .unwrap_err();
+    assert!(err.is_permanent_send_failure());
+
+    let permanent = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(Update::OutboxFailed {
+                chat_id: 600,
+                cid: 7002,
+                permanent,
+                ..
+            }) = rx.recv().await
+            {
+                break permanent;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(permanent);
+
+    {
+        let cache = client.cache().read().unwrap();
+        let cm = cache.find_message_by_cid(600, 7002).unwrap();
+        assert!(matches!(cm.status, SendStatus::Failed(_)));
+    }
+    let outbox = sqlite.list_outbox_for_chat(600).await.unwrap();
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(outbox[0].status, OutboxStatus::Failed);
+    assert!(sqlite.due_outbox(i64::MAX, 50).await.unwrap().is_empty());
+
+    client.shutdown().await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sdk_05_session_switch_isolates_previous_account_outbox() {
+    use max_client::{OutboxStatus, SqliteStore};
+
+    let sqlite = SqliteStore::open_in_memory().await.unwrap();
+    let mut rec = SessionRecord::new_random(1_700_000_000_000);
+    rec.login_token = Some("account_b_token".to_owned());
+    sqlite.save_session_async(&rec).await.unwrap();
+
+    // Seed pending outbox message belonging to Account A (account_id = 10).
+    let req_a = MsgSendRequest::text(777, None, 888, "from account A".into(), None);
+    sqlite
+        .enqueue_outbox_with_meta(777, 888, &req_a, 0, OutboxStatus::Pending, 10, 1)
+        .await
+        .unwrap();
+
+    let sent_by_b = Arc::new(AtomicUsize::new(0));
+    let sent_by_b_srv = Arc::clone(&sent_by_b);
+
+    // Connect as Account B (my_id = 20).
+    let connector = MockConnector::new(move |_, stream| {
+        let sent_by_b_srv = Arc::clone(&sent_by_b_srv);
+        async move {
+            let (mut r, mut w) = split_server(stream);
+            let init = r.recv_packet().await.unwrap();
+            w.send_packet(
+                &Packet::from_msgpack(
+                    PacketCmd::ResponseOk,
+                    init.seq,
+                    Opcode::SessionInit,
+                    &SessionInitResponse::default(),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+            let login = r.recv_packet().await.unwrap();
+            let login_resp = LoginResponse {
+                profile: Some(Profile {
+                    contact: Contact {
+                        id: 20,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+                time: 1_710_000_000_000,
+                ..Default::default()
+            };
+            w.send_packet(
+                &Packet::from_msgpack(PacketCmd::ResponseOk, login.seq, Opcode::Login, &login_resp)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            while let Ok(pkt) = r.recv_packet().await {
+                if pkt.opcode_enum() == Opcode::MsgSend {
+                    sent_by_b_srv.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+    });
+
+    let client = MaxClient::builder()
+        .sqlite_store(sqlite.clone())
+        .connector(connector)
+        .connect()
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(sent_by_b.load(Ordering::SeqCst), 0);
+    assert_eq!(sqlite.list_outbox_for_chat(777).await.unwrap().len(), 1);
+
+    client.shutdown().await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sdk_01_equal_timestamp_cursor_pagination_both_directions() {
+    use max_client::{CachedMessage, MessageCursor, SqliteStore};
+
+    let sqlite = SqliteStore::open_in_memory().await.unwrap();
+    let chat_id = 9100_i64;
+    let shared_time = 1_750_000_000_000_i64;
+    let total = 501_i64;
+
+    for id in 1..=total {
+        let msg = Message {
+            id,
+            sender: 42,
+            time: shared_time,
+            text: format!("equal-ts-{id}"),
+            ..Default::default()
+        };
+        sqlite
+            .upsert_message(chat_id, &CachedMessage::sent(msg))
+            .await
+            .unwrap();
+    }
+
+    // Backward pagination in pages of 50 using composite MessageCursor.
+    let mut backward_ids = Vec::new();
+    let mut cursor: Option<MessageCursor> = None;
+    loop {
+        let page = sqlite
+            .list_messages_before_cursor(chat_id, cursor, 50)
+            .await
+            .unwrap();
+        if page.is_empty() {
+            break;
+        }
+        let first = &page.first().unwrap().msg;
+        cursor = Some(MessageCursor::from_message(first));
+        let page_ids: Vec<i64> = page.iter().map(|cm| cm.msg.id).collect();
+        backward_ids.splice(0..0, page_ids);
+    }
+    let expected: Vec<i64> = (1..=total).collect();
+    assert_eq!(backward_ids, expected);
+
+    // Forward pagination in pages of 50 starting before id=1.
+    let mut forward_ids = Vec::new();
+    let mut fwd_cursor = MessageCursor {
+        time: shared_time,
+        seq: 0,
+        message_id: 0,
+        cid: None,
+    };
+    loop {
+        let page = sqlite
+            .list_messages_after_cursor(chat_id, fwd_cursor, 50)
+            .await
+            .unwrap();
+        if page.is_empty() {
+            break;
+        }
+        fwd_cursor = MessageCursor::from_message(&page.last().unwrap().msg);
+        forward_ids.extend(page.iter().map(|cm| cm.msg.id));
+    }
+    assert_eq!(forward_ids, expected);
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sdk_02_lag_reconcile_restores_snapshot_with_settle_window() {
+    use max_client::{CachedMessage, SqliteStore};
+    use max_core::Clock;
+    use max_proto::payload::{ChatHistoryResponse, ChatInfoResponse};
+
+    let sqlite = SqliteStore::open_in_memory().await.unwrap();
+    let mut rec = SessionRecord::new_random(1_700_000_000_000);
+    rec.login_token = Some("valid_test_token".to_owned());
+    sqlite.save_session_async(&rec).await.unwrap();
+
+    let now_ms = max_core::SystemClock.now_millis();
+    let settled_deleted_time = now_ms - 180_000; // 3 minutes ago (outside 2m settle window)
+    let unsettled_recent_time = now_ms - 30_000; // 30s ago (inside 2m settle window)
+
+    // Pre-populate SQLite with 3 messages: #1 (kept), #2 (settled deleted on server), #3 (recent unsettled).
+    for (id, time, text) in [
+        (101, settled_deleted_time - 10_000, "kept old"),
+        (102, settled_deleted_time, "deleted remotely during lag"),
+        (103, unsettled_recent_time, "recent unsettled"),
+    ] {
+        sqlite
+            .upsert_message(
+                808,
+                &CachedMessage::sent(Message {
+                    id,
+                    sender: 10,
+                    time,
+                    text: text.into(),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+    }
+
+    let connector = MockConnector::new(move |_, stream| async move {
+        let (mut r, mut w) = split_server(stream);
+        perform_mock_handshake(&mut r, &mut w).await;
+        while let Ok(pkt) = r.recv_packet().await {
+            match pkt.opcode_enum() {
+                Opcode::FoldersGet => {
+                    let resp = FoldersGetResponse::default();
+                    w.send_packet(
+                        &Packet::from_msgpack(PacketCmd::ResponseOk, pkt.seq, Opcode::FoldersGet, &resp)
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                }
+                Opcode::ChatInfo => {
+                    let resp = ChatInfoResponse {
+                        chats: vec![Chat {
+                            id: 808,
+                            title: Some("Reconciled Title".into()),
+                            new_messages: 4,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    };
+                    w.send_packet(
+                        &Packet::from_msgpack(PacketCmd::ResponseOk, pkt.seq, Opcode::ChatInfo, &resp)
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                }
+                Opcode::ChatHistory => {
+                    // Server returns #101 and a new #104, omitting #102 (deleted) and #103 (recent).
+                    let resp = ChatHistoryResponse {
+                        messages: vec![
+                            Message {
+                                id: 101,
+                                sender: 10,
+                                time: settled_deleted_time - 10_000,
+                                text: "kept old".into(),
+                                ..Default::default()
+                            },
+                            Message {
+                                id: 104,
+                                sender: 10,
+                                time: now_ms - 5_000,
+                                text: "missed during lag".into(),
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    };
+                    w.send_packet(
+                        &Packet::from_msgpack(PacketCmd::ResponseOk, pkt.seq, Opcode::ChatHistory, &resp)
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let client = MaxClient::builder()
+        .sqlite_store(sqlite.clone())
+        .connector(connector)
+        .preserve_deleted_messages(true)
+        .connect()
+        .await
+        .unwrap();
+
+    client.cache().write().unwrap().upsert_chat(Chat {
+        id: 808,
+        title: Some("Stale Title".into()),
+        ..Default::default()
+    });
+    client.reconcile_after_lag(Some(808)).await.unwrap();
+
+    let rows = sqlite.list_messages_paginated(808, None, 20).await.unwrap();
+    let by_id: std::collections::HashMap<i64, _> = rows.into_iter().map(|m| (m.msg.id, m)).collect();
+    assert!(by_id.contains_key(&101));
+    assert!(by_id.get(&102).unwrap().deleted_remotely_at.is_some());
+    assert!(by_id.get(&103).unwrap().deleted_remotely_at.is_none()); // Protected by 2m settle window
+    assert!(by_id.contains_key(&104));
+    assert_eq!(
+        client.cache().read().unwrap().chats.get(&808).unwrap().title.as_deref(),
+        Some("Reconciled Title")
+    );
+
+    client.shutdown().await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sdk_03_sqlite_save_reports_error_on_current_thread_runtime() {
+    use max_client::SqliteStore;
+    use max_core::SessionStore;
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "max_sdk_03_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let db_path = temp_dir.join("session.db");
+
+    // Default #[tokio::test] uses CurrentThread runtime.
+    let sqlite = SqliteStore::open(&db_path).await.unwrap();
+    let mut rec = SessionRecord::new_random(1_700_000_000_000);
+    rec.login_token = Some("initial_token".to_owned());
+    sqlite.save(&rec).unwrap();
+
+    // Verify CurrentThread save actually persisted to SQLite synchronously.
+    let loaded = sqlite.load_session_async().await.unwrap().unwrap();
+    assert_eq!(loaded.login_token.as_deref(), Some("initial_token"));
+
+    // Force SQLite write failures across all connections.
+    sqlx::query(
+        "CREATE TRIGGER block_session_update BEFORE UPDATE ON session_state
+         BEGIN SELECT RAISE(ABORT, 'disk read-only'); END;",
+    )
+    .execute(sqlite.pool())
+    .await
+    .unwrap();
+
+    let mut rec2 = rec.clone();
+    rec2.login_token = Some("should_not_stick".to_owned());
+    let err = sqlite.save(&rec2).unwrap_err();
+    assert!(err.to_string().contains("disk read-only"), "got: {err}");
+    // In-memory cached session must stay consistent with SQLite when save fails.
+    assert_eq!(
+        sqlite.load().unwrap().unwrap().login_token.as_deref(),
+        Some("initial_token")
+    );
+
+    drop(sqlite);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sdk_03_storage_write_failure_surfaces_update_and_client_error() {
+    use max_client::{ClientError, SqliteStore, Update};
+    use max_proto::payload::{ChatHistoryResponse, NotifMessage};
+
+    let sqlite = SqliteStore::open_in_memory().await.unwrap();
+    let mut rec = SessionRecord::new_random(1_700_000_000_000);
+    rec.login_token = Some("valid_test_token".to_owned());
+    sqlite.save_session_async(&rec).await.unwrap();
+
+    let (push_tx, push_rx) = tokio::sync::mpsc::channel::<Packet>(4);
+    let shared_rx = std::sync::Arc::new(tokio::sync::Mutex::new(Some(push_rx)));
+    let connector = MockConnector::new(move |_, stream| {
+        let rx_slot = std::sync::Arc::clone(&shared_rx);
+        async move {
+            let (mut r, mut w) = split_server(stream);
+            perform_mock_handshake(&mut r, &mut w).await;
+            let mut extra_rx = rx_slot.lock().await.take().unwrap();
+            loop {
+                tokio::select! {
+                    pkt = r.recv_packet() => {
+                        let Ok(pkt) = pkt else { break };
+                        if pkt.opcode_enum() == Opcode::ChatHistory {
+                            let resp = ChatHistoryResponse {
+                                messages: vec![Message {
+                                    id: 702,
+                                    sender: 10,
+                                    time: 1_710_000_002_000,
+                                    text: "history item".into(),
+                                    ..Default::default()
+                                }],
+                                ..Default::default()
+                            };
+                            w.send_packet(
+                                &Packet::from_msgpack(PacketCmd::ResponseOk, pkt.seq, Opcode::ChatHistory, &resp).unwrap()
+                            ).await.unwrap();
+                        }
+                    }
+                    Some(srv_pkt) = extra_rx.recv() => {
+                        w.send_packet(&srv_pkt).await.unwrap();
+                    }
+                }
+            }
+        }
+    });
+
+    let client = MaxClient::builder()
+        .sqlite_store(sqlite.clone())
+        .connector(connector)
+        .connect()
+        .await
+        .unwrap();
+    let mut updates = client.subscribe();
+
+    // Simulate SQLite becoming un-writable on messages table.
+    sqlx::query(
+        "CREATE TRIGGER block_msg_insert BEFORE INSERT ON messages
+         BEGIN SELECT RAISE(ABORT, 'database disk image is full'); END;",
+    )
+    .execute(sqlite.pool())
+    .await
+    .unwrap();
+
+    // 1. Async db_writer path via incoming NotifMessage emits Update::StorageError.
+    let notif = NotifMessage {
+        chat_id: 99,
+        message: Message {
+            id: 701,
+            sender: 20,
+            time: 1_710_000_001_000,
+            text: "incoming".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    push_tx
+        .send(Packet::from_msgpack(PacketCmd::RequestOrNotif, 99, Opcode::NotifMessage, &notif).unwrap())
+        .await
+        .unwrap();
+
+    let storage_err_event = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match updates.recv().await {
+                Ok(Update::StorageError { operation, error }) => break Some((operation, error)),
+                Ok(_) => continue,
+                Err(_) => break None,
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for Update::StorageError")
+    .expect("updates channel closed");
+    assert_eq!(storage_err_event.0, "upsert_message");
+    assert!(storage_err_event.1.contains("database disk image is full"));
+
+    // 2. Synchronous MessagesApi::history path returns ClientError::Store and emits Update::StorageError.
+    let hist_err = client
+        .messages()
+        .history(99, 1_710_000_010_000, 10, 0)
+        .await
+        .unwrap_err();
+    assert!(matches!(hist_err, ClientError::Store(_)), "expected ClientError::Store, got {hist_err:?}");
+
+    client.shutdown().await;
+}
+
+#[test]
+fn sdk_08_broken_attach_does_not_fail_notif_history_or_login() {
+    use max_proto::payload::{ChatHistoryResponse, LoginResponse, NotifMessage};
+
+    let broken_msg = rmpv::Value::Map(vec![
+        (rmpv::Value::String("id".into()), rmpv::Value::Integer(55.into())),
+        (rmpv::Value::String("sender".into()), rmpv::Value::Integer(7.into())),
+        (rmpv::Value::String("time".into()), rmpv::Value::Integer(1_710_000_000_000i64.into())),
+        (rmpv::Value::String("text".into()), rmpv::Value::String("Readable text".into())),
+        (
+            rmpv::Value::String("attaches".into()),
+            rmpv::Value::Array(vec![
+                rmpv::Value::Map(vec![
+                    (rmpv::Value::String("_type".into()), rmpv::Value::String("WIDGET_V2".into())),
+                    (rmpv::Value::String("width".into()), rmpv::Value::String("NaN".into())),
+                ]),
+            ]),
+        ),
+    ]);
+
+    let notif_raw = rmpv::Value::Map(vec![
+        (rmpv::Value::String("chatId".into()), rmpv::Value::Integer(10.into())),
+        (rmpv::Value::String("message".into()), broken_msg.clone()),
+    ]);
+    let notif: NotifMessage = rmpv::ext::from_value(notif_raw).unwrap();
+    assert_eq!(notif.message.text, "Readable text");
+    assert!(notif.message.attaches[0].malformed);
+
+    let hist_raw = rmpv::Value::Map(vec![
+        (rmpv::Value::String("messages".into()), rmpv::Value::Array(vec![broken_msg.clone()])),
+    ]);
+    let hist: ChatHistoryResponse = rmpv::ext::from_value(hist_raw).unwrap();
+    assert_eq!(hist.messages[0].text, "Readable text");
+    assert!(hist.messages[0].attaches[0].malformed);
+
+    let login_raw = rmpv::Value::Map(vec![
+        (
+            rmpv::Value::String("messages".into()),
+            rmpv::Value::Map(vec![(rmpv::Value::Integer(10.into()), rmpv::Value::Array(vec![broken_msg]))]),
+        ),
+    ]);
+    let login: LoginResponse = rmpv::ext::from_value(login_raw).unwrap();
+    assert_eq!(login.messages[&10][0].text, "Readable text");
+    assert!(login.messages[&10][0].attaches[0].malformed);
+}

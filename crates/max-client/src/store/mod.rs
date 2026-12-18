@@ -13,7 +13,7 @@ pub use max_core::{MemoryStore, SessionRecord, SessionStore, StoreError};
 pub mod sqlite;
 
 #[cfg(feature = "sqlite")]
-pub use sqlite::{FtsSearchHit, MessageEditEntry, OutboxItem, SqliteStore};
+pub use sqlite::{FtsSearchHit, MessageCursor, MessageEditEntry, OutboxItem, OutboxStatus, SqliteStore};
 
 #[cfg(feature = "json-store")]
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);

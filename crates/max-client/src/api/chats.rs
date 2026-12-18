@@ -60,9 +60,15 @@ impl<'a> ChatsApi<'a> {
     pub async fn info(&self, chat_ids: Vec<i64>) -> Result<ChatInfoResponse, ClientError> {
         let req = ChatInfoRequest { chat_ids };
         let resp: ChatInfoResponse = self.client.raw_rpc(Opcode::ChatInfo, &req).await?;
-        let mut cache = self.client.shared.cache.write().unwrap();
-        for chat in &resp.chats {
-            cache.upsert_chat(chat.clone());
+        {
+            let mut cache = self.client.shared.cache.write().unwrap();
+            for chat in &resp.chats {
+                cache.upsert_chat(chat.clone());
+            }
+        }
+        #[cfg(feature = "sqlite")]
+        if let Some(sqlite) = self.client.shared.sqlite.clone() {
+            sqlite.upsert_chats(&resp.chats).await?;
         }
         Ok(resp)
     }

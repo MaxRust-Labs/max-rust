@@ -23,9 +23,19 @@ impl<'a> ContactsApi<'a> {
     pub async fn sync(&self, contacts_sync: i64) -> Result<ContactsSyncResponse, ClientError> {
         let req = ContactsSyncRequest { contacts_sync };
         let resp: ContactsSyncResponse = self.client.raw_rpc(Opcode::Login2, &req).await?;
-        let mut cache = self.client.shared.cache.write().unwrap();
-        cache.apply_contacts(resp.contacts.clone());
-        cache.apply_presence_map(resp.presence.clone());
+        {
+            let mut cache = self.client.shared.cache.write().unwrap();
+            cache.apply_contacts(resp.contacts.clone());
+            cache.apply_presence_map(resp.presence.clone());
+        }
+        #[cfg(feature = "sqlite")]
+        if let Some(sqlite) = self.client.shared.sqlite.clone() {
+            crate::runtime::report_storage_error(
+                &self.client.shared,
+                "upsert_contacts",
+                sqlite.upsert_contacts(&resp.contacts).await,
+            );
+        }
         Ok(resp)
     }
 
@@ -47,6 +57,14 @@ impl<'a> ContactsApi<'a> {
                 .write()
                 .unwrap()
                 .apply_contacts(resp.contacts.clone());
+            #[cfg(feature = "sqlite")]
+            if let Some(sqlite) = self.client.shared.sqlite.clone() {
+                crate::runtime::report_storage_error(
+                    &self.client.shared,
+                    "upsert_contacts",
+                    sqlite.upsert_contacts(&resp.contacts).await,
+                );
+            }
             all.extend(resp.contacts);
         }
         Ok(all)
@@ -85,6 +103,14 @@ impl<'a> ContactsApi<'a> {
                 .write()
                 .unwrap()
                 .apply_contacts(vec![c.clone()]);
+            #[cfg(feature = "sqlite")]
+            if let Some(sqlite) = self.client.shared.sqlite.clone() {
+                crate::runtime::report_storage_error(
+                    &self.client.shared,
+                    "upsert_contact",
+                    sqlite.upsert_contact(c).await,
+                );
+            }
         }
         Ok(resp.contact)
     }
@@ -105,6 +131,14 @@ impl<'a> ContactsApi<'a> {
                 .write()
                 .unwrap()
                 .apply_contacts(vec![c.clone()]);
+            #[cfg(feature = "sqlite")]
+            if let Some(sqlite) = self.client.shared.sqlite.clone() {
+                crate::runtime::report_storage_error(
+                    &self.client.shared,
+                    "upsert_contact",
+                    sqlite.upsert_contact(c).await,
+                );
+            }
         }
         Ok(resp)
     }

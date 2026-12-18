@@ -14,6 +14,8 @@ const TYPING_TTL: Duration = Duration::from_secs(6);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum SendStatus {
     Pending,
+    Sending,
+    Uncertain(String),
     Sent,
     Failed(String),
 }
@@ -89,6 +91,8 @@ pub struct ClientCache {
     pub history_exhausted: HashSet<i64>,
     #[serde(skip)]
     pub typing: HashMap<i64, Vec<TypingEntry>>,
+    #[serde(skip)]
+    pub deleted_tombstones: HashMap<i64, HashSet<i64>>,
     pub last_cid: i64,
 }
 
@@ -225,9 +229,19 @@ impl ClientCache {
     }
 
     pub fn apply_message_send_failed(&mut self, chat_id: i64, cid: i64, reason: String) {
+        self.set_message_send_status(chat_id, cid, SendStatus::Failed(reason));
+    }
+
+    pub fn find_message_by_cid(&self, chat_id: i64, cid: i64) -> Option<&CachedMessage> {
+        self.messages
+            .get(&chat_id)
+            .and_then(|list| list.iter().find(|m| m.msg.cid == Some(cid)))
+    }
+
+    pub fn set_message_send_status(&mut self, chat_id: i64, cid: i64, status: SendStatus) {
         if let Some(list) = self.messages.get_mut(&chat_id) {
             if let Some(entry) = list.iter_mut().find(|m| m.msg.cid == Some(cid)) {
-                entry.status = SendStatus::Failed(reason);
+                entry.status = status;
             }
         }
     }
@@ -445,6 +459,25 @@ impl ClientCache {
         now_ms: i64,
         reply_to: Option<Message>,
     ) {
+        self.add_optimistic_message_with_status(
+            chat_id,
+            cid,
+            text,
+            now_ms,
+            reply_to,
+            SendStatus::Pending,
+        );
+    }
+
+    pub fn add_optimistic_message_with_status(
+        &mut self,
+        chat_id: i64,
+        cid: i64,
+        text: String,
+        now_ms: i64,
+        reply_to: Option<Message>,
+        status: SendStatus,
+    ) {
         let link = reply_to.map(|target| MessageLink {
             link_type: "REPLY".to_owned(),
             chat_id: if chat_id != 0 { Some(chat_id) } else { None },
@@ -469,7 +502,7 @@ impl ClientCache {
         };
         let entry = CachedMessage {
             msg: msg.clone(),
-            status: SendStatus::Pending,
+            status,
             deleted_remotely_at: None,
             edit_count: 0,
             decrypted_text: None,
@@ -552,6 +585,15 @@ impl ClientCache {
             if incoming.title.is_none() && existing.title.is_some() {
                 incoming.title = existing.title.clone();
             }
+            if incoming.base_icon_url.is_none() && existing.base_icon_url.is_some() {
+                incoming.base_icon_url = existing.base_icon_url.clone();
+            }
+            if incoming.base_raw_icon_url.is_none() && existing.base_raw_icon_url.is_some() {
+                incoming.base_raw_icon_url = existing.base_raw_icon_url.clone();
+            }
+            if incoming.icon.is_none() && existing.icon.is_some() {
+                incoming.icon = existing.icon.clone();
+            }
             if incoming.last_message.is_none() && existing.last_message.is_some() {
                 incoming.last_message = existing.last_message.clone();
             }
@@ -563,25 +605,20 @@ impl ClientCache {
     }
 
     pub fn upsert_message(&mut self, chat_id: i64, mut entry: CachedMessage) {
+        if entry.msg.id != 0
+            && self
+                .deleted_tombstones
+                .get(&chat_id)
+                .is_some_and(|set| set.contains(&entry.msg.id))
+        {
+            return;
+        }
         let list = self.messages.entry(chat_id).or_default();
         if entry.msg.id != 0 {
             if let Some(pos) = list.iter().position(|m| m.msg.id == entry.msg.id) {
                 let old = &list[pos];
-                if entry.deleted_remotely_at.is_none() {
-                    entry.deleted_remotely_at = old.deleted_remotely_at;
-                }
-                if entry.decrypted_text.is_none() {
-                    entry.decrypted_text = old.decrypted_text.clone();
-                }
-                if old.msg.text != entry.msg.text
-                    && !old.msg.text.is_empty()
-                    && !entry.msg.is_removed()
-                {
-                    entry.edit_count = old.edit_count.max(entry.edit_count) + 1;
-                } else {
-                    entry.edit_count = old.edit_count.max(entry.edit_count);
-                }
-                list[pos] = entry;
+                let merged = merge_cached_message(old, entry);
+                list[pos] = merged;
                 sort_messages(list);
                 trim_confirmed(list, self.message_limit);
                 return;
@@ -592,6 +629,17 @@ impl ClientCache {
                 .iter()
                 .position(|m| m.msg.id == 0 && m.msg.cid == Some(cid))
             {
+                let old = &list[pos];
+                if entry.deleted_remotely_at.is_none() {
+                    entry.deleted_remotely_at = old.deleted_remotely_at;
+                }
+                if entry.decrypted_text.is_none() {
+                    entry.decrypted_text = old.decrypted_text.clone();
+                }
+                entry.edit_count = entry.edit_count.max(old.edit_count);
+                if entry.msg.reaction_info.is_none() {
+                    entry.msg.reaction_info = old.msg.reaction_info.clone();
+                }
                 list[pos] = entry;
                 sort_messages(list);
                 trim_confirmed(list, self.message_limit);
@@ -608,19 +656,46 @@ impl ClientCache {
         origin_chat_id: i64,
         target_chat_id: i64,
         cid: i64,
-        confirmed: Message,
+        mut confirmed: Message,
     ) {
-        if origin_chat_id != target_chat_id {
+        if confirmed.cid.is_none() {
+            confirmed.cid = Some(cid);
+        }
+        if confirmed.id != 0
+            && self
+                .deleted_tombstones
+                .get(&target_chat_id)
+                .is_some_and(|set| set.contains(&confirmed.id))
+        {
             if let Some(origin_list) = self.messages.get_mut(&origin_chat_id) {
                 origin_list.retain(|m| m.msg.cid != Some(cid));
             }
+            return;
         }
+        let mut carried_entry = if origin_chat_id != target_chat_id {
+            self.messages.get_mut(&origin_chat_id).and_then(|origin_list| {
+                origin_list
+                    .iter()
+                    .position(|m| m.msg.cid == Some(cid))
+                    .map(|idx| origin_list.remove(idx))
+            })
+        } else {
+            None
+        };
         let list = self.messages.entry(target_chat_id).or_default();
         if let Some(pos) = list
             .iter()
             .position(|m| (confirmed.id != 0 && m.msg.id == confirmed.id) || m.msg.cid == Some(cid))
         {
-            list[pos] = CachedMessage::sent(confirmed);
+            let existing = list[pos].clone();
+            let base = if let Some(carried) = carried_entry.take() {
+                merge_cached_message(&carried, existing)
+            } else {
+                existing
+            };
+            list[pos] = merge_cached_message(&base, CachedMessage::sent(confirmed));
+        } else if let Some(carried) = carried_entry {
+            list.push(merge_cached_message(&carried, CachedMessage::sent(confirmed)));
         } else {
             list.push(CachedMessage::sent(confirmed));
         }
@@ -631,6 +706,12 @@ impl ClientCache {
     fn remove_messages(&mut self, chat_id: i64, ids: &[i64]) {
         if ids.is_empty() {
             return;
+        }
+        let tombstones = self.deleted_tombstones.entry(chat_id).or_default();
+        for &id in ids {
+            if id != 0 {
+                tombstones.insert(id);
+            }
         }
         let id_set: HashSet<i64> = ids.iter().copied().collect();
         let new_last = if let Some(list) = self.messages.get_mut(&chat_id) {
@@ -773,6 +854,18 @@ impl ClientCache {
         format!("User {user_id}")
     }
 
+    /// Current user's avatar URL, if their contact profile is cached.
+    pub fn my_avatar_url(&self) -> Option<String> {
+        if self.my_id == 0 {
+            return None;
+        }
+        self.contacts
+            .get(&self.my_id)
+            .and_then(|c| c.base_url.as_deref().or(c.base_raw_url.as_deref()))
+            .filter(|s| !s.trim().is_empty())
+            .map(ToOwned::to_owned)
+    }
+
     /// Display label for a message sender ("Вы" for own messages).
     pub fn sender_label(&self, user_id: i64) -> String {
         if user_id != 0 && user_id == self.my_id {
@@ -908,6 +1001,69 @@ impl ClientCache {
             None
         }
     }
+}
+
+fn merge_cached_message(old: &CachedMessage, mut incoming: CachedMessage) -> CachedMessage {
+    let deleted_remotely_at = incoming.deleted_remotely_at.or(old.deleted_remotely_at);
+    let decrypted_text = incoming
+        .decrypted_text
+        .clone()
+        .or_else(|| old.decrypted_text.clone());
+
+    let old_ut = old.msg.update_time.unwrap_or(0);
+    let new_ut = incoming.msg.update_time.unwrap_or(0);
+
+    // Protect anti-delete: never let a REMOVED stub or stale/empty payload overwrite a preserved message.
+    if deleted_remotely_at.is_some()
+        && !old.msg.text.is_empty()
+        && (incoming.msg.is_removed() || (incoming.msg.text.is_empty() && new_ut <= old_ut))
+    {
+        let mut kept = old.clone();
+        kept.deleted_remotely_at = deleted_remotely_at;
+        kept.decrypted_text = decrypted_text;
+        kept.edit_count = kept.edit_count.max(incoming.edit_count);
+        if kept.msg.reaction_info.is_none() {
+            kept.msg.reaction_info = incoming.msg.reaction_info;
+        }
+        if kept.msg.cid.is_none() {
+            kept.msg.cid = incoming.msg.cid;
+        }
+        return kept;
+    }
+
+    // Enforce update_time monotonicity when both versions carry update_time (or old is strictly newer).
+    if old.msg.id != 0 && old_ut > 0 && new_ut < old_ut {
+        let mut kept = old.clone();
+        kept.deleted_remotely_at = deleted_remotely_at;
+        kept.decrypted_text = decrypted_text;
+        kept.edit_count = kept.edit_count.max(incoming.edit_count);
+        if kept.msg.reaction_info.is_none() {
+            kept.msg.reaction_info = incoming.msg.reaction_info;
+        }
+        return kept;
+    }
+
+    let text_changed = old.msg.text != incoming.msg.text
+        && !old.msg.text.is_empty()
+        && !incoming.msg.is_removed();
+    incoming.deleted_remotely_at = deleted_remotely_at;
+    incoming.decrypted_text = decrypted_text;
+    incoming.edit_count = if text_changed {
+        old.edit_count.max(incoming.edit_count) + 1
+    } else {
+        old.edit_count.max(incoming.edit_count)
+    };
+    if incoming.msg.reaction_info.is_none() {
+        incoming.msg.reaction_info = old.msg.reaction_info.clone();
+    }
+    if incoming.msg.cid.is_none() {
+        incoming.msg.cid = old.msg.cid;
+    }
+    if incoming.msg.attaches.is_empty() && !old.msg.attaches.is_empty() && !incoming.msg.is_removed()
+    {
+        incoming.msg.attaches = old.msg.attaches.clone();
+    }
+    incoming
 }
 
 fn sort_messages(list: &mut [CachedMessage]) {

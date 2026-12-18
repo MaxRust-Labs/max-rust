@@ -33,7 +33,9 @@ pub use update::{ConnectionState, Update};
 #[cfg(feature = "json-store")]
 pub use store::JsonFileStore;
 #[cfg(feature = "sqlite")]
-pub use store::{FtsSearchHit, MessageEditEntry, OutboxItem, SqliteStore};
+pub use store::{
+    FtsSearchHit, MessageCursor, MessageEditEntry, OutboxItem, OutboxStatus, SqliteStore,
+};
 #[cfg(feature = "proxy")]
 pub use max_transport_native::ProxyConfig;
 #[cfg(feature = "media-encode")]

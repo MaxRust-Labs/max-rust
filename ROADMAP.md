@@ -1,26 +1,34 @@
-[English](ROADMAP.md) · [Русский](ROADMAP.ru.md) · [All roadmaps](https://github.com/MaxRust-Labs/.github/blob/main/ROADMAP.md) · [Milestone 0.2.0](https://github.com/MaxRust-Labs/max-rust/milestone/1)
+[English](ROADMAP.md) · [Русский](ROADMAP.ru.md) · [All roadmaps](https://github.com/MaxRust-Labs/.github/blob/main/ROADMAP.md) · [0.2.0 · archive](https://github.com/MaxRust-Labs/max-rust/milestone/1)
 
-# max-rust · 0.2.0
+# MaxRust · Road to 1.0.0
 
-[Migration, limits and measurements](docs/sdk-0.2.md) · [Changelog](CHANGELOG.md)
+Standalone Rust SDK for MAX Mobile. MaxGram and MaxCLI use it directly. Official MAX, SDK and application versions change independently.
 
-Ship the standalone Rust SDK for the mobile protocol.
+**[v0.2.1](CHANGELOG.md)** · [0.2.0](docs/sdk-0.2.md) · [MaxGram](https://github.com/MaxRust-Labs/max-android/blob/main/ROADMAP.md)
 
-Each row links to its GitHub issue. Versions are targets, not published tags.
+A shared topic links related checks. The SDK milestone does not set a minimum dependency version. Test the pinned tag first. MaxGram releases independently. Keep the SDK tag and Cargo.lock unchanged for UI, navigation and local state changes. If Rust already supports the operation, extend the bridge in max-android and rebuild Kotlin bindings and .so from one revision. A new MaxRust tag is needed only for a confirmed SDK gap or defect with no suitable existing tag.
 
-| Version | Work | Acceptance criteria |
+Steps below are planned increments leading to each minor. Tags identify releases. An urgent SDK fix can shift SDK steps independently.
+
+| Steps | MaxRust | MaxGram |
 |---|---|---|
-| [0.1.2](https://github.com/MaxRust-Labs/max-rust/issues/1) | Move CLI and UniFFI to their applications. Update links, CI and docs | Build both apps from their new locations before removing old crates. Test all five library crates and record build time |
-| [0.1.3](https://github.com/MaxRust-Labs/max-rust/issues/2) | Audit dependencies and Tokio flags. Add full | CI covers minimal, individual features and full. Compare build times and dependency counts with 0.1.1 and 0.1.2 |
-| [0.1.4](https://github.com/MaxRust-Labs/max-rust/issues/3) | Centralize Mobile versions and document session migrations | Old session fixtures cover migration and preservation of explicit settings |
-| [0.1.5](https://github.com/MaxRust-Labs/max-rust/issues/4) | Extend mock response and event tests | Unknown fields and events keep the connection alive. Malformed replies yield errors without leaking secrets |
-| [0.1.6](https://github.com/MaxRust-Labs/max-rust/issues/5) | Review methods, models, errors and events. Document MaxClientBuilder and Mobile capabilities | Examples from 0.1.1 compile and tests cover documented capabilities |
-| [0.1.7](https://github.com/MaxRust-Labs/max-rust/issues/6) | Bound retries, support timeouts and cancellation | Test disconnects, expired sessions, reconnects and shutdown without pending requests |
-| [0.1.8](https://github.com/MaxRust-Labs/max-rust/issues/7) | Bound caches and queues and prepare resource settings | Test JSON, SQLite migrations, queue recovery after restart and memory under load |
-| [0.1.9](https://github.com/MaxRust-Labs/max-rust/issues/8) | Check Windows, Linux, macOS and Android cross-builds. Prepare the changelog | Run examples, feature checks and integrations with CLI, MaxGram and server. Verify Mobile manually |
-| [0.2.0](https://github.com/MaxRust-Labs/max-rust/issues/9) | Ship the standalone Rust SDK for the mobile protocol | A clean consumer builds without CLI, UniFFI, Web or server. Publish supported features and limits |
+| 0.1.2–0.1.9 | [0.2.0 · Mobile SDK](docs/roadmap/0.2.0.md) | [0.2.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.2.0.md) |
+| 0.2.1–0.2.6 | [0.3.0 · Reliable messaging](docs/roadmap/0.3.0.md) | [0.3.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.3.0.md) |
+| 0.3.1–0.3.5 | [0.4.0 · Chats and folders](docs/roadmap/0.4.0.md) | [0.4.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.4.0.md) |
+| 0.4.1–0.4.5 | [0.5.0 · Message semantics](docs/roadmap/0.5.0.md) | [0.5.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.5.0.md) |
+| 0.5.1–0.5.5 | [0.6.0 · File transfers](docs/roadmap/0.6.0.md) | [0.6.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.6.0.md) |
+| 0.6.1–0.6.5 | [0.7.0 · Voice and interactive messages](docs/roadmap/0.7.0.md) | [0.7.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.7.0.md) |
+| 0.7.1–0.7.5 | [0.8.0 · Search and contacts](docs/roadmap/0.8.0.md) | [0.8.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.8.0.md) |
+| 0.8.1–0.8.5 | [0.9.0 · Groups and channels](docs/roadmap/0.9.0.md) | [0.9.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.9.0.md) |
+| 0.9.1–0.9.5 | [0.10.0 · Connection lifecycle](docs/roadmap/0.10.0.md) | [0.10.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.10.0.md) |
+| 0.10.1–0.10.5 | [0.11.0 · Sessions and privacy](docs/roadmap/0.11.0.md) | [0.11.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.11.0.md) |
+| 0.11.1–0.11.6 | [0.12.0 · Calls and stories](docs/roadmap/0.12.0.md) | [0.12.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.12.0.md) |
+| 0.12.1–0.12.5 | [0.13.0 · SDK stabilization](docs/roadmap/0.13.0.md) | [0.13.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.13.0.md) |
+| 0.13.1–0.13.6 | [1.0.0 · Stable public API](docs/roadmap/1.0.0.md) | [1.0.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/1.0.0.md) |
 
-Related work · [max-cli#1](https://github.com/MaxRust-Labs/max-cli/issues/1) · [max-android#2](https://github.com/MaxRust-Labs/max-android/issues/2)
+## Change policy
+
+Reproduce on the pinned tag and keep a minimal test. Check available tags before developing a fix. Document API, event, storage and migration changes. From 1.0 use PATCH for fixes, MINOR for compatible additions and MAJOR for breaking public API changes.
 
 ## When MAX changes
 

@@ -67,6 +67,19 @@ impl ClientError {
         matches!(self, Self::Api(err) if err.is_retryable())
     }
 
+    pub fn is_permanent_send_failure(&self) -> bool {
+        match self {
+            Self::InvalidArgument(_) | Self::Proto(_) => true,
+            Self::Api(err) => {
+                !err.is_retryable()
+                    && !err.is_session_expired()
+                    && !err.is_proto_state()
+                    && !matches!(err.kind(), ApiErrorKind::RateLimited | ApiErrorKind::NotReady)
+            }
+            _ => false,
+        }
+    }
+
     pub fn is_session_expired(&self) -> bool {
         matches!(self, Self::SessionExpired)
             || matches!(self, Self::Api(err) if err.is_session_expired())

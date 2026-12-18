@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -14,12 +15,12 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{debug, info, warn};
 
 #[cfg(feature = "sqlite")]
-use crate::cache::CachedMessage;
+use crate::cache::{CachedMessage, SendStatus};
 use crate::cache::ClientCache;
 use crate::config::ClientConfig;
 use crate::error::ClientError;
 #[cfg(feature = "sqlite")]
-use crate::store::SqliteStore;
+use crate::store::{OutboxStatus, SqliteStore};
 use crate::transport::{BoxedTransport, BoxedWriter, TransportConnector};
 use crate::update::{ConnectionState, Update};
 use crate::MaxClient;
@@ -80,6 +81,7 @@ pub(crate) enum ActorCommand {
 pub(crate) struct SharedState {
     pub(crate) host: String,
     pub(crate) request_timeout: Duration,
+    pub(crate) preserve_deleted_messages: bool,
     pub(crate) cache: Arc<RwLock<ClientCache>>,
     pub(crate) record: Arc<RwLock<SessionRecord>>,
     pub(crate) connection_state: Arc<RwLock<ConnectionState>>,
@@ -87,6 +89,10 @@ pub(crate) struct SharedState {
     pub(crate) sqlite: Option<SqliteStore>,
     pub(crate) updates_tx: broadcast::Sender<Update>,
     pub(crate) cmd_tx: mpsc::Sender<ActorCommand>,
+    pub(crate) session_epoch: AtomicU64,
+    pub(crate) shutting_down: AtomicBool,
+    #[cfg(feature = "sqlite")]
+    pub(crate) outbox_flushing: AtomicBool,
 }
 
 struct PendingRpc {
@@ -161,10 +167,52 @@ enum DbWriteOp {
         message_id: i64,
         info: Box<max_proto::payload::MessageReactionInfo>,
     },
+    ChatUpdated {
+        chat: Box<max_proto::payload::Chat>,
+    },
+    ReadMark {
+        chat_id: i64,
+        user_id: i64,
+        mark_ms: i64,
+        unread: i32,
+    },
+    FoldersUpdated {
+        notif: max_proto::payload::NotifFolders,
+    },
 }
 
 #[cfg(feature = "sqlite")]
-fn spawn_db_writer(sqlite: SqliteStore, capacity: usize) -> mpsc::Sender<DbWriteOp> {
+pub(crate) fn map_storage_error(
+    shared: &SharedState,
+    operation: &str,
+    err: max_core::StoreError,
+) -> ClientError {
+    let err_msg = err.to_string();
+    warn!(operation, error = %err_msg, "sqlite storage operation failed");
+    let _ = shared.updates_tx.send(Update::StorageError {
+        operation: operation.to_owned(),
+        error: err_msg,
+    });
+    ClientError::Store(err)
+}
+
+#[cfg(feature = "sqlite")]
+pub(crate) fn report_storage_error<T>(
+    shared: &SharedState,
+    operation: &str,
+    res: Result<T, max_core::StoreError>,
+) {
+    if let Err(err) = res {
+        let _ = map_storage_error(shared, operation, err);
+    }
+}
+
+#[cfg(feature = "sqlite")]
+fn spawn_db_writer(
+    sqlite: SqliteStore,
+    capacity: usize,
+    shared: Arc<SharedState>,
+) -> mpsc::Sender<DbWriteOp> {
     let (tx, mut rx) = mpsc::channel::<DbWriteOp>(capacity);
     tokio::spawn(async move {
         while let Some(op) = rx.recv().await {
@@ -172,32 +220,65 @@ fn spawn_db_writer(sqlite: SqliteStore, capacity: usize) -> mpsc::Sender<DbWrite
                 DbWriteOp::LoggedIn {
                     resp,
                     my_id,
-                    shared,
+                    shared: login_shared,
                 } => {
                     if my_id != 0 {
-                        let _ = sqlite.set_sync_marker("my_id", &my_id.to_string()).await;
+                        report_storage_error(
+                            &shared,
+                            "set_sync_marker(my_id)",
+                            sqlite.set_sync_marker("my_id", &my_id.to_string()).await,
+                        );
                     }
-                    let _ = sqlite.upsert_contacts(&resp.contacts).await;
-                    let _ = sqlite.upsert_chats(&resp.chats).await;
+                    if let Some(profile) = &resp.profile {
+                        if profile.contact.id != 0 {
+                            report_storage_error(
+                                &shared,
+                                "upsert_contact(profile)",
+                                sqlite.upsert_contact(&profile.contact).await,
+                            );
+                        }
+                    }
+                    report_storage_error(
+                        &shared,
+                        "upsert_contacts",
+                        sqlite.upsert_contacts(&resp.contacts).await,
+                    );
+                    report_storage_error(
+                        &shared,
+                        "upsert_chats",
+                        sqlite.upsert_chats(&resp.chats).await,
+                    );
                     for (&cid, msgs) in &resp.messages {
                         for m in msgs {
-                            let _ = sqlite
-                                .upsert_message(cid, &CachedMessage::sent(m.clone()))
-                                .await;
+                            report_storage_error(
+                                &shared,
+                                "upsert_message",
+                                sqlite
+                                    .upsert_message(cid, &CachedMessage::sent(m.clone()))
+                                    .await,
+                            );
                         }
                     }
                     let sqlite_clone = sqlite.clone();
                     tokio::spawn(async move {
-                        flush_due_outbox(sqlite_clone, shared).await;
+                        flush_due_outbox(sqlite_clone, login_shared).await;
                     });
                 }
                 DbWriteOp::IncomingMessage { chat_id, chat, msg } => {
                     if let Some(chat) = chat {
-                        let _ = sqlite.upsert_chat(&chat).await;
+                        report_storage_error(
+                            &shared,
+                            "upsert_chat",
+                            sqlite.upsert_chat(&chat).await,
+                        );
                     }
-                    let _ = sqlite
-                        .upsert_message(chat_id, &CachedMessage::sent(*msg))
-                        .await;
+                    report_storage_error(
+                        &shared,
+                        "upsert_message",
+                        sqlite
+                            .upsert_message(chat_id, &CachedMessage::sent(*msg))
+                            .await,
+                    );
                 }
                 DbWriteOp::MessagesDeleted {
                     chat_id,
@@ -206,24 +287,66 @@ fn spawn_db_writer(sqlite: SqliteStore, capacity: usize) -> mpsc::Sender<DbWrite
                     deleted_at_ms,
                 } => {
                     if preserve {
-                        let _ = sqlite
-                            .mark_messages_deleted_remotely(chat_id, &ids, deleted_at_ms)
-                            .await;
+                        report_storage_error(
+                            &shared,
+                            "mark_messages_deleted_remotely",
+                            sqlite
+                                .mark_messages_deleted_remotely(chat_id, &ids, deleted_at_ms)
+                                .await,
+                        );
                     } else {
-                        let _ = sqlite.delete_messages(chat_id, &ids).await;
+                        report_storage_error(
+                            &shared,
+                            "delete_messages",
+                            sqlite.delete_messages(chat_id, &ids).await,
+                        );
                     }
                 }
                 DbWriteOp::ReactionsChanged { notif } => {
-                    let _ = sqlite.apply_reactions_changed(&notif).await;
+                    report_storage_error(
+                        &shared,
+                        "apply_reactions_changed",
+                        sqlite.apply_reactions_changed(&notif).await,
+                    );
                 }
                 DbWriteOp::ReactionInfo {
                     chat_id,
                     message_id,
                     info,
                 } => {
-                    let _ = sqlite
-                        .update_message_reaction_info(chat_id, message_id, Some(&info))
-                        .await;
+                    report_storage_error(
+                        &shared,
+                        "update_message_reaction_info",
+                        sqlite
+                            .update_message_reaction_info(chat_id, message_id, Some(&info))
+                            .await,
+                    );
+                }
+                DbWriteOp::ChatUpdated { chat } => {
+                    report_storage_error(&shared, "upsert_chat", sqlite.upsert_chat(&chat).await);
+                }
+                DbWriteOp::ReadMark {
+                    chat_id,
+                    user_id,
+                    mark_ms,
+                    unread,
+                } => {
+                    report_storage_error(
+                        &shared,
+                        "update_chat_read_mark",
+                        sqlite
+                            .update_chat_read_mark(chat_id, user_id, mark_ms, unread)
+                            .await,
+                    );
+                }
+                DbWriteOp::FoldersUpdated { notif } => {
+                    report_storage_error(
+                        &shared,
+                        "save_folders",
+                        sqlite
+                            .save_folders(notif.folder_sync, &notif.folders, &notif.folders_order)
+                            .await,
+                    );
                 }
             }
         }
@@ -257,12 +380,15 @@ pub(crate) async fn spawn_client(
     if let Some(sqlite) = &config.sqlite {
         if let Err(err) = sqlite.hydrate_cache(&mut initial_cache, 100).await {
             warn!(error = %err, "failed to hydrate cache from SqliteStore");
+        } else {
+            initial_cache.collect_all_unknown_contacts();
         }
     }
 
     let shared = Arc::new(SharedState {
         host: config.endpoint.host.clone(),
         request_timeout: config.request_timeout,
+        preserve_deleted_messages: config.preserve_deleted_messages,
         cache: Arc::new(RwLock::new(initial_cache)),
         record: Arc::new(RwLock::new(record)),
         connection_state: Arc::new(RwLock::new(ConnectionState::Connecting)),
@@ -270,10 +396,17 @@ pub(crate) async fn spawn_client(
         sqlite: config.sqlite.clone(),
         updates_tx,
         cmd_tx,
+        session_epoch: AtomicU64::new(1),
+        shutting_down: AtomicBool::new(false),
+        #[cfg(feature = "sqlite")]
+        outbox_flushing: AtomicBool::new(false),
     });
 
     #[cfg(feature = "sqlite")]
-    let db_tx = config.sqlite.clone().map(|s| spawn_db_writer(s, capacity));
+    let db_tx = config
+        .sqlite
+        .clone()
+        .map(|s| spawn_db_writer(s, capacity, Arc::clone(&shared)));
 
     let rt = ActorRuntime {
         config,
@@ -611,6 +744,8 @@ async fn run_single_connection(
         .max(Duration::from_millis(25));
     let mut sweep_interval = tokio::time::interval(sweep_period);
     sweep_interval.tick().await;
+    let mut outbox_interval = tokio::time::interval(Duration::from_secs(5));
+    outbox_interval.tick().await;
     let handshake = tokio::time::sleep(rt.config.request_timeout);
     tokio::pin!(handshake);
 
@@ -698,8 +833,24 @@ async fn run_single_connection(
             _ = sweep_interval.tick() => {
                 rt.sweep_expired(Instant::now());
             }
+
+            _ = outbox_interval.tick(), if cfg!(feature = "sqlite") && rt.session.state() == SessionState::LoggedIn => {
+                spawn_outbox_flush(&rt.shared);
+            }
         }
     }
+}
+
+fn spawn_outbox_flush(shared: &Arc<SharedState>) {
+    #[cfg(feature = "sqlite")]
+    if let Some(sqlite) = shared.sqlite.clone() {
+        let shared_clone = Arc::clone(shared);
+        tokio::spawn(async move {
+            flush_due_outbox(sqlite, shared_clone).await;
+        });
+    }
+    #[cfg(not(feature = "sqlite"))]
+    let _ = shared;
 }
 
 async fn handle_actor_command(
@@ -910,12 +1061,16 @@ async fn execute_actions(
                 }
                 SessionAction::PersistSession(rec) => {
                     *rt.shared.record.write().unwrap() = (*rec).clone();
-                    if let Err(err) = rt.config.store.save(&rec) {
+                    let save_res = if let Some(sqlite) = &rt.shared.sqlite {
+                        sqlite.save_session_async(&rec).await
+                    } else {
+                        rt.config.store.save(&rec)
+                    };
+                    if let Err(err) = save_res {
                         warn!(error = %err, "failed to persist session record");
-                        let _ = rt.shared.updates_tx.send(Update::Error {
-                            opcode: None,
-                            error: format!("failed to persist session: {err}"),
-                            api_error: None,
+                        let _ = rt.shared.updates_tx.send(Update::StorageError {
+                            operation: "save_session".to_owned(),
+                            error: err.to_string(),
                         });
                     }
                 }
@@ -1113,6 +1268,17 @@ async fn handle_session_event(
         }
         SessionEvent::ReadMarkUpdate(notif) => {
             rt.shared.cache.write().unwrap().apply_read_mark(&notif);
+            #[cfg(feature = "sqlite")]
+            if let Some(db_tx) = &rt.db_tx {
+                let _ = db_tx
+                    .send(DbWriteOp::ReadMark {
+                        chat_id: notif.chat_id,
+                        user_id: notif.user_id,
+                        mark_ms: notif.mark,
+                        unread: notif.unread,
+                    })
+                    .await;
+            }
             let _ = rt.shared.updates_tx.send(Update::ReadMark(notif));
         }
         SessionEvent::ChatUpdated(chat) => {
@@ -1121,6 +1287,12 @@ async fn handle_session_event(
                 .write()
                 .unwrap()
                 .apply_chat_updated((*chat).clone());
+            #[cfg(feature = "sqlite")]
+            if let Some(db_tx) = &rt.db_tx {
+                let _ = db_tx
+                    .send(DbWriteOp::ChatUpdated { chat: chat.clone() })
+                    .await;
+            }
             let _ = rt.shared.updates_tx.send(Update::ChatUpdated(chat));
         }
         SessionEvent::IncomingMessagesDeleted(notif) => {
@@ -1187,6 +1359,14 @@ async fn handle_session_event(
                 .write()
                 .unwrap()
                 .apply_folders(notif.clone());
+            #[cfg(feature = "sqlite")]
+            if let Some(db_tx) = &rt.db_tx {
+                let _ = db_tx
+                    .send(DbWriteOp::FoldersUpdated {
+                        notif: notif.clone(),
+                    })
+                    .await;
+            }
             let _ = rt.shared.updates_tx.send(Update::FoldersUpdated(notif));
         }
         SessionEvent::ProfileUpdated(notif) => {
@@ -1256,38 +1436,297 @@ async fn handle_session_event(
 }
 
 #[cfg(feature = "sqlite")]
-async fn flush_due_outbox(sqlite: SqliteStore, shared: Arc<SharedState>) {
+const MAX_OUTBOX_ATTEMPTS: i32 = 8;
+
+#[cfg(feature = "sqlite")]
+struct OutboxFlushGuard<'a>(&'a AtomicBool);
+
+#[cfg(feature = "sqlite")]
+impl Drop for OutboxFlushGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(feature = "sqlite")]
+pub(crate) async fn flush_due_outbox(sqlite: SqliteStore, shared: Arc<SharedState>) {
     use max_core::{Clock, SystemClock};
-    use max_proto::payload::MsgSendResponse;
+    use max_proto::payload::{Message, MsgSendResponse};
+
+    if shared.shutting_down.load(Ordering::SeqCst) {
+        return;
+    }
+    if shared.outbox_flushing.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _guard = OutboxFlushGuard(&shared.outbox_flushing);
+    let flush_epoch = shared.session_epoch.load(Ordering::SeqCst);
 
     let now_ms = SystemClock.now_millis();
-    let Ok(items) = sqlite.due_outbox(now_ms, 50).await else {
-        return;
+    let items = match sqlite.due_outbox(now_ms, 50).await {
+        Ok(items) => items,
+        Err(err) => {
+            report_storage_error::<()>(&shared, "due_outbox", Err(err));
+            return;
+        }
     };
-    let client = MaxClient::from_shared(shared);
+    let client = MaxClient::from_shared(Arc::clone(&shared));
+
     for item in items {
+        if shared.shutting_down.load(Ordering::SeqCst)
+            || shared.session_epoch.load(Ordering::SeqCst) != flush_epoch
+            || !matches!(
+                *shared.connection_state.read().unwrap(),
+                ConnectionState::Connected
+            )
+        {
+            break;
+        }
+
+        let active_account = shared.cache.read().unwrap().my_id;
+        if item.account_id != 0 && active_account != 0 && item.account_id != active_account {
+            continue;
+        }
+
+        // Check whether a confirmed message with this (chat_id, cid) already exists before retrying.
+        let mut confirmed_existing: Option<Message> = {
+            let cache = shared.cache.read().unwrap();
+            cache
+                .find_message_by_cid(item.chat_id, item.cid)
+                .filter(|cm| cm.msg.id != 0)
+                .map(|cm| cm.msg.clone())
+        };
+        if confirmed_existing.is_none() {
+            match sqlite.find_message_by_cid(item.chat_id, item.cid).await {
+                Ok(Some(cm)) if cm.msg.id != 0 => {
+                    confirmed_existing = Some(cm.msg);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    report_storage_error::<()>(&shared, "find_message_by_cid", Err(err));
+                }
+            }
+        }
+        if confirmed_existing.is_none() && item.status == OutboxStatus::Uncertain {
+            if client
+                .messages()
+                .history(item.chat_id, now_ms.saturating_add(60_000), 30, 0)
+                .await
+                .is_ok()
+            {
+                confirmed_existing = {
+                    let cache = shared.cache.read().unwrap();
+                    cache
+                        .find_message_by_cid(item.chat_id, item.cid)
+                        .filter(|cm| cm.msg.id != 0)
+                        .map(|cm| cm.msg.clone())
+                };
+                if confirmed_existing.is_none() {
+                    match sqlite.find_message_by_cid(item.chat_id, item.cid).await {
+                        Ok(Some(cm)) if cm.msg.id != 0 => {
+                            confirmed_existing = Some(cm.msg);
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            report_storage_error::<()>(&shared, "find_message_by_cid", Err(err));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(mut msg) = confirmed_existing {
+            if msg.cid.is_none() {
+                msg.cid = Some(item.cid);
+            }
+            report_storage_error(
+                &shared,
+                "mark_outbox_sent",
+                sqlite.mark_outbox_sent(item.id).await,
+            );
+            report_storage_error(
+                &shared,
+                "upsert_message",
+                sqlite
+                    .upsert_message(item.chat_id, &CachedMessage::sent(msg.clone()))
+                    .await,
+            );
+            shared.cache.write().unwrap().apply_message_sent(
+                item.chat_id,
+                item.chat_id,
+                item.cid,
+                None,
+                Some(msg.clone()),
+                0,
+            );
+            let _ = shared.updates_tx.send(Update::OutboxConfirmed {
+                chat_id: item.chat_id,
+                cid: item.cid,
+                message: Box::new(msg),
+            });
+            continue;
+        }
+
+        report_storage_error(
+            &shared,
+            "mark_outbox_status",
+            sqlite
+                .mark_outbox_status(item.id, OutboxStatus::Sending, None)
+                .await,
+        );
+        shared.cache.write().unwrap().set_message_send_status(
+            item.chat_id,
+            item.cid,
+            SendStatus::Sending,
+        );
+        report_storage_error(
+            &shared,
+            "update_message_send_status_by_cid",
+            sqlite
+                .update_message_send_status_by_cid(item.chat_id, item.cid, &SendStatus::Sending)
+                .await,
+        );
+
         match client
             .raw_rpc::<_, MsgSendResponse>(Opcode::MsgSend, &item.request)
             .await
         {
             Ok(resp) => {
-                let _ = sqlite.mark_outbox_sent(item.id).await;
-                client.cache().write().unwrap().apply_message_sent(
+                let resolved_chat = if resp.chat_id != 0 {
+                    resp.chat_id
+                } else {
+                    item.chat_id
+                };
+                report_storage_error(
+                    &shared,
+                    "mark_outbox_sent",
+                    sqlite.mark_outbox_sent(item.id).await,
+                );
+                if let Some(c) = &resp.chat {
+                    report_storage_error(&shared, "upsert_chat", sqlite.upsert_chat(c).await);
+                }
+                let confirmed_msg = resp.message.clone().map(|mut m| {
+                    if m.cid.is_none() {
+                        m.cid = Some(item.cid);
+                    }
+                    m
+                });
+                if let Some(m) = &confirmed_msg {
+                    report_storage_error(
+                        &shared,
+                        "upsert_message",
+                        sqlite
+                            .upsert_message(resolved_chat, &CachedMessage::sent(m.clone()))
+                            .await,
+                    );
+                }
+                shared.cache.write().unwrap().apply_message_sent(
                     item.chat_id,
                     resp.chat_id,
                     item.cid,
                     resp.chat,
-                    resp.message,
+                    confirmed_msg.clone(),
                     resp.mark,
                 );
+                if let Some(m) = confirmed_msg {
+                    let _ = shared.updates_tx.send(Update::OutboxConfirmed {
+                        chat_id: resolved_chat,
+                        cid: item.cid,
+                        message: Box::new(m),
+                    });
+                }
             }
             Err(err) => {
+                if shared.shutting_down.load(Ordering::SeqCst)
+                    || shared.session_epoch.load(Ordering::SeqCst) != flush_epoch
+                {
+                    break;
+                }
+                let reason = err.to_string();
                 let next_attempts = item.attempts + 1;
-                let backoff_ms = (5_000i64).saturating_mul(1i64 << next_attempts.min(6));
-                let next_retry = SystemClock.now_millis().saturating_add(backoff_ms);
-                let _ = sqlite
-                    .mark_outbox_retry(item.id, next_attempts, next_retry, &err.to_string())
-                    .await;
+                let permanent =
+                    err.is_permanent_send_failure() || next_attempts >= MAX_OUTBOX_ATTEMPTS;
+
+                if permanent {
+                    report_storage_error(
+                        &shared,
+                        "mark_outbox_failed",
+                        sqlite.mark_outbox_failed(item.id, &reason).await,
+                    );
+                    let failed_status = SendStatus::Failed(reason.clone());
+                    shared.cache.write().unwrap().set_message_send_status(
+                        item.chat_id,
+                        item.cid,
+                        failed_status.clone(),
+                    );
+                    report_storage_error(
+                        &shared,
+                        "update_message_send_status_by_cid",
+                        sqlite
+                            .update_message_send_status_by_cid(
+                                item.chat_id,
+                                item.cid,
+                                &failed_status,
+                            )
+                            .await,
+                    );
+                    let _ = shared.updates_tx.send(Update::OutboxFailed {
+                        chat_id: item.chat_id,
+                        cid: item.cid,
+                        reason,
+                        permanent: true,
+                    });
+                } else {
+                    let is_uncertain = matches!(
+                        err,
+                        ClientError::Timeout { .. }
+                            | ClientError::Disconnected
+                            | ClientError::Transport(_)
+                    );
+                    let outbox_status = if is_uncertain {
+                        OutboxStatus::Uncertain
+                    } else {
+                        OutboxStatus::Pending
+                    };
+                    let send_status = if is_uncertain {
+                        SendStatus::Uncertain(reason.clone())
+                    } else {
+                        SendStatus::Pending
+                    };
+                    shared.cache.write().unwrap().set_message_send_status(
+                        item.chat_id,
+                        item.cid,
+                        send_status.clone(),
+                    );
+                    report_storage_error(
+                        &shared,
+                        "update_message_send_status_by_cid",
+                        sqlite
+                            .update_message_send_status_by_cid(item.chat_id, item.cid, &send_status)
+                            .await,
+                    );
+                    let backoff_ms = (5_000i64).saturating_mul(1i64 << next_attempts.min(6));
+                    let next_retry = SystemClock.now_millis().saturating_add(backoff_ms);
+                    report_storage_error(
+                        &shared,
+                        "mark_outbox_retry_with_status",
+                        sqlite
+                            .mark_outbox_retry_with_status(
+                                item.id,
+                                outbox_status,
+                                next_attempts,
+                                next_retry,
+                                &reason,
+                            )
+                            .await,
+                    );
+                    let _ = shared.updates_tx.send(Update::OutboxFailed {
+                        chat_id: item.chat_id,
+                        cid: item.cid,
+                        reason,
+                        permanent: false,
+                    });
+                }
             }
         }
     }

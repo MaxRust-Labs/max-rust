@@ -44,7 +44,22 @@ pub enum Update {
     CallbackAnswer(NotifCallbackAnswer),
     DelayedMessageUpdated(Box<NotifMsgDelayed>),
     TranscriptionUpdated(NotifTranscription),
+    OutboxConfirmed {
+        chat_id: i64,
+        cid: i64,
+        message: Box<max_proto::payload::Message>,
+    },
+    OutboxFailed {
+        chat_id: i64,
+        cid: i64,
+        reason: String,
+        permanent: bool,
+    },
     SessionExpired,
+    StorageError {
+        operation: String,
+        error: String,
+    },
     Error {
         opcode: Option<Opcode>,
         error: String,

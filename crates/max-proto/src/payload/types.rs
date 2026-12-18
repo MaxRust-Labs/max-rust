@@ -337,6 +337,138 @@ pub(crate) mod lenient {
         deserializer.deserialize_any(VecVisitor(std::marker::PhantomData))
     }
 
+    /// Leniently deserialize `Message::attaches`, preserving valid entries and text while
+    /// marking malformed or unexpected attachment payloads with `malformed = true`.
+    pub fn attaches_lenient<'de, D>(deserializer: D) -> Result<Vec<super::MessageAttach>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct AttachesVisitor;
+
+        fn malformed_from_value(raw: &rmpv::Value) -> super::MessageAttach {
+            let mut attach_type = "UNKNOWN".to_owned();
+            let mut name = None;
+            let mut title = None;
+            if let Some(entries) = raw.as_map() {
+                let find_str = |key: &str| -> Option<String> {
+                    entries
+                        .iter()
+                        .find(|(k, _)| k.as_str() == Some(key))
+                        .and_then(|(_, v)| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                };
+                if let Some(t) = find_str("_type").or_else(|| find_str("type")) {
+                    attach_type = t;
+                }
+                name = find_str("name");
+                title = find_str("title");
+            }
+            super::MessageAttach {
+                attach_type,
+                name,
+                title,
+                malformed: true,
+                ..Default::default()
+            }
+        }
+
+        impl<'de> Visitor<'de> for AttachesVisitor {
+            type Value = Vec<super::MessageAttach>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an optional sequence of message attachments")
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(Vec::new())
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(Vec::new())
+            }
+
+            fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+                Ok(vec![super::MessageAttach {
+                    attach_type: "UNKNOWN".to_owned(),
+                    malformed: true,
+                    ..Default::default()
+                }])
+            }
+
+            fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+                Ok(vec![super::MessageAttach {
+                    attach_type: "UNKNOWN".to_owned(),
+                    malformed: true,
+                    ..Default::default()
+                }])
+            }
+
+            fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+                Ok(vec![super::MessageAttach {
+                    attach_type: "UNKNOWN".to_owned(),
+                    malformed: true,
+                    ..Default::default()
+                }])
+            }
+
+            fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+                Ok(vec![super::MessageAttach {
+                    attach_type: "UNKNOWN".to_owned(),
+                    malformed: true,
+                    ..Default::default()
+                }])
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                if v.trim().is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![super::MessageAttach {
+                        attach_type: "UNKNOWN".to_owned(),
+                        malformed: true,
+                        ..Default::default()
+                    }])
+                }
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut entries = Vec::new();
+                while let Some((k, v)) = map.next_entry::<rmpv::Value, rmpv::Value>()? {
+                    entries.push((k, v));
+                }
+                let raw = rmpv::Value::Map(entries);
+                match rmpv::ext::from_value::<super::MessageAttach>(raw.clone()) {
+                    Ok(att) => Ok(vec![att]),
+                    Err(_) => Ok(vec![malformed_from_value(&raw)]),
+                }
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut out = Vec::new();
+                while let Some(raw) = seq.next_element::<rmpv::Value>()? {
+                    if raw.is_nil() {
+                        continue;
+                    }
+                    match rmpv::ext::from_value::<super::MessageAttach>(raw.clone()) {
+                        Ok(att) => out.push(att),
+                        Err(_) => out.push(malformed_from_value(&raw)),
+                    }
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_any(AttachesVisitor)
+    }
+
     pub fn opt_reaction_lenient<'de, D>(deserializer: D) -> Result<Option<super::Reaction>, D::Error>
     where
         D: Deserializer<'de>,
@@ -509,9 +641,17 @@ pub struct MessageAttach {
         skip_serializing_if = "Option::is_none"
     )]
     pub size: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "lenient::opt_i32_lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub width: Option<i32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "lenient::opt_i32_lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub height: Option<i32>,
     #[serde(
         default,
@@ -588,6 +728,20 @@ pub struct MessageAttach {
     pub last_name: Option<String>,
     #[serde(rename = "photoUrl", default, skip_serializing_if = "Option::is_none")]
     pub photo_url: Option<String>,
+    #[serde(rename = "previewUrl", default, skip_serializing_if = "Option::is_none")]
+    pub preview_url: Option<String>,
+    #[serde(rename = "mp4Url", default, skip_serializing_if = "Option::is_none")]
+    pub mp4_url: Option<String>,
+    #[serde(rename = "photoToken", default, skip_serializing_if = "Option::is_none")]
+    pub photo_token: Option<String>,
+    #[serde(rename = "gif", default, skip_serializing_if = "is_false")]
+    pub is_gif: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub malformed: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 /// Typed outgoing attachment inside `MsgSendRequest::message.attaches`.
@@ -903,6 +1057,12 @@ impl<'de> Deserialize<'de> for OutgoingAttach {
 impl MessageAttach {
     /// Human-readable Russian badge for displaying media/file/control attachments in TUI/CLI.
     pub fn badge(&self) -> String {
+        if self.malformed {
+            return match self.attach_type.trim() {
+                "" | "UNKNOWN" => "[Повреждённое вложение]".to_owned(),
+                other => format!("[Повреждённое вложение: {other}]"),
+            };
+        }
         match self.attach_type.as_str() {
             "PHOTO" => match (self.width, self.height) {
                 (Some(w), Some(h)) if w > 0 && h > 0 => format!("[Фото {w}x{h}]"),
@@ -1004,6 +1164,80 @@ impl MessageAttach {
             },
             "" => "[Вложение]".to_owned(),
             other => format!("[{other}]"),
+        }
+    }
+
+    /// Clean human-readable label for chat list previews without raw dimensions or keyboard tags.
+    pub fn preview_label(&self) -> Option<String> {
+        if self.malformed {
+            return Some("Вложение".to_owned());
+        }
+        match self.attach_type.as_str() {
+            "INLINE_KEYBOARD" | "REPLY_KEYBOARD" => None,
+            "PHOTO" => Some(if self.is_gif {
+                "GIF".to_owned()
+            } else {
+                "Фото".to_owned()
+            }),
+            "VIDEO" => Some(match self.duration.filter(|&d| d > 0) {
+                Some(d) => format!("Видео {}", format_duration(d)),
+                None => "Видео".to_owned(),
+            }),
+            "VIDEO_MSG" => Some(match self.duration.filter(|&d| d > 0) {
+                Some(d) => format!("Видеосообщение {}", format_duration(d)),
+                None => "Видеосообщение".to_owned(),
+            }),
+            "AUDIO" => Some(match self.duration.filter(|&d| d > 0) {
+                Some(d) => format!("Аудио {}", format_duration(d)),
+                None => "Аудио".to_owned(),
+            }),
+            "FILE" => Some(
+                self.name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|n| format!("Файл: {n}"))
+                    .unwrap_or_else(|| "Файл".to_owned()),
+            ),
+            "STICKER" => Some("Стикер".to_owned()),
+            "CALL" => Some("Звонок".to_owned()),
+            "SHARE" => Some(
+                self.title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|t| format!("Ссылка: {t}"))
+                    .unwrap_or_else(|| "Ссылка".to_owned()),
+            ),
+            "CONTACT" => Some("Контакт".to_owned()),
+            "LOCATION" => Some("Геолокация".to_owned()),
+            "POLL" => Some(
+                self.title
+                    .as_deref()
+                    .or(self.text.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|t| format!("Опрос: {t}"))
+                    .unwrap_or_else(|| "Опрос".to_owned()),
+            ),
+            "PRESENT" => Some("Подарок".to_owned()),
+            "CONTROL" => Some(match self.event.as_deref() {
+                Some("new") => "Чат создан".to_owned(),
+                Some("add") => "Добавлены участники".to_owned(),
+                Some("remove") => "Участник удалён".to_owned(),
+                Some("leave") => "Участник покинул чат".to_owned(),
+                Some("title") => match self.title.as_deref().filter(|s| !s.is_empty()) {
+                    Some(t) => format!("Название изменено: {t}"),
+                    None => "Название чата изменено".to_owned(),
+                },
+                Some("icon") => "Фото чата обновлено".to_owned(),
+                Some("pinMessage") => "Сообщение закреплено".to_owned(),
+                Some("joinByLink") => "Вход по ссылке".to_owned(),
+                Some("hello") => "Приветствие".to_owned(),
+                _ => "Системное событие".to_owned(),
+            }),
+            "" => Some("Вложение".to_owned()),
+            other => Some(other.to_owned()),
         }
     }
 }
@@ -1509,7 +1743,7 @@ pub struct Message {
     pub msg_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
-    #[serde(default, deserialize_with = "lenient::null_default")]
+    #[serde(default, deserialize_with = "lenient::attaches_lenient")]
     pub attaches: Vec<MessageAttach>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<MessageLink>,
@@ -1543,24 +1777,30 @@ impl Message {
     /// Compact single-line summary used in chat lists and reply previews.
     pub fn preview(&self) -> String {
         if self.is_removed() {
-            return "[Удалено]".to_owned();
+            return "Сообщение удалено".to_owned();
         }
         let trimmed = self.text.trim();
-        let badges: Vec<String> = self.attaches.iter().map(MessageAttach::badge).collect();
+        let labels: Vec<String> = self
+            .attaches
+            .iter()
+            .filter_map(MessageAttach::preview_label)
+            .collect();
         if !trimmed.is_empty() {
             let single_line = trimmed.replace(['\r', '\n'], " ");
-            if badges.is_empty() {
+            if labels.is_empty() {
                 single_line
             } else {
-                format!("{} {single_line}", badges.join(" "))
+                // Avoid cluttering captions with redundant media labels when a photo/video has text.
+                let prefix = labels.join(", ");
+                format!("{prefix} · {single_line}")
             }
-        } else if !badges.is_empty() {
-            badges.join(" ")
+        } else if !labels.is_empty() {
+            labels.join(", ")
         } else if let Some(link) = &self.link {
             if link.link_type == "FORWARD" {
-                "[Пересланное сообщение]".to_owned()
+                "Пересланное сообщение".to_owned()
             } else {
-                "[Ответ]".to_owned()
+                "Ответ".to_owned()
             }
         } else {
             String::new()
@@ -1630,6 +1870,20 @@ pub struct Chat {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(
+        rename = "baseIconUrl",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub base_icon_url: Option<String>,
+    #[serde(
+        rename = "baseRawIconUrl",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub base_raw_icon_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<rmpv::Value>,
+    #[serde(
         rename = "pinnedMessage",
         default,
         skip_serializing_if = "Option::is_none"
@@ -1640,6 +1894,39 @@ pub struct Chat {
 }
 
 impl Chat {
+    /// Best available avatar URL carried directly on the chat entity (groups/channels).
+    pub fn icon_url(&self) -> Option<&str> {
+        if let Some(url) = self
+            .base_icon_url
+            .as_deref()
+            .or(self.base_raw_icon_url.as_deref())
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Some(url);
+        }
+        if let Some(icon) = &self.icon {
+            if let Some(s) = icon.as_str().filter(|s| !s.trim().is_empty()) {
+                return Some(s);
+            }
+            if let Some(entries) = icon.as_map() {
+                for key in ["baseIconUrl", "baseUrl", "url"] {
+                    if let Some(s) = entries
+                        .iter()
+                        .find(|(k, _)| k.as_str() == Some(key))
+                        .and_then(|(_, v)| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        return Some(s);
+                    }
+                }
+            }
+        }
+        self.options
+            .get("baseIconUrl")
+            .or_else(|| self.options.get("iconUrl"))
+            .and_then(rmpv::Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+    }
     /// True if this chat represents "Saved Messages" (Избранное).
     pub fn is_saved_messages(&self, my_id: i64) -> bool {
         if self.id == 0 {
@@ -1868,5 +2155,78 @@ mod tests {
             FolderOption::parse_name("hidden_folder"),
             Some(FolderOption::HiddenFolder)
         );
+    }
+
+    #[test]
+    fn attaches_lenient_preserves_text_and_marks_malformed_attaches() {
+        let raw = rmpv::Value::Map(vec![
+            (
+                rmpv::Value::String("id".into()),
+                rmpv::Value::Integer(901.into()),
+            ),
+            (
+                rmpv::Value::String("sender".into()),
+                rmpv::Value::Integer(42.into()),
+            ),
+            (
+                rmpv::Value::String("time".into()),
+                rmpv::Value::Integer(1_710_000_000_000i64.into()),
+            ),
+            (
+                rmpv::Value::String("text".into()),
+                rmpv::Value::String("Текст сообщения должен сохраниться".into()),
+            ),
+            (
+                rmpv::Value::String("attaches".into()),
+                rmpv::Value::Array(vec![
+                    rmpv::Value::Map(vec![
+                        (
+                            rmpv::Value::String("_type".into()),
+                            rmpv::Value::String("PHOTO".into()),
+                        ),
+                        (
+                            rmpv::Value::String("width".into()),
+                            rmpv::Value::String("800".into()),
+                        ),
+                        (
+                            rmpv::Value::String("height".into()),
+                            rmpv::Value::Integer(600.into()),
+                        ),
+                    ]),
+                    rmpv::Value::Map(vec![
+                        (
+                            rmpv::Value::String("_type".into()),
+                            rmpv::Value::String("FUTURE_CARD".into()),
+                        ),
+                        (
+                            rmpv::Value::String("size".into()),
+                            rmpv::Value::String("not-a-number".into()),
+                        ),
+                        (
+                            rmpv::Value::String("title".into()),
+                            rmpv::Value::String("Card".into()),
+                        ),
+                    ]),
+                    rmpv::Value::Integer(777.into()),
+                ]),
+            ),
+        ]);
+        let msg: Message = rmpv::ext::from_value(raw).unwrap();
+        assert_eq!(msg.id, 901);
+        assert_eq!(msg.text, "Текст сообщения должен сохраниться");
+        assert_eq!(msg.attaches.len(), 3);
+        assert!(!msg.attaches[0].malformed);
+        assert_eq!(msg.attaches[0].width, Some(800));
+        assert_eq!(msg.attaches[0].badge(), "[Фото 800x600]");
+        assert!(msg.attaches[1].malformed);
+        assert_eq!(msg.attaches[1].attach_type, "FUTURE_CARD");
+        assert_eq!(msg.attaches[1].title.as_deref(), Some("Card"));
+        assert_eq!(
+            msg.attaches[1].badge(),
+            "[Повреждённое вложение: FUTURE_CARD]"
+        );
+        assert!(msg.attaches[2].malformed);
+        assert_eq!(msg.attaches[2].attach_type, "UNKNOWN");
+        assert_eq!(msg.attaches[2].badge(), "[Повреждённое вложение]");
     }
 }

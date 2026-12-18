@@ -1,26 +1,34 @@
-[English](ROADMAP.md) · [Русский](ROADMAP.ru.md) · [Все планы](https://github.com/MaxRust-Labs/.github/blob/main/ROADMAP.ru.md) · [Milestone 0.2.0](https://github.com/MaxRust-Labs/max-rust/milestone/1)
+[English](ROADMAP.md) · [Русский](ROADMAP.ru.md) · [Все планы](https://github.com/MaxRust-Labs/.github/blob/main/ROADMAP.ru.md) · [0.2.0 · архив](https://github.com/MaxRust-Labs/max-rust/milestone/1)
 
-# max-rust · 0.2.0
+# MaxRust · План до 1.0.0
 
-[Миграции, ограничения и замеры](docs/sdk-0.2.md) · [Изменения](CHANGELOG.md)
+Самостоятельная библиотека мобильного протокола MAX для Rust. MaxGram и MaxCLI используют её напрямую. Версия официального MAX, тег SDK и версии приложений меняются независимо.
 
-Выпустить самостоятельный Rust SDK мобильного протокола.
+**[v0.2.1](CHANGELOG.md)** · [0.2.0](docs/sdk-0.2.md) · [MaxGram](https://github.com/MaxRust-Labs/max-android/blob/main/ROADMAP.ru.md)
 
-Ссылки в таблице ведут к задачам GitHub. Номера обозначают плановые версии до выпуска тегов.
+Общая тема помогает найти связанные проверки. Номер этапа SDK не задаёт минимальную версию зависимости. Сначала проверяем закреплённый тег. MaxGram выпускается независимо. Для изменений интерфейса, навигации и локального состояния оставляем тег SDK и Cargo.lock без изменений. Если метод уже есть в Rust, достаточно доработать мост в max-android и заново собрать Kotlin bindings и .so из одной ревизии. Новый тег MaxRust нужен только при подтверждённом пробеле или дефекте в самой библиотеке, если подходящего тега ещё нет.
 
-| Версия | Работа | Критерии готовности |
+В таблице указаны плановые шаги до каждого минора. Тег подтверждает выпуск. Нумерация шагов может сдвигаться при срочном исправлении только внутри SDK.
+
+| Шаги | MaxRust | MaxGram |
 |---|---|---|
-| [0.1.2](https://github.com/MaxRust-Labs/max-rust/issues/1) | Выделить CLI и UniFFI в проекты приложений. Обновить ссылки, CI и документацию | Оба приложения собираются из новых каталогов до удаления старых крейтов. Пять библиотечных крейтов проходят тесты, время сборки записано |
-| [0.1.3](https://github.com/MaxRust-Labs/max-rust/issues/2) | Проверить дерево зависимостей и флаги Tokio, добавить full | CI проверяет минимальную сборку, отдельные features и full. Сравнить время и число зависимостей с 0.1.1 и 0.1.2 |
-| [0.1.4](https://github.com/MaxRust-Labs/max-rust/issues/3) | Собрать сведения о версиях Mobile в одном месте, описать миграции сессий | Тесты старых сессий проверяют миграцию и сохранение явно заданной конфигурации |
-| [0.1.5](https://github.com/MaxRust-Labs/max-rust/issues/4) | Расширить тесты ответов и событий на имитации сервера | Неизвестные поля и события не прерывают соединение. Повреждённые ответы дают понятную ошибку без секретов |
-| [0.1.6](https://github.com/MaxRust-Labs/max-rust/issues/5) | Сверить методы, модели, ошибки и события. Описать MaxClientBuilder и возможности Mobile | Примеры 0.1.1 компилируются, Rustdoc и матрица функций соответствуют тестам |
-| [0.1.7](https://github.com/MaxRust-Labs/max-rust/issues/6) | Настроить таймауты, отмену операций и лимиты повторов | Проверить обрыв сети, истечение сессии, переподключение и завершение без зависших запросов |
-| [0.1.8](https://github.com/MaxRust-Labs/max-rust/issues/7) | Ограничить кеш и очереди, подготовить настройки профилей ресурсов | Проверить JSON, миграции SQLite, восстановление очереди после перезапуска и память под нагрузкой |
-| [0.1.9](https://github.com/MaxRust-Labs/max-rust/issues/8) | Проверить Windows, Linux, macOS и сборку для Android. Подготовить журнал изменений | Прогнать примеры, features и интеграции с CLI, MaxGram и сервером. Вручную проверить Mobile |
-| [0.2.0](https://github.com/MaxRust-Labs/max-rust/issues/9) | Выпустить самостоятельный Rust SDK мобильного протокола | Чистый проект использует SDK без CLI, UniFFI, Web и сервера. Поддерживаемые функции и ограничения опубликованы |
+| 0.1.2–0.1.9 | [0.2.0 · Mobile SDK](docs/roadmap/0.2.0.ru.md) | [0.2.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.2.0.ru.md) |
+| 0.2.1–0.2.6 | [0.3.0 · Надёжная переписка](docs/roadmap/0.3.0.ru.md) | [0.3.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.3.0.ru.md) |
+| 0.3.1–0.3.5 | [0.4.0 · Чаты и папки](docs/roadmap/0.4.0.ru.md) | [0.4.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.4.0.ru.md) |
+| 0.4.1–0.4.5 | [0.5.0 · Семантика сообщений](docs/roadmap/0.5.0.ru.md) | [0.5.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.5.0.ru.md) |
+| 0.5.1–0.5.5 | [0.6.0 · Передача файлов](docs/roadmap/0.6.0.ru.md) | [0.6.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.6.0.ru.md) |
+| 0.6.1–0.6.5 | [0.7.0 · Голосовые и интерактивные сообщения](docs/roadmap/0.7.0.ru.md) | [0.7.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.7.0.ru.md) |
+| 0.7.1–0.7.5 | [0.8.0 · Поиск и контакты](docs/roadmap/0.8.0.ru.md) | [0.8.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.8.0.ru.md) |
+| 0.8.1–0.8.5 | [0.9.0 · Группы и каналы](docs/roadmap/0.9.0.ru.md) | [0.9.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.9.0.ru.md) |
+| 0.9.1–0.9.5 | [0.10.0 · Соединение и фон](docs/roadmap/0.10.0.ru.md) | [0.10.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.10.0.ru.md) |
+| 0.10.1–0.10.5 | [0.11.0 · Сессии и приватность](docs/roadmap/0.11.0.ru.md) | [0.11.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.11.0.ru.md) |
+| 0.11.1–0.11.6 | [0.12.0 · Звонки и истории](docs/roadmap/0.12.0.ru.md) | [0.12.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.12.0.ru.md) |
+| 0.12.1–0.12.5 | [0.13.0 · Стабилизация SDK](docs/roadmap/0.13.0.ru.md) | [0.13.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.13.0.ru.md) |
+| 0.13.1–0.13.6 | [1.0.0 · Стабильный публичный API](docs/roadmap/1.0.0.ru.md) | [1.0.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/1.0.0.ru.md) |
 
-Связанные задачи · [max-cli#1](https://github.com/MaxRust-Labs/max-cli/issues/1) · [max-android#2](https://github.com/MaxRust-Labs/max-android/issues/2)
+## Как принимаем изменения
+
+Подтвердить дефект на закреплённом теге и сохранить минимальный тест. Проверить готовые теги до разработки исправления. Для новой версии описать изменения API, событий, хранилищ и миграций. После 1.0 исправления идут в PATCH, совместимые расширения в MINOR, несовместимые изменения публичного API в MAJOR.
 
 ## Если MAX изменился
 
