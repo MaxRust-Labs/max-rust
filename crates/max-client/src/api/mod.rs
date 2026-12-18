@@ -220,18 +220,19 @@ impl MaxClient {
     /// Reconcile chats, folders, and an optional active chat snapshot after broadcast lag or reconnect,
     /// respecting Komet's 2-minute settle window before marking missing settled rows deleted.
     pub async fn reconcile_after_lag(&self, active_chat_id: Option<i64>) -> Result<(), ClientError> {
+        #[cfg(feature = "sqlite")]
         use std::collections::HashSet;
         use max_core::{Clock, SystemClock};
 
         let sync = self.shared.cache.read().unwrap().folder_sync;
-        if let Ok(f_resp) = self.folders().list(sync).await {
+        if let Ok(_f_resp) = self.folders().list(sync).await {
             #[cfg(feature = "sqlite")]
             if let Some(sqlite) = &self.shared.sqlite {
                 crate::runtime::report_storage_error(
                     &self.shared,
                     "save_folders",
                     sqlite
-                        .save_folders(f_resp.folder_sync, &f_resp.folders, &f_resp.folders_order)
+                        .save_folders(_f_resp.folder_sync, &_f_resp.folders, &_f_resp.folders_order)
                         .await,
                 );
             }
@@ -242,13 +243,13 @@ impl MaxClient {
             cache.chats.keys().copied().collect()
         };
         for chunk in chat_ids.chunks(100) {
-            if let Ok(info_resp) = self.chats().info(chunk.to_vec()).await {
+            if let Ok(_info_resp) = self.chats().info(chunk.to_vec()).await {
                 #[cfg(feature = "sqlite")]
                 if let Some(sqlite) = &self.shared.sqlite {
                     crate::runtime::report_storage_error(
                         &self.shared,
                         "upsert_chats",
-                        sqlite.upsert_chats(&info_resp.chats).await,
+                        sqlite.upsert_chats(&_info_resp.chats).await,
                     );
                 }
             }
@@ -256,17 +257,17 @@ impl MaxClient {
 
         if let Some(chat_id) = active_chat_id {
             let now_ms = SystemClock.now_millis();
-            let resp = self
+            let _resp = self
                 .messages()
                 .history(chat_id, now_ms.saturating_add(60_000), 50, 0)
                 .await?;
+            #[cfg(feature = "sqlite")]
             if let (Some(oldest), Some(newest)) = (
-                resp.messages.iter().map(|m| m.time).min(),
-                resp.messages.iter().map(|m| m.time).max(),
+                _resp.messages.iter().map(|m| m.time).min(),
+                _resp.messages.iter().map(|m| m.time).max(),
             ) {
-                let remote_ids: HashSet<i64> = resp.messages.iter().map(|m| m.id).collect();
+                let remote_ids: HashSet<i64> = _resp.messages.iter().map(|m| m.id).collect();
                 let settled_before = now_ms.saturating_sub(120_000);
-                #[cfg(feature = "sqlite")]
                 if let Some(sqlite) = &self.shared.sqlite {
                     let local_rows = sqlite
                         .list_messages_in_time_range(chat_id, oldest, newest)

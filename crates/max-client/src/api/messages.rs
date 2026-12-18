@@ -1,4 +1,5 @@
 use std::sync::atomic::Ordering;
+#[cfg(feature = "sqlite")]
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,7 +22,9 @@ use crate::error::ClientError;
 use crate::runtime::{flush_due_outbox, map_storage_error, report_storage_error};
 #[cfg(feature = "sqlite")]
 use crate::store::OutboxStatus;
-use crate::update::{ConnectionState, Update};
+#[cfg(feature = "sqlite")]
+use crate::update::ConnectionState;
+use crate::update::Update;
 use crate::MaxClient;
 
 /// Fluent builder for `client.messages().send(...)`.

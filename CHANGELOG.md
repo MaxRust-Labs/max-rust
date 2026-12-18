@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+
+- Guarded `rt.shared.sqlite` in `SessionAction::PersistSession` behind `#[cfg(feature = "sqlite")]` so `max-client` compiles cleanly without the `sqlite` feature (`default`, `minimal`, `json-store`, `media`, `media-encode`, `proxy`, `webrtc`, `e2ee`).
+
 ## 0.3.0
 
 - Exported `MessageCursor` and `OutboxStatus` (under `sqlite`), `Update::OutboxConfirmed`, `Update::OutboxFailed`, `Update::StorageError`, and `ClientError::is_permanent_send_failure`.

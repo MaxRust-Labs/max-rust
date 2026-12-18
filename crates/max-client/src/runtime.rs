@@ -1,5 +1,7 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64};
+#[cfg(feature = "sqlite")]
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -81,6 +83,7 @@ pub(crate) enum ActorCommand {
 pub(crate) struct SharedState {
     pub(crate) host: String,
     pub(crate) request_timeout: Duration,
+    #[cfg(feature = "sqlite")]
     pub(crate) preserve_deleted_messages: bool,
     pub(crate) cache: Arc<RwLock<ClientCache>>,
     pub(crate) record: Arc<RwLock<SessionRecord>>,
@@ -388,6 +391,7 @@ pub(crate) async fn spawn_client(
     let shared = Arc::new(SharedState {
         host: config.endpoint.host.clone(),
         request_timeout: config.request_timeout,
+        #[cfg(feature = "sqlite")]
         preserve_deleted_messages: config.preserve_deleted_messages,
         cache: Arc::new(RwLock::new(initial_cache)),
         record: Arc::new(RwLock::new(record)),
@@ -1061,11 +1065,14 @@ async fn execute_actions(
                 }
                 SessionAction::PersistSession(rec) => {
                     *rt.shared.record.write().unwrap() = (*rec).clone();
+                    #[cfg(feature = "sqlite")]
                     let save_res = if let Some(sqlite) = &rt.shared.sqlite {
                         sqlite.save_session_async(&rec).await
                     } else {
                         rt.config.store.save(&rec)
                     };
+                    #[cfg(not(feature = "sqlite"))]
+                    let save_res = rt.config.store.save(&rec);
                     if let Err(err) = save_res {
                         warn!(error = %err, "failed to persist session record");
                         let _ = rt.shared.updates_tx.send(Update::StorageError {

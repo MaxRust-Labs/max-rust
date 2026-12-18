@@ -29,6 +29,7 @@ impl<'a> FoldersApi<'a> {
     ) -> Result<FoldersGetResponse, ClientError> {
         let req = FoldersGetByIdRequest { folder_ids };
         let resp: FoldersGetResponse = self.client.raw_rpc(Opcode::FoldersGetById, &req).await?;
+        #[cfg(feature = "sqlite")]
         let (sync, all_folders, order) = {
             let mut cache = self.client.shared.cache.write().unwrap();
             for folder in &resp.folders {
@@ -46,6 +47,23 @@ impl<'a> FoldersApi<'a> {
             }
             (cache.folder_sync, cache.folders.clone(), cache.folders_order.clone())
         };
+        #[cfg(not(feature = "sqlite"))]
+        {
+            let mut cache = self.client.shared.cache.write().unwrap();
+            for folder in &resp.folders {
+                if let Some(pos) = cache.folders.iter().position(|f| f.id == folder.id) {
+                    cache.folders[pos] = folder.clone();
+                } else {
+                    cache.folders.push(folder.clone());
+                }
+            }
+            if !resp.folders_order.is_empty() {
+                cache.folders_order = resp.folders_order.clone();
+            }
+            if resp.folder_sync != 0 {
+                cache.folder_sync = resp.folder_sync;
+            }
+        }
         #[cfg(feature = "sqlite")]
         if let Some(sqlite) = self.client.shared.sqlite.clone() {
             sqlite.save_folders(sync, &all_folders, &order).await?;
