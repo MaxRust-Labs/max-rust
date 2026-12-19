@@ -36,6 +36,10 @@ impl ResourceProfile {
 }
 
 /// Runtime configuration for `MaxClient`.
+///
+/// Privacy note (`P02`): this SDK never emits `MSG_TYPING` or `CHAT_MARK` automatically on
+/// incoming messages; callers must invoke `messages().typing(...)` and `messages().mark_read(...)`
+/// explicitly. Mandatory protocol ACKs for `NOTIF_MESSAGE` are separate from read receipts.
 pub struct ClientConfig {
     pub endpoint: Endpoint,
     pub fallback_endpoints: Vec<Endpoint>,

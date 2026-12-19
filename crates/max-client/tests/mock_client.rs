@@ -3484,3 +3484,6 @@ mod groups_channels;
 
 #[path = "mock_client/connection_background.rs"]
 mod connection_background;
+
+#[path = "mock_client/sessions_privacy.rs"]
+mod sessions_privacy;
