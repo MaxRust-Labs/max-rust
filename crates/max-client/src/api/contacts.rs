@@ -179,14 +179,15 @@ impl<'a> ContactsApi<'a> {
 
     pub async fn block(&self, contact_id: i64) -> Result<ContactUpdateResponse, ClientError> {
         let req = ContactUpdateRequest::block(contact_id);
-        self.client.raw_rpc(Opcode::ContactUpdate, &req).await
+        self.update(req).await
     }
 
     pub async fn unblock(&self, contact_id: i64) -> Result<ContactUpdateResponse, ClientError> {
         let req = ContactUpdateRequest::unblock(contact_id);
-        self.client.raw_rpc(Opcode::ContactUpdate, &req).await
+        self.update(req).await
     }
 
+    /// Read one server page. Missing entries on a page do not imply unblocking.
     pub async fn blocked_list(
         &self,
         from: Option<i32>,

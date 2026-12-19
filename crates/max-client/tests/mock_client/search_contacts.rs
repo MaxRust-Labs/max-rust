@@ -443,3 +443,56 @@ async fn s04_profile_persists_only_confirmed_contact() {
     let cache = reopen(client, db, path).await;
     assert_eq!(cache.contacts.get(&10), Some(&updated));
 }
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn s05_block_unblock_and_remove_survive_reopen() {
+    let (client, db, path) = disk_client(
+        server(|p| {
+            if p.opcode_enum() == Opcode::ContactList {
+                let req: ContactListRequest = p.decode_msgpack().unwrap();
+                assert_eq!(req.status, "BLOCKED");
+                assert_eq!(req.count, 1);
+                let contacts = match req.from {
+                    None => vec![contact(42, "BLOCK")],
+                    Some(1) => vec![],
+                    _ => panic!("bad offset"),
+                };
+                return ok(p, ContactListResponse { contacts });
+            }
+            mutations(p)
+        }),
+        "block",
+    )
+    .await;
+    let api = client.contacts();
+    api.add(45, None, None).await.unwrap();
+    api.remove(45).await.unwrap();
+    api.block(42).await.unwrap();
+    assert_eq!(
+        client.cache().read().unwrap().contacts.get(&42),
+        Some(&contact(42, "BLOCK"))
+    );
+    assert_eq!(
+        api.blocked_list(None, 1).await.unwrap().contacts,
+        [contact(42, "BLOCK")]
+    );
+    assert!(api
+        .blocked_list(Some(1), 1)
+        .await
+        .unwrap()
+        .contacts
+        .is_empty());
+    assert!(api.block(43).await.is_err());
+    assert!(api.block(44).await.unwrap().contact.is_none());
+    assert!(api.unblock(44).await.unwrap().contact.is_none());
+    api.unblock(42).await.unwrap();
+    assert_eq!(
+        client.cache().read().unwrap().contacts[&42],
+        contact(42, "UNBLOCK")
+    );
+    let cache = reopen(client, db, path).await;
+    assert_eq!(cache.contacts[&42], contact(42, "UNBLOCK"));
+    assert_eq!(cache.contacts[&45], contact(45, "REMOVE"));
+    assert!(!cache.contacts.contains_key(&44));
+}
