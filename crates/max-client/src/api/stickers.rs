@@ -117,21 +117,48 @@ impl<'a> StickersApi<'a> {
 
     #[cfg(feature = "media")]
     pub async fn download_lottie(&self, url: &str) -> Result<LottieAsset, ClientError> {
-        let bytes = self.client.media().download_url_to_bytes(url).await?;
+        let mut bytes = Vec::new();
+        let limits = crate::api::media::TransferLimits {
+            max_bytes: MAX_LOTTIE_UNCOMPRESSED_BYTES,
+            ..Default::default()
+        };
+        self.client
+            .media()
+            .download_url_to_writer(url, &mut bytes, limits)
+            .await?;
         decode_lottie_bytes(&bytes)
     }
 }
 
+/// Hard cap on decompressed `.tgs` / `rlottie` JSON payloads (prevents gzip-bomb OOM, `V04`).
+const MAX_LOTTIE_UNCOMPRESSED_BYTES: u64 = 4 * 1024 * 1024;
+
 /// Decompress a `.tgs` (gzip-compressed) or plain JSON `rlottie` asset into `LottieAsset`.
 pub fn decode_lottie_bytes(bytes: &[u8]) -> Result<LottieAsset, ClientError> {
+    if bytes.is_empty() {
+        return Err(ClientError::InvalidArgument(
+            "empty rlottie asset".to_owned(),
+        ));
+    }
     let raw_json = if bytes.starts_with(&[0x1F, 0x8B]) {
-        let mut decoder = GzDecoder::new(bytes);
+        let decoder = GzDecoder::new(bytes);
+        let mut limited = decoder.take(MAX_LOTTIE_UNCOMPRESSED_BYTES + 1);
         let mut out = String::new();
-        decoder.read_to_string(&mut out).map_err(|e| {
+        limited.read_to_string(&mut out).map_err(|e| {
             ClientError::InvalidArgument(format!("failed to gunzip TGS/rlottie asset: {e}"))
         })?;
+        if out.len() as u64 > MAX_LOTTIE_UNCOMPRESSED_BYTES {
+            return Err(ClientError::InvalidArgument(
+                "decompressed TGS/rlottie asset exceeds 4 MiB limit".to_owned(),
+            ));
+        }
         out
     } else {
+        if bytes.len() as u64 > MAX_LOTTIE_UNCOMPRESSED_BYTES {
+            return Err(ClientError::InvalidArgument(
+                "rlottie JSON asset exceeds 4 MiB limit".to_owned(),
+            ));
+        }
         std::str::from_utf8(bytes)
             .map_err(|e| {
                 ClientError::InvalidArgument(format!("invalid UTF-8 in rlottie asset: {e}"))
@@ -142,6 +169,11 @@ pub fn decode_lottie_bytes(bytes: &[u8]) -> Result<LottieAsset, ClientError> {
     let parsed: serde_json::Value = serde_json::from_str(&raw_json).map_err(|e| {
         ClientError::InvalidArgument(format!("invalid JSON in rlottie asset: {e}"))
     })?;
+    if !parsed.is_object() {
+        return Err(ClientError::InvalidArgument(
+            "rlottie asset root must be a JSON object".to_owned(),
+        ));
+    }
 
     Ok(LottieAsset {
         version: parsed
@@ -186,5 +218,30 @@ mod tests {
         assert_eq!(tgs.version.as_deref(), Some("5.7.4"));
         assert_eq!(tgs.width, Some(512));
         assert_eq!(tgs.height, Some(512));
+    }
+
+    #[test]
+    fn v04_rejects_corrupt_empty_non_object_and_oversized_lottie_assets() {
+        let valid_json = r#"{"v":"5.7.4","fr":60,"w":512,"h":512,"layers":[]}"#;
+
+        // Corrupt / missing / non-object payloads fail cleanly without panicking.
+        assert!(decode_lottie_bytes(&[]).is_err());
+        assert!(decode_lottie_bytes(&[0x1F, 0x8B, 0x08, 0x00, 0xFF, 0xFF]).is_err());
+        assert!(decode_lottie_bytes(&[0xFF, 0xFE, 0xFD]).is_err());
+        assert!(decode_lottie_bytes(b"{broken json").is_err());
+        assert!(decode_lottie_bytes(b"[1,2,3]").is_err());
+
+        // Gzip bomb (> 4 MiB uncompressed) is stopped early with an explicit error.
+        let oversized = vec![b' '; (MAX_LOTTIE_UNCOMPRESSED_BYTES as usize) + 1024];
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&oversized).unwrap();
+        let bomb = encoder.finish().unwrap();
+        assert!(decode_lottie_bytes(&bomb).is_err());
+
+        // Healthy sticker in the same batch remains readable.
+        let items = [b"" as &[u8], b"{bad", valid_json.as_bytes()];
+        let decoded: Vec<_> = items.iter().filter_map(|b| decode_lottie_bytes(b).ok()).collect();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].version.as_deref(), Some("5.7.4"));
     }
 }
