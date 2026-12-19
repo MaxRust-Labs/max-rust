@@ -37,3 +37,8 @@ harness = false
 name = "b17"
 path = "src/bin/b17.rs"
 required-features = ["sqlite"]
+
+[[bin]]
+name = "b18"
+path = "src/bin/b18.rs"
+required-features = ["sqlite"]
