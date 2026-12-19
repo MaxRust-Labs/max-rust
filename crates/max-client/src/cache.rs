@@ -11,6 +11,14 @@ use serde::Serialize;
 const CONTACT_BATCH_SIZE: usize = 50;
 const TYPING_TTL: Duration = Duration::from_secs(6);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MessageUpsertOutcome {
+    IgnoredTombstone,
+    Inserted,
+    UpdatedExisting,
+    ReconciledPending,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum SendStatus {
     Pending,
@@ -261,7 +269,7 @@ impl ClientCache {
 
     pub fn apply_chat_marked_read(&mut self, chat_id: i64, mark: i64, unread: i32) {
         if let Some(chat) = self.chats.get_mut(&chat_id) {
-            chat.new_messages = unread;
+            chat.new_messages = unread.max(0);
             if self.my_id != 0 && mark > 0 {
                 chat.participants.insert(self.my_id, mark);
             }
@@ -275,17 +283,21 @@ impl ClientCache {
         }
         let msg = notif.message.clone();
         let sender = msg.sender;
+        let is_edit = msg.is_edited();
         self.collect_message_senders(&msg);
 
         if let Some(entries) = self.typing.get_mut(&chat_id) {
             entries.retain(|e| e.user_id != sender);
         }
 
-        if let Some(cid) = msg.cid {
-            self.reconcile_sent_message(chat_id, chat_id, cid, msg.clone());
+        let outcome = if let Some(cid) = msg.cid {
+            self.reconcile_sent_message(chat_id, chat_id, cid, msg.clone())
         } else {
-            self.upsert_message(chat_id, CachedMessage::sent(msg.clone()));
-        }
+            self.upsert_message_outcome(chat_id, CachedMessage::sent(msg.clone()))
+        };
+
+        let should_increment_unread =
+            sender != self.my_id && !is_edit && matches!(outcome, MessageUpsertOutcome::Inserted);
 
         if let Some(chat) = self.chats.get_mut(&chat_id) {
             if chat
@@ -302,8 +314,8 @@ impl ClientCache {
                 }
             }
             if let Some(unread) = notif.unread {
-                chat.new_messages = unread;
-            } else if sender != self.my_id {
+                chat.new_messages = unread.max(0);
+            } else if should_increment_unread {
                 chat.new_messages = chat.new_messages.saturating_add(1);
             }
             if let Some(mark) = notif.mark {
@@ -318,7 +330,8 @@ impl ClientCache {
                 last_event_time: msg.time,
                 new_messages: notif
                     .unread
-                    .unwrap_or(if sender != self.my_id { 1 } else { 0 }),
+                    .map(|u| u.max(0))
+                    .unwrap_or(if should_increment_unread { 1 } else { 0 }),
                 last_message: Some(msg),
                 ..Default::default()
             };
@@ -351,7 +364,7 @@ impl ClientCache {
                 chat.participants.insert(notif.user_id, notif.mark);
             }
             if notif.user_id == self.my_id {
-                chat.new_messages = notif.unread;
+                chat.new_messages = notif.unread.max(0);
             }
         }
     }
@@ -578,6 +591,7 @@ impl ClientCache {
     }
 
     pub fn upsert_chat(&mut self, mut incoming: Chat) {
+        incoming.new_messages = incoming.new_messages.max(0);
         if let Some(existing) = self.chats.get(&incoming.id) {
             if incoming.participants.is_empty() && !existing.participants.is_empty() {
                 incoming.participants = existing.participants.clone();
@@ -604,14 +618,22 @@ impl ClientCache {
         self.chats.insert(incoming.id, incoming);
     }
 
-    pub fn upsert_message(&mut self, chat_id: i64, mut entry: CachedMessage) {
+    pub fn upsert_message(&mut self, chat_id: i64, entry: CachedMessage) {
+        self.upsert_message_outcome(chat_id, entry);
+    }
+
+    fn upsert_message_outcome(
+        &mut self,
+        chat_id: i64,
+        mut entry: CachedMessage,
+    ) -> MessageUpsertOutcome {
         if entry.msg.id != 0
             && self
                 .deleted_tombstones
                 .get(&chat_id)
                 .is_some_and(|set| set.contains(&entry.msg.id))
         {
-            return;
+            return MessageUpsertOutcome::IgnoredTombstone;
         }
         let list = self.messages.entry(chat_id).or_default();
         if entry.msg.id != 0 {
@@ -621,7 +643,7 @@ impl ClientCache {
                 list[pos] = merged;
                 sort_messages(list);
                 trim_confirmed(list, self.message_limit);
-                return;
+                return MessageUpsertOutcome::UpdatedExisting;
             }
         }
         if let Some(cid) = entry.msg.cid {
@@ -643,12 +665,13 @@ impl ClientCache {
                 list[pos] = entry;
                 sort_messages(list);
                 trim_confirmed(list, self.message_limit);
-                return;
+                return MessageUpsertOutcome::ReconciledPending;
             }
         }
         list.push(entry);
         sort_messages(list);
         trim_confirmed(list, self.message_limit);
+        MessageUpsertOutcome::Inserted
     }
 
     fn reconcile_sent_message(
@@ -657,7 +680,7 @@ impl ClientCache {
         target_chat_id: i64,
         cid: i64,
         mut confirmed: Message,
-    ) {
+    ) -> MessageUpsertOutcome {
         if confirmed.cid.is_none() {
             confirmed.cid = Some(cid);
         }
@@ -670,7 +693,7 @@ impl ClientCache {
             if let Some(origin_list) = self.messages.get_mut(&origin_chat_id) {
                 origin_list.retain(|m| m.msg.cid != Some(cid));
             }
-            return;
+            return MessageUpsertOutcome::IgnoredTombstone;
         }
         let mut carried_entry = if origin_chat_id != target_chat_id {
             self.messages.get_mut(&origin_chat_id).and_then(|origin_list| {
@@ -683,24 +706,33 @@ impl ClientCache {
             None
         };
         let list = self.messages.entry(target_chat_id).or_default();
-        if let Some(pos) = list
+        let outcome = if let Some(pos) = list
             .iter()
             .position(|m| (confirmed.id != 0 && m.msg.id == confirmed.id) || m.msg.cid == Some(cid))
         {
             let existing = list[pos].clone();
+            let is_pending = existing.msg.id == 0;
             let base = if let Some(carried) = carried_entry.take() {
                 merge_cached_message(&carried, existing)
             } else {
                 existing
             };
             list[pos] = merge_cached_message(&base, CachedMessage::sent(confirmed));
+            if is_pending {
+                MessageUpsertOutcome::ReconciledPending
+            } else {
+                MessageUpsertOutcome::UpdatedExisting
+            }
         } else if let Some(carried) = carried_entry {
             list.push(merge_cached_message(&carried, CachedMessage::sent(confirmed)));
+            MessageUpsertOutcome::ReconciledPending
         } else {
             list.push(CachedMessage::sent(confirmed));
-        }
+            MessageUpsertOutcome::Inserted
+        };
         sort_messages(list);
         trim_confirmed(list, self.message_limit);
+        outcome
     }
 
     fn remove_messages(&mut self, chat_id: i64, ids: &[i64]) {
@@ -1115,4 +1147,84 @@ fn bounded_history_preserves_pending_and_newest_confirmations() {
     assert_eq!(rows[0].msg.id, 0);
     assert_eq!(rows[1].msg.id, 9872);
     assert_eq!(rows.last().unwrap().msg.id, 9999);
+}
+
+#[test]
+fn c01_unread_distinguishes_insert_dup_edit_self_and_clamps_read_mark() {
+    let mut cache = ClientCache {
+        my_id: 10,
+        ..Default::default()
+    };
+    let chat = Chat {
+        id: 77,
+        chat_type: "DIALOG".to_owned(),
+        new_messages: 0,
+        ..Default::default()
+    };
+    cache.upsert_chat(chat);
+
+    let incoming = |id: i64, sender: i64, text: &str, status: Option<&str>, unread: Option<i32>| {
+        NotifMessage {
+            chat_id: 77,
+            message: Message {
+                id,
+                time: 1_000 + id,
+                sender,
+                text: text.to_owned(),
+                status: status.map(ToOwned::to_owned),
+                ..Default::default()
+            },
+            unread,
+            ..Default::default()
+        }
+    };
+
+    // New incoming message without explicit unread -> +1
+    cache.apply_incoming_message(&incoming(42, 20, "hello", None, None));
+    assert_eq!(cache.chats[&77].new_messages, 1);
+
+    // Duplicate delivery of #42 without explicit unread -> stays 1
+    cache.apply_incoming_message(&incoming(42, 20, "hello", None, None));
+    assert_eq!(cache.chats[&77].new_messages, 1);
+    assert_eq!(cache.messages[&77].len(), 1);
+
+    // Edit of existing #42 without explicit unread -> stays 1
+    cache.apply_incoming_message(&incoming(42, 20, "hello edited", Some("EDITED"), None));
+    assert_eq!(cache.chats[&77].new_messages, 1);
+    assert_eq!(cache.messages[&77][0].msg.text, "hello edited");
+
+    // Edit of unknown message (evicted from window) without explicit unread -> stays 1
+    cache.apply_incoming_message(&incoming(5, 20, "old edited", Some("EDITED"), None));
+    assert_eq!(cache.chats[&77].new_messages, 1);
+
+    // Own outgoing notification without explicit unread -> stays 1
+    cache.apply_incoming_message(&incoming(43, 10, "my reply", None, None));
+    assert_eq!(cache.chats[&77].new_messages, 1);
+
+    // Explicit absolute unread count overrides (even on duplicate)
+    cache.apply_incoming_message(&incoming(42, 20, "hello edited", Some("EDITED"), Some(3)));
+    assert_eq!(cache.chats[&77].new_messages, 3);
+
+    // Repeated / negative read marks never go below 0
+    cache.apply_chat_marked_read(77, 1_050, 0);
+    assert_eq!(cache.chats[&77].new_messages, 0);
+    cache.apply_chat_marked_read(77, 1_050, -2);
+    assert_eq!(cache.chats[&77].new_messages, 0);
+    cache.apply_read_mark(&NotifMark {
+        chat_id: 77,
+        user_id: 10,
+        mark: 1_050,
+        unread: -5,
+        ..Default::default()
+    });
+    assert_eq!(cache.chats[&77].new_messages, 0);
+
+    // Fresh snapshot with authoritative unread matches
+    cache.upsert_chat(Chat {
+        id: 77,
+        chat_type: "DIALOG".to_owned(),
+        new_messages: 2,
+        ..Default::default()
+    });
+    assert_eq!(cache.chats[&77].new_messages, 2);
 }
