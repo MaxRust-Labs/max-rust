@@ -2778,3 +2778,100 @@ async fn m05_silent_and_scheduled_ack_loss_do_not_duplicate_or_pollute_history()
 
     client.shutdown().await;
 }
+
+#[tokio::test]
+async fn m06_optimistic_message_preserves_elements_and_attaches_before_ack() {
+    use max_proto::payload::{MessageElement, OutgoingAttach};
+
+    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+    let seen_tx = Arc::new(tokio::sync::Mutex::new(Some(seen_tx)));
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+
+    let stx = Arc::clone(&seen_tx);
+    let rrx = Arc::clone(&release_rx);
+    let connector = MockConnector::new(move |_idx, stream| {
+        let stx = Arc::clone(&stx);
+        let rrx = Arc::clone(&rrx);
+        async move {
+            let (mut r, mut w) = split_server(stream);
+            perform_mock_handshake(&mut r, &mut w).await;
+
+            while let Ok(pkt) = r.recv_packet().await {
+                if pkt.opcode_enum() == Opcode::MsgSend {
+                    let req: MsgSendRequest = pkt.decode_msgpack().unwrap();
+                    if let Some(tx) = stx.lock().await.take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = rrx.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                    let resp = MsgSendResponse {
+                        chat_id: 0,
+                        message: Some(Message {
+                            id: 909,
+                            time: 1_710_000_009_000,
+                            sender: 10,
+                            cid: Some(req.message.cid),
+                            text: "bold photo".to_owned(),
+                            elements: req.message.elements.clone(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    };
+                    w.send_packet(
+                        &Packet::from_msgpack(
+                            PacketCmd::ResponseOk,
+                            pkt.seq,
+                            Opcode::MsgSend,
+                            &resp,
+                        )
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+        }
+    });
+
+    let client = MaxClient::builder()
+        .store(logged_in_store())
+        .connector(connector)
+        .connect()
+        .await
+        .unwrap();
+
+    let send_client = client.clone();
+    let send_task = tokio::spawn(async move {
+        send_client
+            .messages()
+            .send(
+                SendMessageBuilder::new(0)
+                    .cid(5555)
+                    .text("bold photo")
+                    .elements(vec![MessageElement {
+                        element_type: "STRONG".to_owned(),
+                        from: 0,
+                        length: 4,
+                        ..Default::default()
+                    }])
+                    .attach(OutgoingAttach::photo("tok_1".to_owned())),
+            )
+            .await
+    });
+
+    seen_rx.await.unwrap();
+    {
+        let cache = client.cache().read().unwrap();
+        let pending = cache.find_message_by_cid(0, 5555).unwrap();
+        assert_eq!(pending.msg.elements.len(), 1);
+        assert_eq!(pending.msg.elements[0].element_type, "STRONG");
+        assert_eq!(pending.msg.attaches.len(), 1);
+        assert_eq!(pending.msg.attaches[0].attach_type, "PHOTO");
+    }
+
+    release_tx.send(()).unwrap();
+    send_task.await.unwrap().unwrap();
+    client.shutdown().await;
+}

@@ -187,6 +187,12 @@ impl<'a> MessagesApi<'a> {
             )
         };
 
+        let local_elements = builder.elements.clone();
+        let local_attaches: Vec<max_proto::payload::MessageAttach> = builder
+            .attaches
+            .iter()
+            .filter_map(|v| rmpv::ext::from_value(v.clone()).ok())
+            .collect();
         if !builder.elements.is_empty() {
             req = req.with_elements(builder.elements);
         }
@@ -235,9 +241,9 @@ impl<'a> MessagesApi<'a> {
                 text: local_text,
                 msg_type: Some("USER".to_owned()),
                 status: None,
-                attaches: Vec::new(),
+                attaches: local_attaches,
                 link,
-                elements: Vec::new(),
+                elements: local_elements,
                 options: None,
                 reaction_info: None,
                 delayed_attributes: None,
