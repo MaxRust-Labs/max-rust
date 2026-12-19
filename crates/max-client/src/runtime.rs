@@ -1514,29 +1514,29 @@ pub(crate) async fn flush_due_outbox(sqlite: SqliteStore, shared: Arc<SharedStat
                 }
             }
         }
-        if confirmed_existing.is_none() && item.status == OutboxStatus::Uncertain {
-            if client
+        if confirmed_existing.is_none()
+            && item.status == OutboxStatus::Uncertain
+            && client
                 .messages()
                 .history(item.chat_id, now_ms.saturating_add(60_000), 30, 0)
                 .await
                 .is_ok()
-            {
-                confirmed_existing = {
-                    let cache = shared.cache.read().unwrap();
-                    cache
-                        .find_message_by_cid(item.chat_id, item.cid)
-                        .filter(|cm| cm.msg.id != 0)
-                        .map(|cm| cm.msg.clone())
-                };
-                if confirmed_existing.is_none() {
-                    match sqlite.find_message_by_cid(item.chat_id, item.cid).await {
-                        Ok(Some(cm)) if cm.msg.id != 0 => {
-                            confirmed_existing = Some(cm.msg);
-                        }
-                        Ok(_) => {}
-                        Err(err) => {
-                            report_storage_error::<()>(&shared, "find_message_by_cid", Err(err));
-                        }
+        {
+            confirmed_existing = {
+                let cache = shared.cache.read().unwrap();
+                cache
+                    .find_message_by_cid(item.chat_id, item.cid)
+                    .filter(|cm| cm.msg.id != 0)
+                    .map(|cm| cm.msg.clone())
+            };
+            if confirmed_existing.is_none() {
+                match sqlite.find_message_by_cid(item.chat_id, item.cid).await {
+                    Ok(Some(cm)) if cm.msg.id != 0 => {
+                        confirmed_existing = Some(cm.msg);
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        report_storage_error::<()>(&shared, "find_message_by_cid", Err(err));
                     }
                 }
             }

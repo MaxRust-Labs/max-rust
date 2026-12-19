@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "description": "Trusted risk classification rules evaluated strictly from the base branch (main). PR labels are ignored.",
+  "critical_path_prefixes": [
+    ".github/",
+    "agent_docs/",
+    ".agents/",
+    "scripts/",
+    ".githooks/",
+    "crates/max-proto/",
+    "crates/max-integrity/",
+    "crates/max-client/src/store/",
+    "benches/",
+    "benchmarks/",
+    "docs/governance/",
+    "docs/plans/"
+  ],
+  "critical_exact_paths": [
+    "AGENTS.md",
+    "CLAUDE.md",
+    "Cargo.toml",
+    "Cargo.lock",
+    "crates/max-client/Cargo.toml",
+    "crates/max-core/Cargo.toml",
+    "crates/max-proto/Cargo.toml",
+    "crates/max-integrity/Cargo.toml",
+    "crates/max-transport-native/Cargo.toml",
+    "crates/max-client/src/lib.rs",
+    "crates/max-client/src/config.rs",
+    "crates/max-client/src/error.rs"
+  ],
+  "critical_path_substrings": [
+    "migrations",
+    "threshold",
+    "baseline"
+  ],
+  "critical_added_line_patterns": [
+    {
+      "name": "ignored_test",
+      "regex": "^\\s*#\\[ignore(\\b|\\()"
+    },
+    {
+      "name": "lint_suppression",
+      "regex": "^\\s*#\\[(allow|expect)\\("
+    },
+    {
+      "name": "unsafe_block",
+      "regex": "\\bunsafe\\b"
+    },
+    {
+      "name": "unbounded_channel",
+      "regex": "unbounded_channel\\("
+    },
+    {
+      "name": "resource_profile_limit",
+      "regex": "Self::(Compact|Standard|Desktop)\\s*=>"
+    },
+    {
+      "name": "sqlite_schema_change",
+      "regex": "\\b(CREATE|ALTER|DROP)\\s+(VIRTUAL\\s+)?(TABLE|INDEX)\\b"
+    }
+  ],
+  "critical_removed_line_patterns": [
+    {
+      "name": "removed_resource_profile_limit",
+      "regex": "Self::(Compact|Standard|Desktop)\\s*=>"
+    },
+    {
+      "name": "removed_sqlite_schema",
+      "regex": "\\b(CREATE|ALTER|DROP)\\s+(VIRTUAL\\s+)?(TABLE|INDEX)\\b"
+    },
+    {
+      "name": "removed_public_item",
+      "regex": "^\\s*pub(\\([^)]*\\))?\\s+((async|const|unsafe|extern(\\s+\"[^\"]*\")?)\\s+)*(fn|struct|enum|trait|type|const|static|mod|use)\\b"
+    },
+    {
+      "name": "removed_public_field",
+      "regex": "^\\s*pub\\s+(r#)?[A-Za-z_][A-Za-z0-9_]*\\s*:"
+    }
+  ],
+  "detect_net_test_removal": true,
+  "fail_closed_on_error": true
+}

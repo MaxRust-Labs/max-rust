@@ -1,0 +1,33 @@
+name: Risk Gate Review Trigger
+
+# Read-only relay workflow for PR review events (including fork PRs).
+# On fork PRs, `pull_request_review` receives a read-only GITHUB_TOKEN and
+# cannot update commit statuses directly. This workflow emits only the PR
+# number as a non-executable artifact so the trusted `Risk Gate` workflow
+# (`workflow_run` on `main`) can reevaluate approval with a write-capable token.
+on:
+  pull_request_review:
+    types: [submitted, dismissed]
+
+permissions: {}
+
+jobs:
+  emit-review-event:
+    name: emit-review-event
+    if: github.event.pull_request.base.ref == 'main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write PR number metadata
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]
+          printf '{"pr_number": %s}\n' "$PR_NUMBER" > pr-review-event.json
+
+      - name: Upload review event artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-review-event
+          path: pr-review-event.json
+          retention-days: 1

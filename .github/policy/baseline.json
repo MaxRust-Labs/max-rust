@@ -1,0 +1,104 @@
+{
+  "schema_version": 1,
+  "generated_from_sha": "c0c2293c62aa1506ad3df3840e1a1cf53803c162",
+  "workspace_deps": {
+    "max-client": [
+      "max-core",
+      "max-integrity",
+      "max-proto",
+      "max-transport-native"
+    ],
+    "max-core": [
+      "max-integrity",
+      "max-proto"
+    ],
+    "max-integrity": [],
+    "max-proto": [],
+    "max-transport-native": [
+      "max-proto"
+    ]
+  },
+  "workspace_features": {
+    "max-client": [
+      "default",
+      "e2ee",
+      "full",
+      "json-store",
+      "media",
+      "media-encode",
+      "proxy",
+      "sqlite",
+      "webrtc"
+    ],
+    "max-core": [],
+    "max-integrity": [
+      "apk",
+      "default"
+    ],
+    "max-proto": [],
+    "max-transport-native": []
+  },
+  "prod_patterns": {
+    "crates/max-client/src/api/auth.rs": {
+      "unwrap": 3
+    },
+    "crates/max-client/src/api/calls.rs": {
+      "let_discard": 2,
+      "unwrap": 2
+    },
+    "crates/max-client/src/api/chats.rs": {
+      "unwrap": 7
+    },
+    "crates/max-client/src/api/contacts.rs": {
+      "unwrap": 6
+    },
+    "crates/max-client/src/api/folders.rs": {
+      "unwrap": 6
+    },
+    "crates/max-client/src/api/media.rs": {
+      "let_discard": 9
+    },
+    "crates/max-client/src/api/messages.rs": {
+      "let_discard": 2,
+      "unwrap": 14
+    },
+    "crates/max-client/src/api/mod.rs": {
+      "let_discard": 3,
+      "unwrap": 6
+    },
+    "crates/max-client/src/api/sessions.rs": {
+      "unwrap": 1
+    },
+    "crates/max-client/src/cache.rs": {
+      "unwrap": 1
+    },
+    "crates/max-client/src/e2ee.rs": {
+      "std_rwlock": 1,
+      "unwrap": 2
+    },
+    "crates/max-client/src/runtime.rs": {
+      "let_discard": 97,
+      "unwrap": 28
+    },
+    "crates/max-client/src/store/mod.rs": {
+      "let_discard": 1
+    },
+    "crates/max-client/src/store/sqlite.rs": {
+      "allow": 1,
+      "unwrap": 5
+    },
+    "crates/max-core/src/traits.rs": {
+      "std_mutex": 1,
+      "unwrap": 2
+    },
+    "crates/max-integrity/src/apk.rs": {
+      "unwrap": 4
+    },
+    "crates/max-proto/src/payload/types.rs": {
+      "let_discard": 3
+    },
+    "crates/max-transport-native/src/tls.rs": {
+      "allow": 1
+    }
+  }
+}

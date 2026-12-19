@@ -1,0 +1,14 @@
+#!/usr/bin/env sh
+# Optional local pre-push check. Server CI repeats all checks independently.
+set -eu
+
+PY=python3
+if ! command -v python3 >/dev/null 2>&1; then
+  PY=python
+fi
+
+echo "[pre-push] Running docs, boundaries, and rustfmt checks..."
+"$PY" scripts/check_docs.py
+"$PY" scripts/check_boundaries.py --mode local
+cargo fmt --all -- --check
+echo "[pre-push] OK"
