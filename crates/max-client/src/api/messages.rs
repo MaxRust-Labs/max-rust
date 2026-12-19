@@ -113,6 +113,11 @@ impl SendMessageBuilder {
         self
     }
 
+    /// Schedule a message for delayed delivery (`time_to_fire_ms`).
+    ///
+    /// Protocol note (`M05`): scheduled sends are not queued in the regular outbox and are not
+    /// retried blindly on ambiguous failures (`Timeout`/`Disconnected`). A standalone confirmed
+    /// cancel-scheduled-message command is not currently modeled in `max-proto`.
     pub fn schedule_at(self, time_to_fire_ms: i64, notify_sender: bool) -> Self {
         self.delayed(DelayedAttributes {
             time_to_fire: time_to_fire_ms,
@@ -182,6 +187,12 @@ impl<'a> MessagesApi<'a> {
             )
         };
 
+        let local_elements = builder.elements.clone();
+        let local_attaches: Vec<max_proto::payload::MessageAttach> = builder
+            .attaches
+            .iter()
+            .filter_map(|v| rmpv::ext::from_value(v.clone()).ok())
+            .collect();
         if !builder.elements.is_empty() {
             req = req.with_elements(builder.elements);
         }
@@ -200,16 +211,27 @@ impl<'a> MessagesApi<'a> {
         let mut outbox_row_id: Option<i64> = None;
 
         if !is_scheduled {
-            let link = reply_target.map(|target| MessageLink {
-                link_type: "REPLY".to_owned(),
-                chat_id: if builder.chat_id != 0 {
-                    Some(builder.chat_id)
-                } else {
-                    None
-                },
-                message_id: Some(target.id),
-                message: Some(Box::new(target)),
-            });
+            let link = if let Some((from_chat_id, msg_id)) = builder.forward {
+                Some(MessageLink {
+                    link_type: "FORWARD".to_owned(),
+                    chat_id: Some(from_chat_id),
+                    message_id: Some(msg_id),
+                    message: None,
+                })
+            } else if let Some(rid) = builder.reply_to {
+                Some(MessageLink {
+                    link_type: "REPLY".to_owned(),
+                    chat_id: if builder.chat_id != 0 {
+                        Some(builder.chat_id)
+                    } else {
+                        None
+                    },
+                    message_id: Some(rid),
+                    message: reply_target.map(Box::new),
+                })
+            } else {
+                None
+            };
             let local_msg = Message {
                 id: 0,
                 time: now_ms,
@@ -219,9 +241,9 @@ impl<'a> MessagesApi<'a> {
                 text: local_text,
                 msg_type: Some("USER".to_owned()),
                 status: None,
-                attaches: Vec::new(),
+                attaches: local_attaches,
                 link,
-                elements: Vec::new(),
+                elements: local_elements,
                 options: None,
                 reaction_info: None,
                 delayed_attributes: None,
@@ -772,6 +794,20 @@ impl<'a> MessagesApi<'a> {
             message_id,
             chat_id,
         };
-        self.client.raw_rpc(Opcode::TranscribeMedia, &req).await
+        let resp: TranscribeMediaResponse =
+            self.client.raw_rpc(Opcode::TranscribeMedia, &req).await?;
+        self.client
+            .shared
+            .cache
+            .write()
+            .map_err(|_| ClientError::Disconnected)?
+            .apply_transcription(
+                chat_id,
+                message_id,
+                media_id,
+                resp.transcription.clone(),
+                resp.transcription_status,
+            );
+        Ok(resp)
     }
 }

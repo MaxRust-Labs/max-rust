@@ -56,6 +56,12 @@ impl CachedMessage {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TranscriptionEntry {
+    pub text: Option<String>,
+    pub status: Option<i32>,
+}
+
 #[derive(Debug, Clone)]
 pub struct TypingEntry {
     pub user_id: i64,
@@ -101,6 +107,8 @@ pub struct ClientCache {
     pub typing: HashMap<i64, Vec<TypingEntry>>,
     #[serde(skip)]
     pub deleted_tombstones: HashMap<i64, HashSet<i64>>,
+    #[serde(skip)]
+    pub transcriptions: HashMap<(i64, i64, i64), TranscriptionEntry>,
     pub last_cid: i64,
 }
 
@@ -255,10 +263,25 @@ impl ClientCache {
     }
 
     pub fn apply_message_edited(&mut self, chat_id: i64, edited: Message) {
+        let edited_id = edited.id;
         self.upsert_message(chat_id, CachedMessage::sent(edited.clone()));
+        let canonical = self
+            .messages
+            .get(&chat_id)
+            .and_then(|list| list.iter().find(|m| m.msg.id == edited_id))
+            .map(|m| m.msg.clone());
         if let Some(chat) = self.chats.get_mut(&chat_id) {
-            if chat.last_message.as_ref().map(|m| m.id) == Some(edited.id) {
-                chat.last_message = Some(edited);
+            if chat.last_message.as_ref().map(|m| m.id) == Some(edited_id) {
+                let current_ut = chat
+                    .last_message
+                    .as_ref()
+                    .and_then(|m| m.update_time)
+                    .unwrap_or(0);
+                let next = canonical.unwrap_or(edited);
+                let next_ut = next.update_time.unwrap_or(0);
+                if !(current_ut > 0 && next_ut < current_ut) {
+                    chat.last_message = Some(next);
+                }
             }
         }
     }
@@ -455,6 +478,46 @@ impl ClientCache {
         self.my_name = notif.profile.contact.display_name();
         self.contacts
             .insert(notif.profile.contact.id, notif.profile.contact.clone());
+    }
+
+    /// Store a transcription result keyed strictly by `(chat_id, message_id, media_id)` (`V06`).
+    /// Never lets a late `Processing`, `MediaNotReady`, or `Failed` response overwrite a settled `Success`.
+    pub fn apply_transcription(
+        &mut self,
+        chat_id: i64,
+        message_id: i64,
+        media_id: i64,
+        text: Option<String>,
+        status: Option<i32>,
+    ) {
+        use max_proto::payload::TranscriptionStatus;
+        let key = (chat_id, message_id, media_id);
+        let incoming_status = status.and_then(TranscriptionStatus::from_i32);
+        if let Some(existing) = self.transcriptions.get(&key) {
+            let existing_is_success = existing
+                .status
+                .and_then(TranscriptionStatus::from_i32)
+                == Some(TranscriptionStatus::Success)
+                && existing.text.is_some();
+            if existing_is_success && incoming_status != Some(TranscriptionStatus::Success) {
+                return;
+            }
+            if existing_is_success && text.is_none() {
+                return;
+            }
+        }
+        self.transcriptions
+            .insert(key, TranscriptionEntry { text, status });
+    }
+
+    /// Retrieve the latest transcription entry for `(chat_id, message_id, media_id)`.
+    pub fn transcription(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        media_id: i64,
+    ) -> Option<&TranscriptionEntry> {
+        self.transcriptions.get(&(chat_id, message_id, media_id))
     }
 
     pub fn apply_notif_delete(&mut self, notif: &NotifMsgDelete) {
@@ -1132,6 +1195,9 @@ fn merge_cached_message(old: &CachedMessage, mut incoming: CachedMessage) -> Cac
     {
         incoming.msg.attaches = old.msg.attaches.clone();
     }
+    if incoming.msg.link.is_none() && old.msg.link.is_some() && !incoming.msg.is_removed() {
+        incoming.msg.link = old.msg.link.clone();
+    }
     incoming
 }
 
@@ -1506,4 +1572,163 @@ fn c06_folders_ignore_empty_same_sync_and_dedup_order() {
     });
     assert_eq!(cache.folders.len(), 2);
     assert_eq!(cache.folders_order, vec!["news", "work"]);
+}
+
+#[cfg(test)]
+mod semantic_tests {
+    use super::*;
+
+    #[test]
+    fn m01_reply_link_survives_deleted_or_missing_source_without_invented_text() {
+        let mut cache = ClientCache {
+            my_id: 10,
+            ..Default::default()
+        };
+        let reply = Message {
+            id: 500,
+            time: 2_000,
+            sender: 10,
+            text: "Replying to missing".to_owned(),
+            link: Some(MessageLink {
+                link_type: "REPLY".to_owned(),
+                chat_id: Some(77),
+                message_id: Some(42),
+                message: None,
+            }),
+            ..Default::default()
+        };
+        cache.upsert_message(77, CachedMessage::sent(reply));
+
+        // Subsequent update without link field must preserve the REPLY link and keep message: None.
+        cache.upsert_message(
+            77,
+            CachedMessage::sent(Message {
+                id: 500,
+                time: 2_000,
+                update_time: Some(2_010),
+                sender: 10,
+                text: "Replying to missing (edited)".to_owned(),
+                link: None,
+                ..Default::default()
+            }),
+        );
+        let stored = &cache.messages[&77][0].msg;
+        let link = stored.link.as_ref().unwrap();
+        assert_eq!(link.link_type, "REPLY");
+        assert_eq!(link.message_id, Some(42));
+        assert!(link.message.is_none());
+    }
+
+    #[test]
+    fn m03_out_of_order_edit_keeps_latest_message_and_preview() {
+        let mut cache = ClientCache {
+            my_id: 10,
+            ..Default::default()
+        };
+        let v0 = Message {
+            id: 50,
+            time: 1_000,
+            sender: 20,
+            text: "v0".to_owned(),
+            ..Default::default()
+        };
+        cache.upsert_chat(Chat {
+            id: 7,
+            chat_type: "DIALOG".to_owned(),
+            last_message: Some(v0.clone()),
+            last_event_time: 1_000,
+            ..Default::default()
+        });
+        cache.upsert_message(7, CachedMessage::sent(v0));
+
+        // Two forward edits
+        cache.apply_message_edited(
+            7,
+            Message {
+                id: 50,
+                time: 1_000,
+                update_time: Some(1_100),
+                sender: 20,
+                text: "v1".to_owned(),
+                status: Some("EDITED".to_owned()),
+                ..Default::default()
+            },
+        );
+        cache.apply_message_edited(
+            7,
+            Message {
+                id: 50,
+                time: 1_000,
+                update_time: Some(1_200),
+                sender: 20,
+                text: "v2".to_owned(),
+                status: Some("EDITED".to_owned()),
+                ..Default::default()
+            },
+        );
+        // Late stale edit (update_time 1_150 < 1_200)
+        cache.apply_message_edited(
+            7,
+            Message {
+                id: 50,
+                time: 1_000,
+                update_time: Some(1_150),
+                sender: 20,
+                text: "stale".to_owned(),
+                status: Some("EDITED".to_owned()),
+                ..Default::default()
+            },
+        );
+        // Late edit without update_time
+        cache.apply_message_edited(
+            7,
+            Message {
+                id: 50,
+                time: 1_000,
+                update_time: None,
+                sender: 20,
+                text: "stale-none".to_owned(),
+                status: Some("EDITED".to_owned()),
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(cache.messages[&7][0].msg.text, "v2");
+        assert_eq!(cache.messages[&7][0].msg.sender, 20);
+        assert_eq!(
+            cache.chats[&7].last_message.as_ref().map(|m| m.text.as_str()),
+            Some("v2")
+        );
+    }
+
+    #[test]
+    fn v06_transcription_isolates_ids_and_ignores_late_non_success() {
+        let mut cache = ClientCache::new();
+        // Processing -> Success -> late Processing/Failed -> keeps Success.
+        cache.apply_transcription(10, 100, 1, None, Some(0));
+        assert_eq!(cache.transcription(10, 100, 1).unwrap().status, Some(0));
+
+        cache.apply_transcription(10, 100, 1, Some("hello world".to_owned()), Some(1));
+        cache.apply_transcription(10, 100, 1, None, Some(0));
+        cache.apply_transcription(10, 100, 1, None, Some(2));
+        cache.apply_transcription(10, 100, 1, None, Some(3));
+        cache.apply_transcription(10, 100, 1, None, Some(1));
+        let settled = cache.transcription(10, 100, 1).unwrap();
+        assert_eq!(settled.status, Some(1));
+        assert_eq!(settled.text.as_deref(), Some("hello world"));
+
+        // Distinct message_id / media_id never cross-contaminate.
+        cache.apply_transcription(10, 101, 1, Some("other msg".to_owned()), Some(1));
+        cache.apply_transcription(10, 100, 2, None, Some(2));
+        assert_eq!(
+            cache.transcription(10, 100, 1).unwrap().text.as_deref(),
+            Some("hello world")
+        );
+        assert_eq!(
+            cache.transcription(10, 101, 1).unwrap().text.as_deref(),
+            Some("other msg")
+        );
+        assert_eq!(cache.transcription(10, 100, 2).unwrap().status, Some(2));
+        assert!(cache.transcription(10, 100, 2).unwrap().text.is_none());
+    }
 }

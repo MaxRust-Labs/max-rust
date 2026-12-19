@@ -1290,4 +1290,66 @@ mod tests {
             notif_delayed
         );
     }
+
+    #[test]
+    fn m04_elements_unicode_utf16_offsets_and_unknown_element_preserve_text() {
+        // Text mixes ASCII, emoji (surrogate pair = 2 UTF-16 units), ZWJ family, combining mark, link, mention.
+        let text = "😀 Привет 👨‍👩‍👧‍👦 e\u{0301} https://example.com @alice";
+        let emoji_len = "😀".encode_utf16().count() as i32;
+        let mention_start = text.find("@alice").unwrap();
+        let mention_utf16_from = text[..mention_start].encode_utf16().count() as i32;
+        let mention_utf16_len = "@alice".encode_utf16().count() as i32;
+        let link_start = text.find("https://example.com").unwrap();
+        let link_utf16_from = text[..link_start].encode_utf16().count() as i32;
+        let link_utf16_len = "https://example.com".encode_utf16().count() as i32;
+
+        let req = MsgSendRequest::text(10, None, 4242, text.to_owned(), None).with_elements(vec![
+            MessageElement {
+                element_type: "STRONG".to_owned(),
+                from: 0,
+                length: emoji_len,
+                ..Default::default()
+            },
+            MessageElement {
+                element_type: "LINK".to_owned(),
+                from: link_utf16_from,
+                length: link_utf16_len,
+                ..Default::default()
+            },
+            MessageElement {
+                element_type: "USER_MENTION".to_owned(),
+                from: mention_utf16_from,
+                length: mention_utf16_len,
+                entity_id: Some(777),
+                entity_name: Some("Alice".to_owned()),
+                ..Default::default()
+            },
+        ]);
+        let pkt = Packet::from_msgpack(PacketCmd::RequestOrNotif, 1, Opcode::MsgSend, &req).unwrap();
+        let decoded: MsgSendRequest = pkt.decode_msgpack().unwrap();
+        assert_eq!(decoded.message.text.as_deref(), Some(text));
+        assert_eq!(decoded.message.elements.len(), 3);
+        assert_eq!(decoded.message.elements[0].from, 0);
+        assert_eq!(decoded.message.elements[0].length, 2);
+        assert_eq!(decoded.message.elements[2].entity_id, Some(777));
+
+        // Incoming message with unknown element type and extra unknown field keeps all text.
+        let raw_msg = rmpv::Value::Map(vec![
+            (rmpv::Value::String("id".into()), rmpv::Value::Integer(88.into())),
+            (rmpv::Value::String("text".into()), rmpv::Value::String(text.into())),
+            (
+                rmpv::Value::String("elements".into()),
+                rmpv::Value::Array(vec![rmpv::Value::Map(vec![
+                    (rmpv::Value::String("type".into()), rmpv::Value::String("FUTURE_STYLE".into())),
+                    (rmpv::Value::String("from".into()), rmpv::Value::Integer(0.into())),
+                    (rmpv::Value::String("length".into()), rmpv::Value::Integer(2.into())),
+                    (rmpv::Value::String("extraFlag".into()), rmpv::Value::Boolean(true)),
+                ])]),
+            ),
+        ]);
+        let parsed: Message = rmpv::ext::from_value(raw_msg).unwrap();
+        assert_eq!(parsed.text, text);
+        assert_eq!(parsed.elements.len(), 1);
+        assert_eq!(parsed.elements[0].element_type, "FUTURE_STYLE");
+    }
 }

@@ -2562,3 +2562,916 @@ async fn c08_mark_read_persists_to_sqlite_and_flushes_on_shutdown() {
     assert_eq!(persisted.new_messages, 0);
     assert_eq!(persisted.participants.get(&10), Some(&1_710_000_005_000));
 }
+
+#[tokio::test]
+async fn m02_forward_between_chats_preserves_link_and_attachment_order() {
+    use max_proto::payload::{ChatHistoryResponse, MessageAttach, MessageLink};
+
+    let fwd_msg = Message {
+        id: 700,
+        time: 1_710_000_010_000,
+        sender: 10,
+        cid: Some(9001),
+        text: "fwd caption".to_owned(),
+        link: Some(MessageLink {
+            link_type: "FORWARD".to_owned(),
+            chat_id: Some(100),
+            message_id: Some(55),
+            message: Some(Box::new(Message {
+                id: 55,
+                sender: 20,
+                text: "orig".to_owned(),
+                attaches: vec![
+                    MessageAttach {
+                        attach_type: "PHOTO".to_owned(),
+                        ..Default::default()
+                    },
+                    MessageAttach {
+                        attach_type: "FILE".to_owned(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            })),
+        }),
+        ..Default::default()
+    };
+    let fwd_resp_msg = fwd_msg.clone();
+
+    let connector = MockConnector::new(move |_idx, stream| {
+        let fwd_resp_msg = fwd_resp_msg.clone();
+        async move {
+            let (mut r, mut w) = split_server(stream);
+            perform_mock_handshake(&mut r, &mut w).await;
+
+            while let Ok(pkt) = r.recv_packet().await {
+                match pkt.opcode_enum() {
+                    Opcode::MsgSend => {
+                        let req: MsgSendRequest = pkt.decode_msgpack().unwrap();
+                        assert_eq!(req.chat_id, Some(200));
+                        let link = req.message.link.as_ref().unwrap();
+                        assert_eq!(link.link_type, "FORWARD");
+                        assert_eq!(link.chat_id, Some(100));
+                        assert_eq!(link.message_id, 55);
+                        let resp = MsgSendResponse {
+                            chat_id: 200,
+                            message: Some(fwd_resp_msg.clone()),
+                            ..Default::default()
+                        };
+                        w.send_packet(
+                            &Packet::from_msgpack(
+                                PacketCmd::ResponseOk,
+                                pkt.seq,
+                                Opcode::MsgSend,
+                                &resp,
+                            )
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    Opcode::ChatHistory => {
+                        let resp = ChatHistoryResponse {
+                            messages: vec![fwd_resp_msg.clone()],
+                            ..Default::default()
+                        };
+                        w.send_packet(
+                            &Packet::from_msgpack(
+                                PacketCmd::ResponseOk,
+                                pkt.seq,
+                                Opcode::ChatHistory,
+                                &resp,
+                            )
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+
+    let client = MaxClient::builder()
+        .store(logged_in_store())
+        .connector(connector)
+        .connect()
+        .await
+        .unwrap();
+
+    client
+        .messages()
+        .send(
+            SendMessageBuilder::new(200)
+                .cid(9001)
+                .forward(100, 55)
+                .text("fwd caption"),
+        )
+        .await
+        .unwrap();
+
+    let hist = client
+        .messages()
+        .history(200, 1_710_000_020_000, 10, 0)
+        .await
+        .unwrap();
+    let link = hist.messages[0].link.as_ref().unwrap();
+    assert_eq!(link.link_type, "FORWARD");
+    assert_eq!(link.chat_id, Some(100));
+    assert_eq!(link.message_id, Some(55));
+    let kinds: Vec<&str> = link
+        .message
+        .as_ref()
+        .unwrap()
+        .attaches
+        .iter()
+        .map(|a| a.attach_type.as_str())
+        .collect();
+    assert_eq!(kinds, vec!["PHOTO", "FILE"]);
+
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn m05_silent_and_scheduled_ack_loss_do_not_duplicate_or_pollute_history() {
+    let send_count = Arc::new(AtomicUsize::new(0));
+    let sc = Arc::clone(&send_count);
+
+    let connector = MockConnector::new(move |_idx, stream| {
+        let sc = Arc::clone(&sc);
+        async move {
+            let (mut r, mut w) = split_server(stream);
+            perform_mock_handshake(&mut r, &mut w).await;
+
+            while let Ok(pkt) = r.recv_packet().await {
+                if pkt.opcode_enum() == Opcode::MsgSend {
+                    let req: MsgSendRequest = pkt.decode_msgpack().unwrap();
+                    let n = sc.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        // Silent message succeeds.
+                        assert_eq!(req.silent, Some(true));
+                        assert_eq!(req.notify, Some(false));
+                        let resp = MsgSendResponse {
+                            chat_id: 0,
+                            message: Some(Message {
+                                id: 801,
+                                time: 1_710_000_001_000,
+                                sender: 10,
+                                cid: Some(req.message.cid),
+                                text: "shh".to_owned(),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        };
+                        w.send_packet(
+                            &Packet::from_msgpack(
+                                PacketCmd::ResponseOk,
+                                pkt.seq,
+                                Opcode::MsgSend,
+                                &resp,
+                            )
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    } else {
+                        // Scheduled message loses ACK (client times out) -> must NOT retry blindly.
+                        assert_eq!(
+                            req.message.delayed_attributes.map(|d| d.time_to_fire),
+                            Some(1_900_000_000_000)
+                        );
+                    }
+                }
+            }
+        }
+    });
+
+    let client = MaxClient::builder()
+        .store(logged_in_store())
+        .connector(connector)
+        .request_timeout(Duration::from_millis(200))
+        .connect()
+        .await
+        .unwrap();
+
+    client
+        .messages()
+        .send(SendMessageBuilder::new(0).text("shh").silent(true))
+        .await
+        .unwrap();
+
+    let sched_err = client
+        .messages()
+        .send(
+            SendMessageBuilder::new(0)
+                .text("later")
+                .schedule_at(1_900_000_000_000, true),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(sched_err, ClientError::Timeout { .. }));
+    assert_eq!(send_count.load(Ordering::SeqCst), 2);
+    // Scheduled message must NOT appear in cached chat history.
+    let cached = client.cache().read().unwrap().messages.get(&0).cloned().unwrap_or_default();
+    assert!(!cached.iter().any(|m| m.msg.text == "later"));
+
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn m06_optimistic_message_preserves_elements_and_attaches_before_ack() {
+    use max_proto::payload::{MessageElement, OutgoingAttach};
+
+    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+    let seen_tx = Arc::new(tokio::sync::Mutex::new(Some(seen_tx)));
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+
+    let stx = Arc::clone(&seen_tx);
+    let rrx = Arc::clone(&release_rx);
+    let connector = MockConnector::new(move |_idx, stream| {
+        let stx = Arc::clone(&stx);
+        let rrx = Arc::clone(&rrx);
+        async move {
+            let (mut r, mut w) = split_server(stream);
+            perform_mock_handshake(&mut r, &mut w).await;
+
+            while let Ok(pkt) = r.recv_packet().await {
+                if pkt.opcode_enum() == Opcode::MsgSend {
+                    let req: MsgSendRequest = pkt.decode_msgpack().unwrap();
+                    if let Some(tx) = stx.lock().await.take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = rrx.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                    let resp = MsgSendResponse {
+                        chat_id: 0,
+                        message: Some(Message {
+                            id: 909,
+                            time: 1_710_000_009_000,
+                            sender: 10,
+                            cid: Some(req.message.cid),
+                            text: "bold photo".to_owned(),
+                            elements: req.message.elements.clone(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    };
+                    w.send_packet(
+                        &Packet::from_msgpack(
+                            PacketCmd::ResponseOk,
+                            pkt.seq,
+                            Opcode::MsgSend,
+                            &resp,
+                        )
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+        }
+    });
+
+    let client = MaxClient::builder()
+        .store(logged_in_store())
+        .connector(connector)
+        .connect()
+        .await
+        .unwrap();
+
+    let send_client = client.clone();
+    let send_task = tokio::spawn(async move {
+        send_client
+            .messages()
+            .send(
+                SendMessageBuilder::new(0)
+                    .cid(5555)
+                    .text("bold photo")
+                    .elements(vec![MessageElement {
+                        element_type: "STRONG".to_owned(),
+                        from: 0,
+                        length: 4,
+                        ..Default::default()
+                    }])
+                    .attach(OutgoingAttach::photo("tok_1".to_owned())),
+            )
+            .await
+    });
+
+    seen_rx.await.unwrap();
+    {
+        let cache = client.cache().read().unwrap();
+        let pending = cache.find_message_by_cid(0, 5555).unwrap();
+        assert_eq!(pending.msg.elements.len(), 1);
+        assert_eq!(pending.msg.elements[0].element_type, "STRONG");
+        assert_eq!(pending.msg.attaches.len(), 1);
+        assert_eq!(pending.msg.attaches[0].attach_type, "PHOTO");
+    }
+
+    release_tx.send(()).unwrap();
+    send_task.await.unwrap().unwrap();
+    client.shutdown().await;
+}
+
+#[cfg(feature = "media")]
+#[tokio::test]
+async fn f02_upload_and_send_photo_atomicity_and_caption() {
+    use max_proto::payload::{ChatHistoryResponse, MessageAttach, PhotoUploadResponse};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let http_server = tokio::spawn(async move {
+        // Request 0: HTTP 500 error; Request 1: valid JSON missing token; Request 2: valid token
+        let responses = [
+            ("500 Internal Server Error", "boom"),
+            ("200 OK", r#"{"photos":{}}"#),
+            ("200 OK", r#"{"token":"photo_tok_f02"}"#),
+        ];
+        for (status, body) in responses {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(reply.as_bytes()).await;
+        }
+    });
+
+    let msg_send_calls = Arc::new(AtomicUsize::new(0));
+    let msc = Arc::clone(&msg_send_calls);
+    let upload_url = format!("http://{addr}/upload");
+    let connector = MockConnector::new(move |_idx, stream| {
+        let msc = Arc::clone(&msc);
+        let upload_url = upload_url.clone();
+        async move {
+            let (mut r, mut w) = split_server(stream);
+            perform_mock_handshake(&mut r, &mut w).await;
+            while let Ok(pkt) = r.recv_packet().await {
+                match pkt.opcode_enum() {
+                    Opcode::PhotoUpload => {
+                        let resp = PhotoUploadResponse {
+                            url: upload_url.clone(),
+                        };
+                        w.send_packet(
+                            &Packet::from_msgpack(
+                                PacketCmd::ResponseOk,
+                                pkt.seq,
+                                Opcode::PhotoUpload,
+                                &resp,
+                            )
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    Opcode::MsgSend => {
+                        msc.fetch_add(1, Ordering::SeqCst);
+                        let req: MsgSendRequest = pkt.decode_msgpack().unwrap();
+                        assert_eq!(req.message.text.as_deref(), Some("Sunset"));
+                        let resp = MsgSendResponse {
+                            chat_id: 0,
+                            message: Some(Message {
+                                id: 321,
+                                time: 1_710_000_030_000,
+                                sender: 10,
+                                cid: Some(req.message.cid),
+                                text: "Sunset".to_owned(),
+                                attaches: vec![MessageAttach {
+                                    attach_type: "PHOTO".to_owned(),
+                                    ..Default::default()
+                                }],
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        };
+                        w.send_packet(
+                            &Packet::from_msgpack(
+                                PacketCmd::ResponseOk,
+                                pkt.seq,
+                                Opcode::MsgSend,
+                                &resp,
+                            )
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    Opcode::ChatHistory => {
+                        let resp = ChatHistoryResponse {
+                            messages: vec![Message {
+                                id: 321,
+                                time: 1_710_000_030_000,
+                                sender: 10,
+                                text: "Sunset".to_owned(),
+                                attaches: vec![MessageAttach {
+                                    attach_type: "PHOTO".to_owned(),
+                                    ..Default::default()
+                                }],
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        };
+                        w.send_packet(
+                            &Packet::from_msgpack(
+                                PacketCmd::ResponseOk,
+                                pkt.seq,
+                                Opcode::ChatHistory,
+                                &resp,
+                            )
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+
+    let client = MaxClient::builder()
+        .store(logged_in_store())
+        .connector(connector)
+        .connect()
+        .await
+        .unwrap();
+
+    // Empty bytes rejected before RPC/HTTP
+    assert!(client
+        .media()
+        .upload_and_send_photo(0, "p.jpg", Vec::new(), Some("empty".to_owned()))
+        .await
+        .is_err());
+    // HTTP 500 -> no MSG_SEND
+    assert!(client
+        .media()
+        .upload_and_send_photo(0, "p.jpg", vec![1, 2, 3], Some("fail".to_owned()))
+        .await
+        .is_err());
+    // Missing token -> no MSG_SEND
+    assert!(client
+        .media()
+        .upload_and_send_photo(0, "p.jpg", vec![1, 2, 3], Some("notok".to_owned()))
+        .await
+        .is_err());
+    assert_eq!(msg_send_calls.load(Ordering::SeqCst), 0);
+    assert!(!client.cache().read().unwrap().messages.contains_key(&0));
+
+    // Valid upload + caption succeeds and matches reloaded history
+    client
+        .media()
+        .upload_and_send_photo(0, "p.jpg", vec![1, 2, 3, 4], Some("Sunset".to_owned()))
+        .await
+        .unwrap();
+    assert_eq!(msg_send_calls.load(Ordering::SeqCst), 1);
+
+    let hist = client
+        .messages()
+        .history(0, 1_710_000_040_000, 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(hist.messages[0].id, 321);
+    assert_eq!(hist.messages[0].text, "Sunset");
+    assert_eq!(hist.messages[0].attaches[0].attach_type, "PHOTO");
+
+    http_server.await.unwrap();
+    client.shutdown().await;
+}
+
+#[cfg(feature = "media")]
+#[tokio::test]
+async fn f03_download_video_refreshes_expired_url_at_most_once() {
+    use max_client::TransferLimits;
+    use max_proto::payload::VideoPlayResponse;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let http_server = tokio::spawn(async move {
+        // 1st run: 403 expired -> 200 fresh; 2nd run: 403 -> 403 (must stop!)
+        let responses = [
+            ("403 Forbidden", "expired"),
+            ("200 OK", "video-bytes"),
+            ("403 Forbidden", "expired"),
+            ("403 Forbidden", "still-expired"),
+        ];
+        for (status, body) in responses {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(reply.as_bytes()).await;
+        }
+    });
+
+    let play_calls = Arc::new(AtomicUsize::new(0));
+    let pc = Arc::clone(&play_calls);
+    let url = format!("http://{addr}/v.mp4");
+    let connector = MockConnector::new(move |_idx, stream| {
+        let pc = Arc::clone(&pc);
+        let url = url.clone();
+        async move {
+            let (mut r, mut w) = split_server(stream);
+            perform_mock_handshake(&mut r, &mut w).await;
+            while let Ok(pkt) = r.recv_packet().await {
+                if pkt.opcode_enum() == Opcode::VideoPlay {
+                    pc.fetch_add(1, Ordering::SeqCst);
+                    let mut urls = std::collections::BTreeMap::new();
+                    urls.insert("MP4_720".to_owned(), url.clone());
+                    let resp = VideoPlayResponse {
+                        urls,
+                        live: false,
+                        start_time: 0,
+                        failover_hosts: Vec::new(),
+                    };
+                    w.send_packet(
+                        &Packet::from_msgpack(
+                            PacketCmd::ResponseOk,
+                            pkt.seq,
+                            Opcode::VideoPlay,
+                            &resp,
+                        )
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+        }
+    });
+
+    let client = MaxClient::builder()
+        .store(logged_in_store())
+        .connector(connector)
+        .connect()
+        .await
+        .unwrap();
+
+    let target = max_client::VideoDownloadTarget {
+        video_id: 1,
+        preferred_quality: Some("MP4_720".to_owned()),
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    let (quality, n) = client
+        .media()
+        .download_video_to_writer(target.clone(), &mut out, TransferLimits::default())
+        .await
+        .unwrap();
+    assert_eq!(quality, "MP4_720");
+    assert_eq!(n, b"video-bytes".len() as u64);
+    assert_eq!(out, b"video-bytes");
+    assert_eq!(play_calls.load(Ordering::SeqCst), 2);
+
+    // Persistent 403 stops after exactly 1 refresh (total 4 VideoPlay calls across both tests).
+    let mut out2 = Vec::new();
+    assert!(client
+        .media()
+        .download_video_to_writer(target, &mut out2, TransferLimits::default())
+        .await
+        .is_err());
+    assert_eq!(play_calls.load(Ordering::SeqCst), 4);
+
+    http_server.await.unwrap();
+    client.shutdown().await;
+}
+
+#[cfg(feature = "media")]
+#[tokio::test]
+async fn f04_download_cancel_at_10_50_90_percent_and_monotonic_progress() {
+    use max_client::{TransferLimits, TransferProgress};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let chunk_size = 16 * 1024usize;
+    let total_chunks = 20usize; // 320 KiB
+    let total_size = chunk_size * total_chunks;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        for _ in 0..3 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {total_size}\r\nConnection: close\r\n\r\n"
+            );
+            if sock.write_all(header.as_bytes()).await.is_err() {
+                continue;
+            }
+            let payload = vec![0x5Au8; chunk_size];
+            for _ in 0..total_chunks {
+                if sock.write_all(&payload).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    });
+
+    let connector = MockConnector::new(|_idx, stream| async move {
+        let (mut r, mut w) = split_server(stream);
+        perform_mock_handshake(&mut r, &mut w).await;
+        while r.recv_packet().await.is_ok() {}
+    });
+
+    let client = MaxClient::builder()
+        .store(logged_in_store())
+        .connector(connector)
+        .connect()
+        .await
+        .unwrap();
+
+    let url = format!("http://{addr}/stream.bin");
+    for pct in [10u64, 50u64, 90u64] {
+        let threshold = (total_size as u64 * pct) / 100;
+        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+        let mut progress_log: Vec<u64> = Vec::new();
+        let mut on_progress = |p: TransferProgress| {
+            progress_log.push(p.transferred);
+            if p.transferred >= threshold {
+                let _ = cancel_tx.send(true);
+            }
+        };
+        let mut sink = tokio::io::sink();
+        let err = client
+            .media()
+            .download_url_to_writer_with_controls(
+                &url,
+                &mut sink,
+                TransferLimits::default(),
+                Some(&mut cancel_rx),
+                Some(&mut on_progress),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "got {err:?}");
+        assert!(!progress_log.is_empty());
+        assert!(progress_log.windows(2).all(|w| w[0] <= w[1]));
+        assert!(*progress_log.last().unwrap() < total_size as u64);
+    }
+
+    assert!(!client.cache().read().unwrap().messages.contains_key(&0));
+    server.await.unwrap();
+    client.shutdown().await;
+}
+
+#[cfg(feature = "media")]
+#[tokio::test]
+async fn f05_album_partial_failure_resumes_without_reupload_or_duplicates() {
+    use max_client::{AlbumDraft, AlbumPhotoItem};
+    use max_proto::payload::PhotoUploadResponse;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let http_server = tokio::spawn(async move {
+        // Attempt 1: item 0 OK, item 1 HTTP 500; Attempt 2 (retry): item 1 OK (item 0 NOT re-uploaded!)
+        let responses = [
+            ("200 OK", r#"{"token":"tok_a"}"#),
+            ("500 Internal Server Error", "transient"),
+            ("200 OK", r#"{"token":"tok_b"}"#),
+        ];
+        for (status, body) in responses {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(reply.as_bytes()).await;
+        }
+    });
+
+    let upload_url = format!("http://{addr}/upload");
+    let send_calls = Arc::new(AtomicUsize::new(0));
+    let sc = Arc::clone(&send_calls);
+    let connector = MockConnector::new(move |_idx, stream| {
+        let upload_url = upload_url.clone();
+        let sc = Arc::clone(&sc);
+        async move {
+            let (mut r, mut w) = split_server(stream);
+            perform_mock_handshake(&mut r, &mut w).await;
+            while let Ok(pkt) = r.recv_packet().await {
+                match pkt.opcode_enum() {
+                    Opcode::PhotoUpload => {
+                        let resp = PhotoUploadResponse {
+                            url: upload_url.clone(),
+                        };
+                        w.send_packet(
+                            &Packet::from_msgpack(
+                                PacketCmd::ResponseOk,
+                                pkt.seq,
+                                Opcode::PhotoUpload,
+                                &resp,
+                            )
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    Opcode::MsgSend => {
+                        sc.fetch_add(1, Ordering::SeqCst);
+                        let req: MsgSendRequest = pkt.decode_msgpack().unwrap();
+                        assert_eq!(req.message.cid, 7777);
+                        assert_eq!(req.message.text.as_deref(), Some("Trip"));
+                        assert_eq!(req.message.attaches.len(), 2);
+                        let resp = MsgSendResponse {
+                            chat_id: 0,
+                            message: Some(Message {
+                                id: 601,
+                                time: 1_710_000_050_000,
+                                sender: 10,
+                                cid: Some(7777),
+                                text: "Trip".to_owned(),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        };
+                        w.send_packet(
+                            &Packet::from_msgpack(
+                                PacketCmd::ResponseOk,
+                                pkt.seq,
+                                Opcode::MsgSend,
+                                &resp,
+                            )
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+
+    let client = MaxClient::builder()
+        .store(logged_in_store())
+        .connector(connector)
+        .connect()
+        .await
+        .unwrap();
+
+    let mut draft = AlbumDraft {
+        cid: Some(7777),
+        items: vec![
+            AlbumPhotoItem {
+                filename: "a.jpg".to_owned(),
+                bytes: vec![1, 2],
+                uploaded_token: None,
+            },
+            AlbumPhotoItem {
+                filename: "b.jpg".to_owned(),
+                bytes: vec![3, 4],
+                uploaded_token: None,
+            },
+        ],
+    };
+
+    // First attempt fails on second item -> MSG_SEND NOT called, tok_a cached.
+    assert!(client
+        .media()
+        .upload_and_send_album(0, &mut draft, Some("Trip".to_owned()))
+        .await
+        .is_err());
+    assert_eq!(send_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(draft.items[0].uploaded_token.as_deref(), Some("tok_a"));
+    assert!(draft.items[1].uploaded_token.is_none());
+
+    // Retry uploads ONLY item 1 and publishes exactly once with preserved order & caption.
+    client
+        .media()
+        .upload_and_send_album(0, &mut draft, Some("Trip".to_owned()))
+        .await
+        .unwrap();
+    assert_eq!(send_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(draft.items[1].uploaded_token.as_deref(), Some("tok_b"));
+
+    http_server.await.unwrap();
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn v05_poll_vote_and_updates_handle_out_of_order_and_rejection() {
+    use max_proto::payload::{GetPollUpdatesResponse, PollQuery, SendVoteResponse};
+
+    let vote_calls = Arc::new(AtomicUsize::new(0));
+    let vc = Arc::clone(&vote_calls);
+    let connector = MockConnector::new(move |_idx, stream| {
+        let vc = Arc::clone(&vc);
+        async move {
+            let (mut r, mut w) = split_server(stream);
+            perform_mock_handshake(&mut r, &mut w).await;
+            while let Ok(pkt) = r.recv_packet().await {
+                match pkt.opcode_enum() {
+                    Opcode::GetPollUpdates => {
+                        let resp = GetPollUpdatesResponse {
+                            messages: vec![Message {
+                                id: 400,
+                                time: 1_000,
+                                update_time: Some(2_000),
+                                text: "votes=5".to_owned(),
+                                ..Default::default()
+                            }],
+                            polls: Vec::new(),
+                        };
+                        w.send_packet(
+                            &Packet::from_msgpack(
+                                PacketCmd::ResponseOk,
+                                pkt.seq,
+                                Opcode::GetPollUpdates,
+                                &resp,
+                            )
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    Opcode::SendVote => {
+                        let n = vc.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            // Stale vote response (update_time 1_500 < 2_000) must not roll back.
+                            let resp = SendVoteResponse {
+                                message: Some(Message {
+                                    id: 400,
+                                    time: 1_000,
+                                    update_time: Some(1_500),
+                                    text: "votes=3".to_owned(),
+                                    ..Default::default()
+                                }),
+                            };
+                            w.send_packet(
+                                &Packet::from_msgpack(
+                                    PacketCmd::ResponseOk,
+                                    pkt.seq,
+                                    Opcode::SendVote,
+                                    &resp,
+                                )
+                                .unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        } else {
+                            let err = TamError {
+                                error: "chat.denied".to_owned(),
+                                ..Default::default()
+                            };
+                            w.send_packet(
+                                &Packet::from_msgpack(
+                                    PacketCmd::ResponseErr,
+                                    pkt.seq,
+                                    Opcode::SendVote,
+                                    &err,
+                                )
+                                .unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+
+    let client = MaxClient::builder()
+        .store(logged_in_store())
+        .connector(connector)
+        .connect()
+        .await
+        .unwrap();
+
+    client
+        .polls()
+        .updates(
+            0,
+            vec![PollQuery {
+                message_id: 400,
+                poll_id: 1,
+            }],
+        )
+        .await
+        .unwrap();
+    // Stale vote response must NOT revert votes=5 to votes=3.
+    client.polls().vote(0, 1, 400, vec![2]).await.unwrap();
+    // Rejected retry surfaces error without altering cache.
+    assert!(client.polls().vote(0, 1, 400, vec![2]).await.is_err());
+
+    let msgs = client.cache().read().unwrap().messages[&0].clone();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].msg.text, "votes=5");
+
+    client.shutdown().await;
+}

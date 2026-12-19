@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.7.0
+
+- **V01 (voice validation):** Added and exported `validate_voice_input`, rejecting empty audio bytes, non-positive `duration_ms`, and invalid waveform lengths (`0` or `> 128`) before any RPC/HTTP upload inside `MediaApi::send_voice`.
+- **V02 & V03 (FFmpeg hardening):** Replaced colliding temp directory names with unique atomic+timestamp+PID `TempDirGuard` (`Drop` cleanup on all paths), switched temp I/O to `tokio::fs`, added `.kill_on_drop(true)` on every `ffmpeg` child process, rejected empty/corrupt inputs and zero-duration voice decodes without masking, and eliminated all `let _ =` discards in `media.rs`.
+- **V04 (stickers & Lottie):** Capped `.tgs` / Lottie JSON decompression and downloads at 4 MiB (preventing gzip-bomb OOM), validated JSON object root, and verified healthy stickers remain readable alongside missing/corrupt entries.
+- **V05 (polls):** Reconciled `PollsApi::vote` and `PollsApi::updates` messages through `ClientCache::upsert_message` with monotonic `update_time` ordering so out-of-order/repeated events never roll back poll state and server rejections preserve cached state.
+- **V06 (transcribe):** Added `TranscriptionEntry`, `ClientCache::apply_transcription`, and `ClientCache::transcription` keyed strictly by `(chat_id, message_id, media_id)` across both `MessagesApi::transcribe` and `NOTIF_TRANSCRIPTION`, preventing late `Processing`/`Failed`/`MediaNotReady` events from overwriting settled `Success` results or cross-contaminating IDs.
+- **V07 (matrix verification):** Verified full `media` / `media-encode` / non-SQLite / `sqlite,media,media-encode,proxy,e2ee` build and test matrix (no SQLite schema migration required).
+
+## 0.6.0
+
+- **F01 (`SDK-06`, streaming transfers):** Enabled `reqwest/stream` and `tokio/fs`; added `TransferLimits`, `TransferProgress`, `download_url_to_writer`, `download_url_to_writer_with_controls`, and `upload_{file,photo,video}_from_path` with bounded memory and explicit per-transfer size limits while preserving backward-compatible byte APIs.
+- **F02 (photo atomicity):** Rejected empty uploads before any RPC/HTTP call and verified HTTP 500 / missing-token failures never invoke `MSG_SEND` or pollute cache, while valid photo+caption uploads match reloaded history.
+- **F03 (video qualities & bounded refresh):** Added `select_video_url`, `VideoDownloadTarget`, and `MediaApi::download_video_to_writer` selecting preferred or fallback valid HTTP(S) qualities and refreshing expired URLs (`403`/`404`/`410`) at most once.
+- **F04 (`SDK-07`, cancellation & progress):** Verified cancellation at 10%, 50%, and 90% with strictly monotonic non-decreasing progress, immediate socket release, and zero phantom sends.
+- **F05 (resumable albums):** Added `AlbumDraft`, `AlbumPhotoItem`, and `MediaApi::upload_and_send_album` caching uploaded attachment tokens on partial failure so retries avoid re-uploads, preserve order/caption, and reuse a stable `cid`.
+- **F06 (pooled HTTP client & URL validation):** Shared a configured `reqwest::Client` (connect/read timeouts, limited redirects) on `SharedState` across `media` and `stickers`, and enforced `http://`/`https://` URL validation before requests.
+
+## 0.5.0
+
+- **M01 (reply_to):** Preserved optimistic `REPLY` `MessageLink` even when the source message is deleted or missing from cache (with `message: None`, never inventing text), and retained `link` across cache/SQLite merges.
+- **M02 (cross-chat forward):** Populated optimistic `FORWARD` `MessageLink` targeting the destination chat and verified attachment order/type preservation across history reloads.
+- **M03 (out-of-order edits & reactions):** Fixed `ClientCache::apply_message_edited` so stale out-of-order edits cannot roll back `chat.last_message` preview; verified edit history and reaction add/update/cancel persistence outside the cache window across SQLite disk reopen.
+- **M04 (elements & Unicode):** Documented UTF-16 code unit offsets on `MessageElement` and added round-trip/tolerance tests covering emoji surrogate pairs, ZWJ sequences, combining marks, links, mentions, and unknown element types without losing text.
+- **M05 (silent, schedule_at, ACK loss):** Verified silent send flags, scheduled ACK-loss non-duplication and non-pollution of chat history, and documented the unmodeled cancel-scheduled-message limitation.
+- **M06 (optimistic elements & attaches):** Preserved `elements` and best-effort parsed `attaches` on optimistic local messages prior to server ACK.
+
 ## 0.4.0
 
 - **C01 (unread counters):** Distinguished insert, duplicate, edit, pending reconciliation, and tombstone ignore inside `ClientCache::apply_incoming_message`; clamped read-mark and snapshot unread counts to `>= 0`.
