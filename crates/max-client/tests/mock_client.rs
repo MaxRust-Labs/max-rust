@@ -3361,3 +3361,117 @@ async fn f05_album_partial_failure_resumes_without_reupload_or_duplicates() {
     http_server.await.unwrap();
     client.shutdown().await;
 }
+
+#[tokio::test]
+async fn v05_poll_vote_and_updates_handle_out_of_order_and_rejection() {
+    use max_proto::payload::{GetPollUpdatesResponse, PollQuery, SendVoteResponse};
+
+    let vote_calls = Arc::new(AtomicUsize::new(0));
+    let vc = Arc::clone(&vote_calls);
+    let connector = MockConnector::new(move |_idx, stream| {
+        let vc = Arc::clone(&vc);
+        async move {
+            let (mut r, mut w) = split_server(stream);
+            perform_mock_handshake(&mut r, &mut w).await;
+            while let Ok(pkt) = r.recv_packet().await {
+                match pkt.opcode_enum() {
+                    Opcode::GetPollUpdates => {
+                        let resp = GetPollUpdatesResponse {
+                            messages: vec![Message {
+                                id: 400,
+                                time: 1_000,
+                                update_time: Some(2_000),
+                                text: "votes=5".to_owned(),
+                                ..Default::default()
+                            }],
+                            polls: Vec::new(),
+                        };
+                        w.send_packet(
+                            &Packet::from_msgpack(
+                                PacketCmd::ResponseOk,
+                                pkt.seq,
+                                Opcode::GetPollUpdates,
+                                &resp,
+                            )
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    Opcode::SendVote => {
+                        let n = vc.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            // Stale vote response (update_time 1_500 < 2_000) must not roll back.
+                            let resp = SendVoteResponse {
+                                message: Some(Message {
+                                    id: 400,
+                                    time: 1_000,
+                                    update_time: Some(1_500),
+                                    text: "votes=3".to_owned(),
+                                    ..Default::default()
+                                }),
+                            };
+                            w.send_packet(
+                                &Packet::from_msgpack(
+                                    PacketCmd::ResponseOk,
+                                    pkt.seq,
+                                    Opcode::SendVote,
+                                    &resp,
+                                )
+                                .unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        } else {
+                            let err = TamError {
+                                error: "chat.denied".to_owned(),
+                                ..Default::default()
+                            };
+                            w.send_packet(
+                                &Packet::from_msgpack(
+                                    PacketCmd::ResponseErr,
+                                    pkt.seq,
+                                    Opcode::SendVote,
+                                    &err,
+                                )
+                                .unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+
+    let client = MaxClient::builder()
+        .store(logged_in_store())
+        .connector(connector)
+        .connect()
+        .await
+        .unwrap();
+
+    client
+        .polls()
+        .updates(
+            0,
+            vec![PollQuery {
+                message_id: 400,
+                poll_id: 1,
+            }],
+        )
+        .await
+        .unwrap();
+    // Stale vote response must NOT revert votes=5 to votes=3.
+    client.polls().vote(0, 1, 400, vec![2]).await.unwrap();
+    // Rejected retry surfaces error without altering cache.
+    assert!(client.polls().vote(0, 1, 400, vec![2]).await.is_err());
+
+    let msgs = client.cache().read().unwrap().messages[&0].clone();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].msg.text, "votes=5");
+
+    client.shutdown().await;
+}

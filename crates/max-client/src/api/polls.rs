@@ -28,7 +28,16 @@ impl<'a> PollsApi<'a> {
             message_id,
             answers_ids,
         };
-        self.client.raw_rpc(Opcode::SendVote, &req).await
+        let resp: SendVoteResponse = self.client.raw_rpc(Opcode::SendVote, &req).await?;
+        if let Some(msg) = &resp.message {
+            self.client
+                .shared
+                .cache
+                .write()
+                .map_err(|_| ClientError::Disconnected)?
+                .upsert_message(chat_id, crate::cache::CachedMessage::sent(msg.clone()));
+        }
+        Ok(resp)
     }
 
     pub async fn updates(
@@ -37,6 +46,19 @@ impl<'a> PollsApi<'a> {
         polls: Vec<PollQuery>,
     ) -> Result<GetPollUpdatesResponse, ClientError> {
         let req = GetPollUpdatesRequest { chat_id, polls };
-        self.client.raw_rpc(Opcode::GetPollUpdates, &req).await
+        let resp: GetPollUpdatesResponse =
+            self.client.raw_rpc(Opcode::GetPollUpdates, &req).await?;
+        if !resp.messages.is_empty() {
+            let mut cache = self
+                .client
+                .shared
+                .cache
+                .write()
+                .map_err(|_| ClientError::Disconnected)?;
+            for msg in &resp.messages {
+                cache.upsert_message(chat_id, crate::cache::CachedMessage::sent(msg.clone()));
+            }
+        }
+        Ok(resp)
     }
 }
