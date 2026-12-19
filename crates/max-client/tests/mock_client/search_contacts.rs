@@ -298,3 +298,41 @@ async fn s02_remove_uses_server_contact_without_losing_dialog() {
     assert!(client.cache().read().unwrap().chats.contains_key(&0));
     client.shutdown().await;
 }
+
+#[test]
+fn s03_presence_orders_both_sources_and_accepts_hidden_state() {
+    let now = 1_700_000_000_000;
+    let fresh = Presence {
+        seen: now / 1000,
+        status: None,
+    };
+    let old = Presence {
+        seen: now - 600_000,
+        status: None,
+    };
+    assert!(fresh.is_online(now + 300_000));
+    assert!(!fresh.is_online(now + 300_001));
+    let mut cache = max_client::ClientCache::new();
+    for (user_id, a, b) in [
+        (42, fresh.clone(), old.clone()),
+        (43, old.clone(), fresh.clone()),
+    ] {
+        cache.apply_presence_map([(user_id, a)]);
+        cache.apply_presence(&NotifPresence {
+            user_id,
+            presence: b,
+        });
+        cache.apply_presence_map([(user_id, old.clone())]);
+        assert_eq!(cache.presence[&user_id], fresh);
+        cache.apply_presence(&NotifPresence {
+            user_id,
+            presence: Presence::default(),
+        });
+        assert!(!cache.presence[&user_id].is_online(now));
+    }
+    cache.apply_presence_map([(0, fresh)]);
+    assert!(!cache.presence.contains_key(&0));
+    cache.apply_chat_history(7, None, vec![hit(11).message]);
+    assert!(cache.pending_contact_ids.contains(&23));
+    assert!(!cache.presence.contains_key(&23));
+}
