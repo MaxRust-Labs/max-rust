@@ -11,6 +11,27 @@ use crate::MaxClient;
 
 const CONTACT_CHUNK_SIZE: usize = 50;
 
+// Draining marks IDs as requested. Return the unfinished suffix on RPC
+// failure or cancellation, without losing IDs discovered during the await.
+struct PendingLookups<'a> {
+    client: &'a MaxClient,
+    batches: std::collections::VecDeque<Vec<i64>>,
+}
+
+impl Drop for PendingLookups<'_> {
+    fn drop(&mut self) {
+        if self.batches.is_empty() {
+            return;
+        }
+        let mut cache = self.client.cache().write().unwrap_or_else(|e| e.into_inner());
+        for id in self.batches.drain(..).flatten() {
+            if !cache.contacts.contains_key(&id) {
+                cache.pending_contact_ids.push(id);
+            }
+        }
+    }
+}
+
 pub struct ContactsApi<'a> {
     client: &'a MaxClient,
 }
@@ -80,9 +101,13 @@ impl<'a> ContactsApi<'a> {
             .unwrap()
             .drain_unknown_contact_batches();
         let mut all = Vec::new();
-        for batch in batches {
-            let mut resolved = self.get(&batch).await?;
-            all.append(&mut resolved);
+        let mut pending = PendingLookups {
+            client: self.client,
+            batches: batches.into(),
+        };
+        while let Some(batch) = pending.batches.front() {
+            all.extend(self.get(batch).await?);
+            pending.batches.pop_front();
         }
         Ok(all)
     }
@@ -122,6 +147,10 @@ impl<'a> ContactsApi<'a> {
         last_name: Option<String>,
     ) -> Result<ContactUpdateResponse, ClientError> {
         let req = ContactUpdateRequest::add(contact_id, first_name, last_name);
+        self.update(req).await
+    }
+
+    async fn update(&self, req: ContactUpdateRequest) -> Result<ContactUpdateResponse, ClientError> {
         let resp: ContactUpdateResponse =
             self.client.raw_rpc(Opcode::ContactUpdate, &req).await?;
         if let Some(c) = &resp.contact {
@@ -145,7 +174,7 @@ impl<'a> ContactsApi<'a> {
 
     pub async fn remove(&self, contact_id: i64) -> Result<ContactUpdateResponse, ClientError> {
         let req = ContactUpdateRequest::remove(contact_id);
-        self.client.raw_rpc(Opcode::ContactUpdate, &req).await
+        self.update(req).await
     }
 
     pub async fn block(&self, contact_id: i64) -> Result<ContactUpdateResponse, ClientError> {

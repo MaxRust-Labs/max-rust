@@ -153,3 +153,148 @@ async fn s01_partial_index_and_equal_time_cutoff() {
     db.delete_messages(7, &[12]).await.unwrap();
     assert_eq!(ids(search(Some(7), 3).await.unwrap()), [11, 10]);
 }
+
+fn denied(p: &Packet) -> Packet {
+    Packet::from_msgpack(
+        PacketCmd::ResponseErr,
+        p.seq,
+        p.opcode_enum(),
+        &TamError {
+            error: "contact.denied".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+fn contact(id: i64, name: &str) -> Contact {
+    Contact {
+        id,
+        names: vec![ContactName {
+            first_name: Some(name.into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn s02_batch_boundaries_and_retry_after_second_batch_fails() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let client = connect(server(move |p| {
+        let q: ContactInfoRequest = p.decode_msgpack().unwrap();
+        assert!((1..=50).contains(&q.contact_ids.len()));
+        observed.fetch_add(1, Ordering::SeqCst);
+        if q.contact_ids[0] == 1050 && observed.load(Ordering::SeqCst) == 2 {
+            return denied(p);
+        }
+        ok(
+            p,
+            ContactInfoResponse {
+                contacts: q
+                    .contact_ids
+                    .into_iter()
+                    .map(|id| contact(id, "Batch"))
+                    .collect(),
+            },
+        )
+    }))
+    .await;
+    for (n, expected) in [(0, 0), (49, 1), (50, 1), (51, 2), (101, 3)] {
+        let ids: Vec<_> = (100..100 + n).collect();
+        let got = client.contacts().get(&ids).await.unwrap();
+        assert_eq!(got.iter().map(|c| c.id).collect::<Vec<_>>(), ids);
+        assert_eq!(calls.swap(0, Ordering::SeqCst), expected);
+    }
+    {
+        let mut cache = client.cache().write().unwrap();
+        cache.pending_contact_ids = (1000..1101).collect();
+        cache.requested_contacts.extend(1000..1101);
+    }
+    assert!(client
+        .contacts()
+        .resolve_missing_from_cache()
+        .await
+        .is_err());
+    let resolved = client
+        .contacts()
+        .resolve_missing_from_cache()
+        .await
+        .unwrap();
+    assert_eq!(
+        resolved.iter().map(|c| c.id).collect::<Vec<_>>(),
+        (1050..1101).collect::<Vec<_>>()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert!(client
+        .contacts()
+        .resolve_missing_from_cache()
+        .await
+        .unwrap()
+        .is_empty());
+    client.shutdown().await;
+}
+
+fn mutations(p: &Packet) -> Packet {
+    match p.opcode_enum() {
+        Opcode::Login2 => ok(
+            p,
+            ContactsSyncResponse {
+                contacts: vec![contact(42, "Sync")],
+                ..Default::default()
+            },
+        ),
+        Opcode::ContactInfoByPhone => ok(
+            p,
+            ContactInfoByPhoneResponse {
+                contact: Some(contact(42, "Phone")),
+            },
+        ),
+        Opcode::ContactUpdate => {
+            let req: ContactUpdateRequest = p.decode_msgpack().unwrap();
+            match req.contact_id {
+                43 => denied(p),
+                44 => ok(p, ContactUpdateResponse::default()),
+                id => ok(
+                    p,
+                    ContactUpdateResponse {
+                        contact: Some(contact(id, &req.action)),
+                    },
+                ),
+            }
+        }
+        _ => panic!("unexpected opcode"),
+    }
+}
+
+#[tokio::test]
+async fn s02_remove_uses_server_contact_without_losing_dialog() {
+    let client = connect(server(mutations)).await;
+    let api = client.contacts();
+    for _ in 0..2 {
+        api.sync(0).await.unwrap();
+    }
+    assert_eq!(
+        client.cache().read().unwrap().contacts[&42],
+        contact(42, "Sync")
+    );
+    assert_eq!(
+        api.find_by_phone("synthetic").await.unwrap(),
+        Some(contact(42, "Phone"))
+    );
+    api.add(42, None, None).await.unwrap();
+    assert_eq!(
+        client.cache().read().unwrap().contacts[&42],
+        contact(42, "ADD")
+    );
+    api.remove(42).await.unwrap();
+    assert_eq!(
+        client.cache().read().unwrap().contacts[&42],
+        contact(42, "REMOVE")
+    );
+    assert!(api.remove(43).await.is_err());
+    assert!(api.remove(44).await.unwrap().contact.is_none());
+    assert!(client.cache().read().unwrap().chats.contains_key(&0));
+    client.shutdown().await;
+}
