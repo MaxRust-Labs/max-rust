@@ -1,0 +1,171 @@
+name: Benchmarks
+
+# BM-02 / BM-03 / BM-04 / BM-05 benchmark pipeline.
+# Timing/memory deltas are informational until BM-03 calibration thresholds
+# are reviewed and approved (`approved: true`) in `benchmarks/thresholds.json`.
+# Correctness and dataset checksum failures block immediately.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Run mode: compare (base vs head) or calibrate (base == base)"
+        required: true
+        default: "compare"
+        type: choice
+        options:
+          - compare
+          - calibrate
+      base_ref:
+        description: "Base git ref (SHA, tag, or branch)"
+        required: true
+        default: "main"
+        type: string
+      head_ref:
+        description: "Head git ref (ignored in calibrate mode)"
+        required: false
+        default: "HEAD"
+        type: string
+      pairs:
+        description: "Alternating paired runs (20 recommended for BM-03 calibration)"
+        required: true
+        default: "1"
+        type: string
+  schedule:
+    # Nightly comparison against previous release tag.
+    - cron: "17 3 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    name: release-bench
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout trusted repo and history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Run paired Criterion benchmark
+        env:
+          MODE: ${{ github.event.inputs.mode || 'compare' }}
+          BASE_REF: ${{ github.event.inputs.base_ref || 'v0.3.0' }}
+          HEAD_REF: ${{ github.event.inputs.head_ref || 'main' }}
+          PAIRS: ${{ github.event.inputs.pairs || '1' }}
+          MAXRUST_RUNNER_CLASS: "github-ubuntu-latest"
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [ "$MODE" = "calibrate" ]; then
+            HEAD_REF="$BASE_REF"
+            EXTRA_ARGS+=(--sample-size 20 --measurement-time 1.5)
+          fi
+          python3 scripts/bench/run_paired.py \
+            --base "$BASE_REF" \
+            --head "$HEAD_REF" \
+            --pairs "$PAIRS" \
+            --features sqlite \
+            "${EXTRA_ARGS[@]}" \
+            --output-dir bench-out
+          cat bench-out/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run calibration proposal or 2-of-3 regression gate
+        env:
+          MODE: ${{ github.event.inputs.mode || 'compare' }}
+          BASE_REF: ${{ github.event.inputs.base_ref || 'v0.3.0' }}
+          HEAD_REF: ${{ github.event.inputs.head_ref || 'main' }}
+          PAIRS: ${{ github.event.inputs.pairs || '1' }}
+          MAXRUST_RUNNER_CLASS: "github-ubuntu-latest"
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = "calibrate" ]; then
+            python3 scripts/bench/calibrate.py \
+              --report bench-out/report.json \
+              --inject-slowdown-check \
+              --output bench-out/thresholds.proposed.json
+            exit 0
+          fi
+
+          set +e
+          python3 scripts/bench/confirm_regression.py \
+            --report bench-out/report.json \
+            --thresholds benchmarks/thresholds.json \
+            --output bench-out/decision.json
+          GATE_RC=$?
+          set -e
+
+          if [ "$GATE_RC" -eq 2 ]; then
+            STATUS="$(python3 -c 'import json; print(json.load(open("bench-out/decision.json"))["status"])')"
+            if [ "$STATUS" = "needs_retest" ]; then
+              echo "::warning::Initial performance breach detected — running 2 independent confirmation re-runs (BM-04)."
+              python3 scripts/bench/run_paired.py \
+                --base "$BASE_REF" \
+                --head "$HEAD_REF" \
+                --pairs "$PAIRS" \
+                --features sqlite \
+                --output-dir bench-out/retest-2
+              python3 scripts/bench/run_paired.py \
+                --base "$BASE_REF" \
+                --head "$HEAD_REF" \
+                --pairs "$PAIRS" \
+                --features sqlite \
+                --output-dir bench-out/retest-3
+              python3 scripts/bench/confirm_regression.py \
+                --report bench-out/report.json \
+                --report bench-out/retest-2/report.json \
+                --report bench-out/retest-3/report.json \
+                --thresholds benchmarks/thresholds.json \
+                --output bench-out/decision.json
+              exit 0
+            fi
+          fi
+          exit "$GATE_RC"
+
+      - name: Restore persistent benchmark history cache
+        if: always()
+        uses: actions/cache/restore@v4
+        with:
+          path: bench-history/
+          key: bench-history-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: |
+            bench-history-${{ runner.os }}-
+
+      - name: Append history and render SVG charts
+        if: always()
+        env:
+          MODE: ${{ github.event.inputs.mode || 'compare' }}
+        run: |
+          set -euo pipefail
+          mkdir -p bench-history bench-out/charts
+          if [ "$MODE" = "compare" ] && [ -f bench-out/report.json ]; then
+            python3 scripts/bench/history.py append \
+              --history bench-history/runs.jsonl \
+              --report bench-out/report.json
+            python3 scripts/bench/history.py render \
+              --history bench-history/runs.jsonl \
+              --output-dir bench-out/charts
+            cp bench-history/runs.jsonl bench-out/runs.jsonl
+          fi
+
+      - name: Save persistent benchmark history cache
+        if: success() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (github.event.inputs.mode || 'compare') == 'compare'
+        uses: actions/cache/save@v4
+        with:
+          path: bench-history/
+          key: bench-history-${{ runner.os }}-${{ github.run_id }}
+
+      - name: Upload JSON/CSV/SVG benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-report-${{ github.run_id }}
+          path: bench-out/
+          retention-days: 90
