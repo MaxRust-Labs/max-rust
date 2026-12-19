@@ -56,6 +56,12 @@ impl CachedMessage {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TranscriptionEntry {
+    pub text: Option<String>,
+    pub status: Option<i32>,
+}
+
 #[derive(Debug, Clone)]
 pub struct TypingEntry {
     pub user_id: i64,
@@ -101,6 +107,8 @@ pub struct ClientCache {
     pub typing: HashMap<i64, Vec<TypingEntry>>,
     #[serde(skip)]
     pub deleted_tombstones: HashMap<i64, HashSet<i64>>,
+    #[serde(skip)]
+    pub transcriptions: HashMap<(i64, i64, i64), TranscriptionEntry>,
     pub last_cid: i64,
 }
 
@@ -470,6 +478,46 @@ impl ClientCache {
         self.my_name = notif.profile.contact.display_name();
         self.contacts
             .insert(notif.profile.contact.id, notif.profile.contact.clone());
+    }
+
+    /// Store a transcription result keyed strictly by `(chat_id, message_id, media_id)` (`V06`).
+    /// Never lets a late `Processing`, `MediaNotReady`, or `Failed` response overwrite a settled `Success`.
+    pub fn apply_transcription(
+        &mut self,
+        chat_id: i64,
+        message_id: i64,
+        media_id: i64,
+        text: Option<String>,
+        status: Option<i32>,
+    ) {
+        use max_proto::payload::TranscriptionStatus;
+        let key = (chat_id, message_id, media_id);
+        let incoming_status = status.and_then(TranscriptionStatus::from_i32);
+        if let Some(existing) = self.transcriptions.get(&key) {
+            let existing_is_success = existing
+                .status
+                .and_then(TranscriptionStatus::from_i32)
+                == Some(TranscriptionStatus::Success)
+                && existing.text.is_some();
+            if existing_is_success && incoming_status != Some(TranscriptionStatus::Success) {
+                return;
+            }
+            if existing_is_success && text.is_none() {
+                return;
+            }
+        }
+        self.transcriptions
+            .insert(key, TranscriptionEntry { text, status });
+    }
+
+    /// Retrieve the latest transcription entry for `(chat_id, message_id, media_id)`.
+    pub fn transcription(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        media_id: i64,
+    ) -> Option<&TranscriptionEntry> {
+        self.transcriptions.get(&(chat_id, message_id, media_id))
     }
 
     pub fn apply_notif_delete(&mut self, notif: &NotifMsgDelete) {
@@ -1651,5 +1699,36 @@ mod semantic_tests {
             cache.chats[&7].last_message.as_ref().map(|m| m.text.as_str()),
             Some("v2")
         );
+    }
+
+    #[test]
+    fn v06_transcription_isolates_ids_and_ignores_late_non_success() {
+        let mut cache = ClientCache::new();
+        // Processing -> Success -> late Processing/Failed -> keeps Success.
+        cache.apply_transcription(10, 100, 1, None, Some(0));
+        assert_eq!(cache.transcription(10, 100, 1).unwrap().status, Some(0));
+
+        cache.apply_transcription(10, 100, 1, Some("hello world".to_owned()), Some(1));
+        cache.apply_transcription(10, 100, 1, None, Some(0));
+        cache.apply_transcription(10, 100, 1, None, Some(2));
+        cache.apply_transcription(10, 100, 1, None, Some(3));
+        cache.apply_transcription(10, 100, 1, None, Some(1));
+        let settled = cache.transcription(10, 100, 1).unwrap();
+        assert_eq!(settled.status, Some(1));
+        assert_eq!(settled.text.as_deref(), Some("hello world"));
+
+        // Distinct message_id / media_id never cross-contaminate.
+        cache.apply_transcription(10, 101, 1, Some("other msg".to_owned()), Some(1));
+        cache.apply_transcription(10, 100, 2, None, Some(2));
+        assert_eq!(
+            cache.transcription(10, 100, 1).unwrap().text.as_deref(),
+            Some("hello world")
+        );
+        assert_eq!(
+            cache.transcription(10, 101, 1).unwrap().text.as_deref(),
+            Some("other msg")
+        );
+        assert_eq!(cache.transcription(10, 100, 2).unwrap().status, Some(2));
+        assert!(cache.transcription(10, 100, 2).unwrap().text.is_none());
     }
 }
