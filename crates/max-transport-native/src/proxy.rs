@@ -32,7 +32,7 @@ impl fmt::Debug for ProxyConfig {
             } => f
                 .debug_struct("Socks5")
                 .field("addr", addr)
-                .field("username", username)
+                .field("username", &username.as_ref().map(|_| "[REDACTED]"))
                 .field("password", &password.as_ref().map(|_| "[REDACTED]"))
                 .finish(),
             Self::HttpConnect {
@@ -42,7 +42,7 @@ impl fmt::Debug for ProxyConfig {
             } => f
                 .debug_struct("HttpConnect")
                 .field("addr", addr)
-                .field("username", username)
+                .field("username", &username.as_ref().map(|_| "[REDACTED]"))
                 .field("password", &password.as_ref().map(|_| "[REDACTED]"))
                 .finish(),
         }
@@ -76,9 +76,10 @@ impl ProxyConfig {
         } else if let Some(r) = trimmed.strip_prefix("http://") {
             (false, r, 8080u16)
         } else {
-            return Err(TransportError::Proxy(format!(
-                "unsupported proxy URL scheme in '{trimmed}' (expected socks5:// or http://)"
-            )));
+            return Err(TransportError::Proxy(
+                "unsupported proxy URL scheme (expected socks5://, socks5h://, or http://)"
+                    .to_owned(),
+            ));
         };
 
         let authority = rest.split('/').next().unwrap_or(rest);
@@ -129,9 +130,9 @@ fn normalize_host_port(hostport: &str, default_port: u16) -> Result<String, Tran
         if let Some(stripped) = hostport.strip_suffix(']') {
             return Ok(format!("{stripped}]:{default_port}"));
         }
-        return Err(TransportError::Proxy(format!(
-            "invalid IPv6 proxy address '{hostport}'"
-        )));
+        return Err(TransportError::Proxy(
+            "invalid IPv6 proxy address".to_owned(),
+        ));
     }
     if hostport.contains(':') {
         Ok(hostport.to_owned())
@@ -354,11 +355,11 @@ async fn http_connect_handshake(
         .nth(1)
         .and_then(|c| c.parse::<u16>().ok())
         .ok_or_else(|| {
-            TransportError::Proxy(format!("malformed HTTP CONNECT response: '{status_line}'"))
+            TransportError::Proxy("malformed HTTP CONNECT response status line".to_owned())
         })?;
     if !(200..300).contains(&code) {
         return Err(TransportError::Proxy(format!(
-            "HTTP CONNECT rejected with status {code}: '{status_line}'"
+            "HTTP CONNECT rejected with status {code}"
         )));
     }
     Ok(())
@@ -405,6 +406,7 @@ mod tests {
             }
         );
         let dbg = format!("{p:?}");
+        assert!(!dbg.contains("alice"));
         assert!(!dbg.contains("secret123"));
         assert!(dbg.contains("[REDACTED]"));
 
@@ -523,5 +525,179 @@ mod tests {
         stream.read_exact(&mut resp).await.unwrap();
         assert_eq!(&resp, b"ACK");
         server.await.unwrap();
+    }
+
+    #[derive(Default)]
+    struct CapturingVisitor {
+        out: String,
+    }
+
+    impl tracing::field::Visit for CapturingVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+            use fmt::Write as _;
+            let _ = write!(&mut self.out, "{}={value:?} ", field.name());
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            use fmt::Write as _;
+            let _ = write!(&mut self.out, "{}={value} ", field.name());
+        }
+    }
+
+    struct CapturingSubscriber {
+        events: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl tracing::Subscriber for CapturingSubscriber {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = CapturingVisitor::default();
+            event.record(&mut visitor);
+            self.events.lock().unwrap().push(visitor.out);
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[tokio::test]
+    async fn p04_proxy_errors_debug_and_tracing_never_leak_credentials() {
+        const CANARY_USER: &str = "canary_proxy_user_9f2a";
+        const CANARY_PASS: &str = "canary_proxy_pass_7b4c";
+
+        for raw in [
+            format!("ftp://{CANARY_USER}:{CANARY_PASS}@127.0.0.1:1080"),
+            format!("socks5://{CANARY_USER}:{CANARY_PASS}@"),
+            format!("http://{CANARY_USER}:{CANARY_PASS}@[::1"),
+        ] {
+            let err = ProxyConfig::from_url(&raw).unwrap_err();
+            let disp = format!("{err}");
+            let dbg = format!("{err:?}");
+            assert!(!disp.contains(CANARY_USER), "Display leaked user: {disp}");
+            assert!(!disp.contains(CANARY_PASS), "Display leaked pass: {disp}");
+            assert!(!dbg.contains(CANARY_USER), "Debug leaked user: {dbg}");
+            assert!(!dbg.contains(CANARY_PASS), "Debug leaked pass: {dbg}");
+        }
+
+        let socks = ProxyConfig::Socks5 {
+            addr: "127.0.0.1:1080".into(),
+            username: Some(CANARY_USER.into()),
+            password: Some(CANARY_PASS.into()),
+        };
+        let http = ProxyConfig::HttpConnect {
+            addr: "127.0.0.1:8080".into(),
+            username: Some(CANARY_USER.into()),
+            password: Some(CANARY_PASS.into()),
+        };
+        for cfg in [&socks, &http] {
+            let dbg = format!("{cfg:?}");
+            assert!(!dbg.contains(CANARY_USER), "ProxyConfig Debug leaked user: {dbg}");
+            assert!(!dbg.contains(CANARY_PASS), "ProxyConfig Debug leaked pass: {dbg}");
+            assert!(dbg.contains("[REDACTED]"));
+        }
+
+        // Capture tracing events across both SOCKS5 and HTTP CONNECT auth rejection paths.
+        let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_addr = socks_listener.local_addr().unwrap();
+        let socks_server = tokio::spawn(async move {
+            let (mut sock, _) = socks_listener.accept().await.unwrap();
+            let mut greet = [0u8; 4];
+            sock.read_exact(&mut greet).await.unwrap();
+            sock.write_all(&[0x05, 0x02]).await.unwrap();
+            let mut hdr = [0u8; 2];
+            sock.read_exact(&mut hdr).await.unwrap();
+            let mut rest = vec![0u8; hdr[1] as usize];
+            sock.read_exact(&mut rest).await.unwrap();
+            let mut plen = [0u8; 1];
+            sock.read_exact(&mut plen).await.unwrap();
+            let mut pbuf = vec![0u8; plen[0] as usize];
+            sock.read_exact(&mut pbuf).await.unwrap();
+            sock.write_all(&[0x01, 0x01]).await.unwrap(); // auth rejected
+        });
+
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let http_server = tokio::spawn(async move {
+            let (mut sock, _) = http_listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut b = [0u8; 1];
+            loop {
+                sock.read_exact(&mut b).await.unwrap();
+                buf.push(b[0]);
+                if buf.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let reply = format!(
+                "HTTP/1.1 407 Proxy Auth Failed {CANARY_USER}:{CANARY_PASS}\r\n\r\n"
+            );
+            sock.write_all(reply.as_bytes()).await.unwrap();
+        });
+
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = CapturingSubscriber {
+            events: std::sync::Arc::clone(&events),
+        };
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::debug!("control_event_marker");
+
+        let endpoint = Endpoint::default();
+        let s_err = connect_tcp_through_proxy(
+            &endpoint,
+            &ProxyConfig::Socks5 {
+                addr: socks_addr.to_string(),
+                username: Some(CANARY_USER.into()),
+                password: Some(CANARY_PASS.into()),
+            },
+        )
+        .await
+        .unwrap_err();
+        let h_err = connect_tcp_through_proxy(
+            &endpoint,
+            &ProxyConfig::HttpConnect {
+                addr: http_addr.to_string(),
+                username: Some(CANARY_USER.into()),
+                password: Some(CANARY_PASS.into()),
+            },
+        )
+        .await
+        .unwrap_err();
+
+        socks_server.await.unwrap();
+        http_server.await.unwrap();
+
+        for err in [s_err, h_err] {
+            let disp = format!("{err}");
+            let dbg = format!("{err:?}");
+            assert!(!disp.contains(CANARY_USER), "err Display leaked user: {disp}");
+            assert!(!disp.contains(CANARY_PASS), "err Display leaked pass: {disp}");
+            assert!(!dbg.contains(CANARY_USER), "err Debug leaked user: {dbg}");
+            assert!(!dbg.contains(CANARY_PASS), "err Debug leaked pass: {dbg}");
+        }
+
+        let captured = events.lock().unwrap().clone();
+        assert!(
+            captured.iter().any(|e| e.contains("control_event_marker")),
+            "control tracing event was not captured"
+        );
+        assert!(
+            captured.iter().any(|e| e.contains("connecting via proxy")),
+            "expected proxy debug event was not captured"
+        );
+        for ev in &captured {
+            assert!(!ev.contains(CANARY_USER), "tracing leaked user: {ev}");
+            assert!(!ev.contains(CANARY_PASS), "tracing leaked pass: {ev}");
+        }
     }
 }
