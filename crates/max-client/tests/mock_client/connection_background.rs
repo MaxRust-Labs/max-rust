@@ -3,8 +3,10 @@ use max_client::ResourceProfile;
 use max_proto::payload::*;
 use std::time::Instant;
 
+#[cfg(feature = "sqlite")]
 struct TempDbPath(std::path::PathBuf);
 
+#[cfg(feature = "sqlite")]
 impl TempDbPath {
     fn new(name: &str) -> Self {
         let nanos = std::time::SystemTime::now()
@@ -15,6 +17,7 @@ impl TempDbPath {
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl Drop for TempDbPath {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
