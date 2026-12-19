@@ -1616,7 +1616,7 @@ pub(crate) async fn flush_due_outbox(sqlite: SqliteStore, shared: Arc<SharedStat
         }
 
         let active_account = shared.cache.read().unwrap().my_id;
-        if item.account_id != 0 && active_account != 0 && item.account_id != active_account {
+        if active_account == 0 || (item.account_id != 0 && item.account_id != active_account) {
             continue;
         }
 
@@ -1724,6 +1724,11 @@ pub(crate) async fn flush_due_outbox(sqlite: SqliteStore, shared: Arc<SharedStat
             .await
         {
             Ok(resp) => {
+                if shared.shutting_down.load(Ordering::SeqCst)
+                    || shared.session_epoch.load(Ordering::SeqCst) != flush_epoch
+                {
+                    break;
+                }
                 let resolved_chat = if resp.chat_id != 0 {
                     resp.chat_id
                 } else {

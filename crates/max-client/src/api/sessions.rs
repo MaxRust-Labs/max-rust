@@ -35,10 +35,25 @@ impl<'a> SessionsApi<'a> {
         self.client.raw_rpc_unit(Opcode::AuthQrApprove, &req).await
     }
 
+    /// Log out on the server via `LOGOUT (20)`.
+    ///
+    /// On success, advances `session_epoch` so any in-flight `flush_due_outbox` task stops
+    /// immediately and ignores late responses from the outgoing session. On RPC failure or
+    /// timeout, `session_epoch` is not advanced and the error is returned.
+    ///
+    /// Protocol capability note (`P06`): `PROFILE_DELETE (199)` and `PROFILE_DELETE_TIME (200)`
+    /// are known opcodes without modeled payloads and are intentionally not wrapped here.
+    /// Stopping the client (`shutdown`), logging out (`logout`), and explicitly wiping local
+    /// SQLite data are separate operations; WAL file size alone does not prove physical erasure.
     pub async fn logout(&self) -> Result<(), ClientError> {
         self.client
             .raw_rpc_unit(Opcode::Logout, &EmptyRequest::default())
-            .await
+            .await?;
+        self.client
+            .shared
+            .session_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
     }
 
     pub async fn update_profile(
