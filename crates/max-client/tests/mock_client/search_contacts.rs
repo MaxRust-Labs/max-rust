@@ -272,6 +272,12 @@ fn mutations(p: &Packet) -> Packet {
 async fn s02_remove_uses_server_contact_without_losing_dialog() {
     let client = connect(server(mutations)).await;
     let api = client.contacts();
+    client.cache().write().unwrap().upsert_chat(Chat {
+        id: 700,
+        chat_type: "DIALOG".into(),
+        participants: [(10, 0), (42, 0)].into(),
+        ..Default::default()
+    });
     for _ in 0..2 {
         api.sync(0).await.unwrap();
     }
@@ -295,7 +301,10 @@ async fn s02_remove_uses_server_contact_without_losing_dialog() {
     );
     assert!(api.remove(43).await.is_err());
     assert!(api.remove(44).await.unwrap().contact.is_none());
-    assert!(client.cache().read().unwrap().chats.contains_key(&0));
+    assert_eq!(
+        client.cache().read().unwrap().chats[&700].dialog_partner_id(10),
+        Some(42)
+    );
     client.shutdown().await;
 }
 
@@ -377,7 +386,22 @@ async fn reopen(
     let mut cache = max_client::ClientCache::new();
     reopened.hydrate_cache(&mut cache, 50).await.unwrap();
     reopened.pool().close().await;
-    std::fs::remove_file(path).unwrap();
+    // SQLx can signal pool closure just before its worker releases the
+    // Windows file handle. Retry only sharing violations, with a deadline.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match std::fs::remove_file(&path) {
+            Ok(()) => break,
+            Err(e)
+                if cfg!(windows)
+                    && e.raw_os_error() == Some(32)
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(e) => panic!("temporary database cleanup failed: {e}"),
+        }
+    }
     cache
 }
 
@@ -495,4 +519,39 @@ async fn s05_block_unblock_and_remove_survive_reopen() {
     assert_eq!(cache.contacts[&42], contact(42, "UNBLOCK"));
     assert_eq!(cache.contacts[&45], contact(45, "REMOVE"));
     assert!(!cache.contacts.contains_key(&44));
+}
+
+#[test]
+fn s06_unknown_fields_preserve_known_values_and_truncation_fails() {
+    fn check<T>(opcode: Opcode, value: T)
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        let encode = |body: &serde_json::Value| {
+            Packet::from_msgpack(PacketCmd::ResponseOk, 1, opcode, body).unwrap()
+        };
+        let mut body = serde_json::to_value(&value).unwrap();
+        assert_eq!(encode(&body).decode_msgpack::<T>().unwrap(), value);
+        body["futureField"] = serde_json::json!({"nested":[1,2,3]});
+        let mut packet = encode(&body);
+        assert_eq!(packet.decode_msgpack::<T>().unwrap(), value);
+        packet.payload.pop();
+        assert!(packet.decode_msgpack::<T>().is_err());
+    }
+    check(Opcode::ContactInfo, contact(42, "Name"));
+    check(
+        Opcode::ContactPresence,
+        Presence {
+            seen: 1_700_000_000,
+            status: Some(1),
+        },
+    );
+    check(
+        Opcode::MsgSearch,
+        MsgSearchResponse {
+            result: vec![hit(11)],
+            total: 1,
+            marker: Some(33),
+        },
+    );
 }
