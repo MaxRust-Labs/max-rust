@@ -336,3 +336,110 @@ fn s03_presence_orders_both_sources_and_accepts_hidden_state() {
     assert!(cache.pending_contact_ids.contains(&23));
     assert!(!cache.presence.contains_key(&23));
 }
+
+#[cfg(feature = "sqlite")]
+async fn disk_client(
+    connector: MockConnector,
+    name: &str,
+) -> (MaxClient, max_client::SqliteStore, std::path::PathBuf) {
+    let path = std::env::temp_dir().join(format!(
+        "rel80-{name}-{}-{}.sqlite",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let db = max_client::SqliteStore::open(&path).await.unwrap();
+    let mut rec = SessionRecord::new_random(1_700_000_000_000);
+    rec.login_token = Some("valid_test_token".into());
+    db.save_session_async(&rec).await.unwrap();
+    let client = MaxClient::builder()
+        .sqlite_store(db.clone())
+        .connector(connector)
+        .auto_reconnect(false)
+        .connect()
+        .await
+        .unwrap();
+    (client, db, path)
+}
+
+#[cfg(feature = "sqlite")]
+async fn reopen(
+    client: MaxClient,
+    db: max_client::SqliteStore,
+    path: std::path::PathBuf,
+) -> max_client::ClientCache {
+    client.shutdown().await;
+    drop(client);
+    db.pool().close().await;
+    let reopened = max_client::SqliteStore::open(&path).await.unwrap();
+    let mut cache = max_client::ClientCache::new();
+    reopened.hydrate_cache(&mut cache, 50).await.unwrap();
+    reopened.pool().close().await;
+    std::fs::remove_file(path).unwrap();
+    cache
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn s04_profile_persists_only_confirmed_contact() {
+    let (client, db, path) = disk_client(
+        server(|p| {
+            let q: ProfileUpdateRequest = p.decode_msgpack().unwrap();
+            match q.first_name.as_deref() {
+                None => ok(p, ProfileUpdateResponse::default()),
+                Some("Denied") => denied(p),
+                Some(name) => {
+                    assert_eq!(q.photo_token.as_deref(), Some("mock-photo"));
+                    let mut c = contact(10, name);
+                    c.description = q.description;
+                    c.link = q.link;
+                    ok(
+                        p,
+                        ProfileUpdateResponse {
+                            profile: Some(Profile {
+                                contact: c,
+                                ..Default::default()
+                            }),
+                        },
+                    )
+                }
+            }
+        }),
+        "profile",
+    )
+    .await;
+    let api = client.sessions();
+    let updated = api
+        .update_profile(ProfileUpdateRequest {
+            first_name: Some("New".into()),
+            description: Some("bio".into()),
+            link: Some("alias".into()),
+            photo_token: Some("mock-photo".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .profile
+        .unwrap()
+        .contact;
+    assert_eq!(updated.description.as_deref(), Some("bio"));
+    assert_eq!(updated.link.as_deref(), Some("alias"));
+    assert!(api
+        .update_profile(Default::default())
+        .await
+        .unwrap()
+        .profile
+        .is_none());
+    assert!(api
+        .update_profile(ProfileUpdateRequest {
+            first_name: Some("Denied".into()),
+            ..Default::default()
+        })
+        .await
+        .is_err());
+    assert_eq!(client.cache().read().unwrap().my_name, "New");
+    let cache = reopen(client, db, path).await;
+    assert_eq!(cache.contacts.get(&10), Some(&updated));
+}
