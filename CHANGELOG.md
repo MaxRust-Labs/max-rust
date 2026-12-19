@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.10.0
+
+- **L01:** Verified incoming event deduplication (no double unread increment on duplicate `NotifMessage` without explicit `unread`) and 6-second `TypingEntry` TTL pruning.
+- **L02:** Enforced monotonic read-mark positions and isolated foreign `user_id` read marks in both `ClientCache` (`apply_chat_marked_read`, `apply_read_mark`) and `SqliteStore` (`update_chat_read_mark`, `update_chat_read_mark_for_account` inside a transaction). Clamped negative `unread` values to `0` while still allowing unread updates at an equal mark.
+- **L03:** Added atomic `reconnect_pending` + `tokio::sync::Notify` wakeup so `reconnect()`/`reconnect_now()` never drops signals when the bounded command queue is full; avoided panicking on empty `reconnect_backoff`; ensured `shutdown()` wins races against `reconnect_now()`; flushed the SQLite writer on backoff exit.
+- **L04:** Documented unmodeled notification-setting opcodes (`CONFIG (22)`, `CHAT_PERSONAL_CONFIG (61)`, `NOTIF_CONFIG (134)`) without inventing fields.
+- **L05–L06:** Documented that background OS push delivery while the process is stopped is not implemented. Verified real `broadcast::Receiver::Lagged` on a paused subscriber at `ResourceProfile::Compact` capacity (`128`) while a fast subscriber receives all `256` `NotifTyping` frames without loss, followed by `reconcile_after_lag`.
+- **B19:** Added standalone synthetic benchmark `benchmarks/harness/src/bin/b19.rs` covering 100/1000 descending `NotifMark` events, typing burst TTL pruning, and broadcast lag detection.
+- Public signatures, Cargo features, dependencies, and SQLite schema v4 are unchanged. To roll back, restore the previous SDK revision and lockfile.
+
 ## 0.9.0
 
 - **P04 (early security fix):** Redacted proxy `username` in `fmt::Debug for ProxyConfig` (previously exposed via `debug!(proxy = ?proxy)`), removed raw proxy URLs from `ProxyConfig::from_url` errors, and avoided echoing raw `status_line` headers in HTTP CONNECT errors. Added canary tests covering `Display`, `Debug`, and captured `tracing` events.
