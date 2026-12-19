@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.0
+
+- **M01 (reply_to):** Preserved optimistic `REPLY` `MessageLink` even when the source message is deleted or missing from cache (with `message: None`, never inventing text), and retained `link` across cache/SQLite merges.
+- **M02 (cross-chat forward):** Populated optimistic `FORWARD` `MessageLink` targeting the destination chat and verified attachment order/type preservation across history reloads.
+- **M03 (out-of-order edits & reactions):** Fixed `ClientCache::apply_message_edited` so stale out-of-order edits cannot roll back `chat.last_message` preview; verified edit history and reaction add/update/cancel persistence outside the cache window across SQLite disk reopen.
+- **M04 (elements & Unicode):** Documented UTF-16 code unit offsets on `MessageElement` and added round-trip/tolerance tests covering emoji surrogate pairs, ZWJ sequences, combining marks, links, mentions, and unknown element types without losing text.
+- **M05 (silent, schedule_at, ACK loss):** Verified silent send flags, scheduled ACK-loss non-duplication and non-pollution of chat history, and documented the unmodeled cancel-scheduled-message limitation.
+- **M06 (optimistic elements & attaches):** Preserved `elements` and best-effort parsed `attaches` on optimistic local messages prior to server ACK.
+
 ## 0.4.0
 
 - **C01 (unread counters):** Distinguished insert, duplicate, edit, pending reconciliation, and tombstone ignore inside `ClientCache::apply_incoming_message`; clamped read-mark and snapshot unread counts to `>= 0`.
