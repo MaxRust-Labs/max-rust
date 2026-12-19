@@ -1272,6 +1272,9 @@ fn format_size(bytes: i64) -> String {
 }
 
 /// Text formatting / mention element inside `Message::elements` (`d3c.java` / `e3c.java`).
+///
+/// `from` and `length` mirror Java/MAX Android string indices (UTF-16 code units).
+/// Unknown `element_type` values and extra fields are preserved without dropping message text (`M04`).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct MessageElement {
     #[serde(rename = "type", default, deserialize_with = "lenient::null_default")]
