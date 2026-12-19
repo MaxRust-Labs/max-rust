@@ -2385,11 +2385,12 @@ async fn c06_folder_reorder_preserves_order_on_failure_and_dedups_on_success() {
         .reorder(vec!["f2".to_owned(), "f1".to_owned()], Some(4))
         .await
         .unwrap();
-    let cache = client.cache().read().unwrap();
-    assert_eq!(cache.folders_order, vec!["f2", "f1"]);
-    assert_eq!(cache.folders.len(), 2);
-    assert_eq!(cache.folder_sync, 5);
-    drop(cache);
+    {
+        let cache = client.cache().read().unwrap();
+        assert_eq!(cache.folders_order, vec!["f2", "f1"]);
+        assert_eq!(cache.folders.len(), 2);
+        assert_eq!(cache.folder_sync, 5);
+    }
 
     client.shutdown().await;
 }

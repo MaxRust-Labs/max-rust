@@ -1263,7 +1263,6 @@ fn c01_unread_distinguishes_insert_dup_edit_self_and_clamps_read_mark() {
         user_id: 10,
         mark: 1_050,
         unread: -5,
-        ..Default::default()
     });
     assert_eq!(cache.chats[&77].new_messages, 0);
 
