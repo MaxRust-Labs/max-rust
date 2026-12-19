@@ -15,7 +15,7 @@ pub use api::chats::{ChatsApi, SearchLimits};
 pub use api::contacts::ContactsApi;
 pub use api::folders::FoldersApi;
 #[cfg(feature = "media")]
-pub use api::media::UploadRetryPolicy;
+pub use api::media::{TransferLimits, TransferProgress, UploadRetryPolicy};
 pub use api::media::{compute_thumbhash_preview, compute_wave, MediaApi};
 pub use api::messages::{MessagesApi, SendMessageBuilder};
 pub use api::polls::PollsApi;

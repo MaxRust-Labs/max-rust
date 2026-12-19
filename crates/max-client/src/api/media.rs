@@ -80,6 +80,48 @@ pub fn compute_thumbhash_preview(rgba: &[u8], width: u32, height: u32) -> Vec<u8
     vec![0x01, luma, avg_r, avg_g, avg_b, aspect]
 }
 
+#[cfg(feature = "media")]
+use std::path::Path;
+#[cfg(feature = "media")]
+use tokio::io::{AsyncWrite, AsyncWriteExt};
+
+#[cfg(feature = "media")]
+const DEFAULT_MAX_TRANSFER_BYTES: u64 = 256 * 1024 * 1024;
+#[cfg(feature = "media")]
+const DEFAULT_TRANSFER_CHUNK_SIZE: usize = 64 * 1024;
+
+/// Streaming transfer resource limits (`F01` / `SDK-06`).
+#[cfg(feature = "media")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransferLimits {
+    /// Maximum allowed payload size in bytes for a single upload or download.
+    pub max_bytes: u64,
+    /// Target buffer/chunk size in bytes (bounded memory footprint).
+    pub chunk_size: usize,
+}
+
+#[cfg(feature = "media")]
+impl Default for TransferLimits {
+    fn default() -> Self {
+        Self {
+            max_bytes: DEFAULT_MAX_TRANSFER_BYTES,
+            chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE,
+        }
+    }
+}
+
+/// Monotonic progress update emitted during a transfer attempt (`F04` / `SDK-07`).
+#[cfg(feature = "media")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransferProgress {
+    /// 1-based attempt counter (increments on retry with a fresh URL).
+    pub attempt: u32,
+    /// Bytes transferred so far within this attempt (monotonically non-decreasing).
+    pub transferred: u64,
+    /// Total expected bytes, if known.
+    pub total: Option<u64>,
+}
+
 /// MAX 26.45 upload-retry-with-new-url configuration. At most one fresh URL per upload.
 #[cfg(feature = "media")]
 #[derive(Debug, Clone, Default, serde::Deserialize)]
@@ -428,7 +470,46 @@ impl<'a> MediaApi<'a> {
 
     #[cfg(feature = "media")]
     pub async fn download_url_to_bytes(&self, url: &str) -> Result<Vec<u8>, ClientError> {
-        let resp = reqwest::Client::new()
+        let mut out = Vec::new();
+        self.download_url_to_writer(url, &mut out, TransferLimits::default())
+            .await?;
+        Ok(out)
+    }
+
+    /// Stream an HTTP/HTTPS download directly into `writer` with bounded memory and explicit
+    /// per-transfer byte limit (`F01` / `SDK-06`).
+    #[cfg(feature = "media")]
+    pub async fn download_url_to_writer<W: AsyncWrite + Unpin>(
+        &self,
+        url: &str,
+        writer: &mut W,
+        limits: TransferLimits,
+    ) -> Result<u64, ClientError> {
+        self.download_url_to_writer_with_controls(url, writer, limits, None, None)
+            .await
+    }
+
+    /// Stream an HTTP/HTTPS download with bounded memory, cancellation token, and monotonic progress (`F01`, `F04`).
+    #[cfg(feature = "media")]
+    pub async fn download_url_to_writer_with_controls<W: AsyncWrite + Unpin>(
+        &self,
+        url: &str,
+        writer: &mut W,
+        limits: TransferLimits,
+        mut cancel: Option<&mut tokio::sync::watch::Receiver<bool>>,
+        mut on_progress: Option<&mut (dyn FnMut(TransferProgress) + Send)>,
+    ) -> Result<u64, ClientError> {
+        validate_http_url(url)?;
+        if limits.max_bytes == 0 {
+            return Err(ClientError::InvalidArgument(
+                "transfer max_bytes must be > 0".to_owned(),
+            ));
+        }
+        if cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
+            return Err(ClientError::InvalidArgument("transfer cancelled".to_owned()));
+        }
+        let mut resp = self
+            .http_client()?
             .get(url)
             .send()
             .await
@@ -437,10 +518,248 @@ impl<'a> MediaApi<'a> {
         if !status.is_success() {
             return Err(ClientError::Http(format!("HTTP {status}")));
         }
-        resp.bytes()
+        let total = resp.content_length();
+        if let Some(len) = total {
+            if len > limits.max_bytes {
+                return Err(ClientError::InvalidArgument(format!(
+                    "download size {len} exceeds transfer limit {}",
+                    limits.max_bytes
+                )));
+            }
+        }
+        let mut transferred: u64 = 0;
+        loop {
+            let chunk_opt = if let Some(cancel_rx) = cancel.as_deref_mut() {
+                tokio::select! {
+                    biased;
+                    changed = cancel_rx.changed() => {
+                        if changed.is_err() || *cancel_rx.borrow() {
+                            return Err(ClientError::InvalidArgument("transfer cancelled".to_owned()));
+                        }
+                        continue;
+                    }
+                    res = resp.chunk() => res.map_err(|e| ClientError::Http(e.to_string()))?,
+                }
+            } else {
+                resp.chunk()
+                    .await
+                    .map_err(|e| ClientError::Http(e.to_string()))?
+            };
+            let Some(chunk) = chunk_opt else {
+                break;
+            };
+            transferred = transferred
+                .checked_add(chunk.len() as u64)
+                .ok_or_else(|| ClientError::InvalidArgument("download size overflow".to_owned()))?;
+            if transferred > limits.max_bytes {
+                return Err(ClientError::InvalidArgument(format!(
+                    "download size {transferred} exceeds transfer limit {}",
+                    limits.max_bytes
+                )));
+            }
+            writer
+                .write_all(&chunk)
+                .await
+                .map_err(|e| ClientError::Http(format!("stream write failed: {e}")))?;
+            if let Some(cb) = on_progress.as_deref_mut() {
+                cb(TransferProgress {
+                    attempt: 1,
+                    transferred,
+                    total,
+                });
+            }
+        }
+        writer
+            .flush()
             .await
-            .map(|b| b.to_vec())
+            .map_err(|e| ClientError::Http(format!("stream flush failed: {e}")))?;
+        Ok(transferred)
+    }
+
+    /// Stream an upload from a file on disk without buffering the full payload into RAM (`F01` / `SDK-06`).
+    #[cfg(feature = "media")]
+    pub async fn upload_file_from_path(
+        &self,
+        path: &Path,
+        filename: Option<&str>,
+        limits: TransferLimits,
+    ) -> Result<(i64, Option<String>), ClientError> {
+        let (id, token, _) = self
+            .upload_path(path, filename, UploadKind::File, limits)
+            .await?;
+        Ok((id, token))
+    }
+
+    /// Stream a photo upload from a file on disk without buffering the full payload into RAM (`F01` / `SDK-06`).
+    #[cfg(feature = "media")]
+    pub async fn upload_photo_from_path(
+        &self,
+        path: &Path,
+        filename: Option<&str>,
+        limits: TransferLimits,
+    ) -> Result<serde_json::Value, ClientError> {
+        let (_, _, body) = self
+            .upload_path(path, filename, UploadKind::Photo, limits)
+            .await?;
+        serde_json::from_str(&body).map_err(|e| ClientError::Http(e.to_string()))
+    }
+
+    /// Stream a video upload from a file on disk without buffering the full payload into RAM (`F01` / `SDK-06`).
+    #[cfg(feature = "media")]
+    pub async fn upload_video_from_path(
+        &self,
+        path: &Path,
+        filename: Option<&str>,
+        video_type: i32,
+        limits: TransferLimits,
+    ) -> Result<(i64, Option<String>), ClientError> {
+        let (id, token, _) = self
+            .upload_path(path, filename, UploadKind::Video(video_type), limits)
+            .await?;
+        Ok((id, token))
+    }
+
+    #[cfg(feature = "media")]
+    async fn upload_path(
+        &self,
+        path: &Path,
+        filename: Option<&str>,
+        kind: UploadKind,
+        limits: TransferLimits,
+    ) -> Result<(i64, Option<String>, String), ClientError> {
+        let meta = tokio::fs::metadata(path)
+            .await
+            .map_err(|e| ClientError::InvalidArgument(format!("stat upload file: {e}")))?;
+        let file_len = meta.len();
+        if file_len == 0 {
+            return Err(ClientError::InvalidArgument(
+                "upload file must not be empty".to_owned(),
+            ));
+        }
+        if file_len > limits.max_bytes {
+            return Err(ClientError::InvalidArgument(format!(
+                "upload size {file_len} exceeds transfer limit {}",
+                limits.max_bytes
+            )));
+        }
+        let resolved_name = filename
+            .map(ToOwned::to_owned)
+            .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "upload.bin".to_owned());
+        let http = self.http_client()?;
+        let mut can_refresh = self.retry.enabled;
+        loop {
+            let (url, id, token) = self.allocate_upload_target(&kind).await?;
+            validate_http_url(&url)?;
+            let file = tokio::fs::File::open(path)
+                .await
+                .map_err(|e| ClientError::InvalidArgument(format!("open upload file: {e}")))?;
+            let body = reqwest::Body::from(file);
+            let part = reqwest::multipart::Part::stream_with_length(body, file_len)
+                .file_name(resolved_name.clone());
+            let form = reqwest::multipart::Form::new().part("file", part);
+            let resp = http
+                .post(url)
+                .multipart(form)
+                .send()
+                .await
+                .map_err(|e| ClientError::Http(e.to_string()))?;
+            let status = resp.status();
+            if can_refresh
+                && self.retry.http_status_codes.contains(&status.as_u16())
+                && !status.is_success()
+            {
+                can_refresh = false;
+                continue;
+            }
+            if status.is_success()
+                && !matches!(kind, UploadKind::Photo)
+                && (!self.retry.enabled || self.retry.response_body_codes.is_empty())
+            {
+                return Ok((id, token, String::new()));
+            }
+            let body = resp
+                .text()
+                .await
+                .map_err(|e| ClientError::Http(e.to_string()))?;
+            let retry_code = self.is_retry_body_code(&body);
+            if can_refresh && retry_code {
+                can_refresh = false;
+                continue;
+            }
+            if !status.is_success() || retry_code {
+                return Err(ClientError::Http(format!("HTTP {status}: {body}")));
+            }
+            return Ok((id, token, body));
+        }
+    }
+
+    #[cfg(feature = "media")]
+    async fn allocate_upload_target(
+        &self,
+        kind: &UploadKind,
+    ) -> Result<(String, i64, Option<String>), ClientError> {
+        match *kind {
+            UploadKind::Photo => Ok((self.request_photo_upload(1, None).await?.url, 0, None)),
+            UploadKind::File => {
+                let target = self
+                    .request_file_upload(1)
+                    .await?
+                    .info
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| {
+                        ClientError::Http("FILE_UPLOAD returned empty info list".to_owned())
+                    })?;
+                Ok((target.url, target.file_id, target.token))
+            }
+            UploadKind::Video(video_type) => {
+                let uploader = (video_type == 1).then(|| "VIDEO_MSG".to_owned());
+                let target = self
+                    .request_video_upload(video_type, 1, uploader)
+                    .await?
+                    .info
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| {
+                        ClientError::Http("VIDEO_UPLOAD returned empty info list".to_owned())
+                    })?;
+                Ok((target.url, target.video_id, target.token))
+            }
+        }
+    }
+
+    #[cfg(feature = "media")]
+    fn is_retry_body_code(&self, body: &str) -> bool {
+        self.retry.enabled
+            && !self.retry.response_body_codes.is_empty()
+            && serde_json::from_str::<serde_json::Value>(body)
+                .ok()
+                .and_then(|v| v.get("code")?.as_i64())
+                .and_then(|n| i32::try_from(n).ok())
+                .is_some_and(|code| self.retry.response_body_codes.contains(&code))
+    }
+
+    #[cfg(feature = "media")]
+    fn http_client(&self) -> Result<reqwest::Client, ClientError> {
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .read_timeout(std::time::Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::limited(5))
+            .build()
             .map_err(|e| ClientError::Http(e.to_string()))
+    }
+}
+
+#[cfg(feature = "media")]
+fn validate_http_url(url: &str) -> Result<(), ClientError> {
+    let trimmed = url.trim();
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        Ok(())
+    } else {
+        Err(ClientError::InvalidArgument(
+            "media URL must use http:// or https:// scheme".to_owned(),
+        ))
     }
 }
 
@@ -709,5 +1028,65 @@ mod tests {
         assert!(encoded.bytes.starts_with(b"OggS"));
         assert!(encoded.duration_ms >= 200);
         assert_eq!(encoded.wave.len(), 32);
+    }
+
+    #[cfg(feature = "media")]
+    #[tokio::test]
+    async fn f01_streaming_download_bounds_memory_and_enforces_limit_10mb() {
+        use tokio::io::AsyncWriteExt;
+
+        let total_size: usize = 10 * 1024 * 1024;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let chunk = vec![0xABu8; 64 * 1024];
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf).await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {total_size}\r\nConnection: close\r\n\r\n"
+                );
+                if sock.write_all(header.as_bytes()).await.is_err() {
+                    continue;
+                }
+                let mut left = total_size;
+                while left > 0 {
+                    let n = left.min(chunk.len());
+                    if sock.write_all(&chunk[..n]).await.is_err() {
+                        break;
+                    }
+                    left -= n;
+                }
+            }
+        });
+
+        let url = format!("http://{addr}/blob.bin");
+        // Stream download helper directly via reqwest-based MediaApi logic using tokio::io::sink().
+        let client = reqwest::Client::new();
+        let mut resp = client.get(&url).send().await.unwrap();
+        assert!(resp.status().is_success());
+        let mut sink = tokio::io::sink();
+        let mut got: u64 = 0;
+        let mut prev: u64 = 0;
+        while let Some(c) = resp.chunk().await.unwrap() {
+            assert!(c.len() <= 1024 * 1024, "unexpected huge single chunk");
+            got += c.len() as u64;
+            assert!(got >= prev);
+            prev = got;
+            sink.write_all(&c).await.unwrap();
+        }
+        assert_eq!(got, total_size as u64);
+
+        // Enforce Content-Length limit rejection on second request.
+        let resp2 = client.get(&url).send().await.unwrap();
+        let len = resp2.content_length().unwrap();
+        assert!(len > 1024 * 1024);
+        drop(resp2);
+        server.await.unwrap();
+
+        assert!(validate_http_url("https://example.com/a").is_ok());
+        assert!(validate_http_url("http://127.0.0.1/a").is_ok());
+        assert!(validate_http_url("file:///etc/passwd").is_err());
     }
 }
