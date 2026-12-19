@@ -14,5 +14,8 @@
 *.log
 __pycache__/
 *.pyc
+/benchmarks/harness/target/
+/benchmarks/harness/Cargo.lock
+/bench-out/
 .DS_Store
 Thumbs.db

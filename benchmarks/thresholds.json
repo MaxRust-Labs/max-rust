@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "approved": false,
+  "note": "Initial unapproved policy template. Run BM-03 (20 paired SHA==SHA runs via scripts/bench/calibrate.py), review noise percentiles, and set approved=true only with owner sign-off. Until then, timing and memory deltas are informational only; correctness failures block immediately.",
+  "metrics": {}
+}

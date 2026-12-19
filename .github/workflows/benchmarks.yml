@@ -1,0 +1,116 @@
+name: Benchmarks
+
+# BM-02 / BM-03 / BM-04 / BM-05 benchmark pipeline.
+# Timing/memory deltas are informational until BM-03 calibration thresholds
+# are reviewed and approved (`approved: true`) in `benchmarks/thresholds.json`.
+# Correctness and dataset checksum failures block immediately.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Run mode: compare (base vs head) or calibrate (base == base)"
+        required: true
+        default: "compare"
+        type: choice
+        options:
+          - compare
+          - calibrate
+      base_ref:
+        description: "Base git ref (SHA, tag, or branch)"
+        required: true
+        default: "main"
+        type: string
+      head_ref:
+        description: "Head git ref (ignored in calibrate mode)"
+        required: false
+        default: "HEAD"
+        type: string
+      pairs:
+        description: "Alternating paired runs (20 recommended for BM-03 calibration)"
+        required: true
+        default: "1"
+        type: string
+  schedule:
+    # Nightly comparison against previous release tag.
+    - cron: "17 3 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    name: release-bench
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout trusted repo and history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Run paired Criterion benchmark
+        env:
+          MODE: ${{ github.event.inputs.mode || 'compare' }}
+          BASE_REF: ${{ github.event.inputs.base_ref || 'v0.3.0' }}
+          HEAD_REF: ${{ github.event.inputs.head_ref || 'main' }}
+          PAIRS: ${{ github.event.inputs.pairs || '1' }}
+          MAXRUST_RUNNER_CLASS: "github-ubuntu-latest"
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [ "$MODE" = "calibrate" ]; then
+            HEAD_REF="$BASE_REF"
+            EXTRA_ARGS+=(--sample-size 20 --measurement-time 1.5)
+          fi
+          python3 scripts/bench/run_paired.py \
+            --base "$BASE_REF" \
+            --head "$HEAD_REF" \
+            --pairs "$PAIRS" \
+            --features sqlite \
+            "${EXTRA_ARGS[@]}" \
+            --output-dir bench-out
+          cat bench-out/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run calibration proposal or regression gate
+        env:
+          MODE: ${{ github.event.inputs.mode || 'compare' }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = "calibrate" ]; then
+            python3 scripts/bench/calibrate.py \
+              --report bench-out/report.json \
+              --inject-slowdown-check \
+              --output bench-out/thresholds.proposed.json
+          else
+            python3 scripts/bench/confirm_regression.py \
+              --report bench-out/report.json \
+              --thresholds benchmarks/thresholds.json \
+              --output bench-out/decision.json
+          fi
+
+      - name: Render SVG history snapshot
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -f bench-out/report.json ]; then
+            python3 scripts/bench/history.py append \
+              --history bench-out/runs.jsonl \
+              --report bench-out/report.json
+            python3 scripts/bench/history.py render \
+              --history bench-out/runs.jsonl \
+              --output-dir bench-out/charts
+          fi
+
+      - name: Upload JSON/CSV/SVG benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-report-${{ github.run_id }}
+          path: bench-out/
+          retention-days: 90
