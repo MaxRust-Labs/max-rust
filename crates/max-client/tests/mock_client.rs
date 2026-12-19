@@ -3043,3 +3043,104 @@ async fn f02_upload_and_send_photo_atomicity_and_caption() {
     http_server.await.unwrap();
     client.shutdown().await;
 }
+
+#[cfg(feature = "media")]
+#[tokio::test]
+async fn f03_download_video_refreshes_expired_url_at_most_once() {
+    use max_client::TransferLimits;
+    use max_proto::payload::VideoPlayResponse;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let http_server = tokio::spawn(async move {
+        // 1st run: 403 expired -> 200 fresh; 2nd run: 403 -> 403 (must stop!)
+        let responses = [
+            ("403 Forbidden", "expired"),
+            ("200 OK", "video-bytes"),
+            ("403 Forbidden", "expired"),
+            ("403 Forbidden", "still-expired"),
+        ];
+        for (status, body) in responses {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(reply.as_bytes()).await;
+        }
+    });
+
+    let play_calls = Arc::new(AtomicUsize::new(0));
+    let pc = Arc::clone(&play_calls);
+    let url = format!("http://{addr}/v.mp4");
+    let connector = MockConnector::new(move |_idx, stream| {
+        let pc = Arc::clone(&pc);
+        let url = url.clone();
+        async move {
+            let (mut r, mut w) = split_server(stream);
+            perform_mock_handshake(&mut r, &mut w).await;
+            while let Ok(pkt) = r.recv_packet().await {
+                if pkt.opcode_enum() == Opcode::VideoPlay {
+                    pc.fetch_add(1, Ordering::SeqCst);
+                    let mut urls = std::collections::BTreeMap::new();
+                    urls.insert("MP4_720".to_owned(), url.clone());
+                    let resp = VideoPlayResponse {
+                        urls,
+                        live: false,
+                        start_time: 0,
+                        failover_hosts: Vec::new(),
+                    };
+                    w.send_packet(
+                        &Packet::from_msgpack(
+                            PacketCmd::ResponseOk,
+                            pkt.seq,
+                            Opcode::VideoPlay,
+                            &resp,
+                        )
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+        }
+    });
+
+    let client = MaxClient::builder()
+        .store(logged_in_store())
+        .connector(connector)
+        .connect()
+        .await
+        .unwrap();
+
+    let target = max_client::VideoDownloadTarget {
+        video_id: 1,
+        preferred_quality: Some("MP4_720".to_owned()),
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    let (quality, n) = client
+        .media()
+        .download_video_to_writer(target.clone(), &mut out, TransferLimits::default())
+        .await
+        .unwrap();
+    assert_eq!(quality, "MP4_720");
+    assert_eq!(n, b"video-bytes".len() as u64);
+    assert_eq!(out, b"video-bytes");
+    assert_eq!(play_calls.load(Ordering::SeqCst), 2);
+
+    // Persistent 403 stops after exactly 1 refresh (total 4 VideoPlay calls across both tests).
+    let mut out2 = Vec::new();
+    assert!(client
+        .media()
+        .download_video_to_writer(target, &mut out2, TransferLimits::default())
+        .await
+        .is_err());
+    assert_eq!(play_calls.load(Ordering::SeqCst), 4);
+
+    http_server.await.unwrap();
+    client.shutdown().await;
+}

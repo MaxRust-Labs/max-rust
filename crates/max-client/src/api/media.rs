@@ -90,6 +90,40 @@ const DEFAULT_MAX_TRANSFER_BYTES: u64 = 256 * 1024 * 1024;
 #[cfg(feature = "media")]
 const DEFAULT_TRANSFER_CHUNK_SIZE: usize = 64 * 1024;
 
+/// Pick a preferred video quality URL from `VideoPlayResponse`, falling back to any valid
+/// non-empty `http://` or `https://` entry in deterministic key order (`F03`).
+pub fn select_video_url<'a>(
+    resp: &'a VideoPlayResponse,
+    preferred_quality: Option<&str>,
+) -> Option<(&'a str, &'a str)> {
+    let is_valid = |u: &str| {
+        let t = u.trim();
+        t.starts_with("https://") || t.starts_with("http://")
+    };
+    if let Some(pref) = preferred_quality {
+        if let Some((k, v)) = resp.urls.get_key_value(pref) {
+            if is_valid(v) {
+                return Some((k.as_str(), v.as_str()));
+            }
+        }
+    }
+    resp.urls
+        .iter()
+        .find(|(_, v)| is_valid(v))
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+}
+
+/// Parameters for `MediaApi::download_video_to_writer` (`F03`).
+#[cfg(feature = "media")]
+#[derive(Debug, Clone, Default)]
+pub struct VideoDownloadTarget {
+    pub video_id: i64,
+    pub chat_id: Option<i64>,
+    pub message_id: Option<i64>,
+    pub token: Option<String>,
+    pub preferred_quality: Option<String>,
+}
+
 /// Streaming transfer resource limits (`F01` / `SDK-06`).
 #[cfg(feature = "media")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -462,6 +496,49 @@ impl<'a> MediaApi<'a> {
             .await
     }
 
+    /// Download a video by resolving `VIDEO_PLAY`, selecting `preferred_quality` (or falling back
+    /// to an available valid quality), and refreshing expired URLs (`403`/`404`/`410`) at most once (`F03`).
+    #[cfg(feature = "media")]
+    pub async fn download_video_to_writer<W: AsyncWrite + Unpin>(
+        &self,
+        target: VideoDownloadTarget,
+        writer: &mut W,
+        limits: TransferLimits,
+    ) -> Result<(String, u64), ClientError> {
+        let mut can_refresh = true;
+        loop {
+            let play = self
+                .video_urls(
+                    target.video_id,
+                    target.chat_id,
+                    target.message_id,
+                    target.token.clone(),
+                )
+                .await?;
+            let (quality, url) = select_video_url(&play, target.preferred_quality.as_deref())
+                .ok_or_else(|| {
+                    ClientError::Http(
+                        "VIDEO_PLAY returned no valid http/https video URL".to_owned(),
+                    )
+                })?;
+            let quality = quality.to_owned();
+            let url = url.to_owned();
+            match self
+                .download_url_to_writer_inner(&url, writer, limits, None, None)
+                .await
+            {
+                Ok(n) => return Ok((quality, n)),
+                Err((Some(status), _))
+                    if can_refresh && matches!(status.as_u16(), 403 | 404 | 410) =>
+                {
+                    can_refresh = false;
+                    continue;
+                }
+                Err((_, err)) => return Err(err),
+            }
+        }
+    }
+
     /// Stream an HTTP/HTTPS download with bounded memory, cancellation token, and monotonic progress (`F01`, `F04`).
     #[cfg(feature = "media")]
     pub async fn download_url_to_writer_with_controls<W: AsyncWrite + Unpin>(
@@ -469,35 +546,57 @@ impl<'a> MediaApi<'a> {
         url: &str,
         writer: &mut W,
         limits: TransferLimits,
+        cancel: Option<&mut tokio::sync::watch::Receiver<bool>>,
+        on_progress: Option<&mut (dyn FnMut(TransferProgress) + Send)>,
+    ) -> Result<u64, ClientError> {
+        self.download_url_to_writer_inner(url, writer, limits, cancel, on_progress)
+            .await
+            .map_err(|(_, err)| err)
+    }
+
+    #[cfg(feature = "media")]
+    async fn download_url_to_writer_inner<W: AsyncWrite + Unpin>(
+        &self,
+        url: &str,
+        writer: &mut W,
+        limits: TransferLimits,
         mut cancel: Option<&mut tokio::sync::watch::Receiver<bool>>,
         mut on_progress: Option<&mut (dyn FnMut(TransferProgress) + Send)>,
-    ) -> Result<u64, ClientError> {
-        validate_http_url(url)?;
+    ) -> Result<u64, (Option<reqwest::StatusCode>, ClientError)> {
+        validate_http_url(url).map_err(|e| (None, e))?;
         if limits.max_bytes == 0 {
-            return Err(ClientError::InvalidArgument(
-                "transfer max_bytes must be > 0".to_owned(),
+            return Err((
+                None,
+                ClientError::InvalidArgument("transfer max_bytes must be > 0".to_owned()),
             ));
         }
         if cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
-            return Err(ClientError::InvalidArgument("transfer cancelled".to_owned()));
+            return Err((
+                None,
+                ClientError::InvalidArgument("transfer cancelled".to_owned()),
+            ));
         }
         let mut resp = self
-            .http_client()?
+            .http_client()
+            .map_err(|e| (None, e))?
             .get(url)
             .send()
             .await
-            .map_err(|e| ClientError::Http(e.to_string()))?;
+            .map_err(|e| (None, ClientError::Http(e.to_string())))?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(ClientError::Http(format!("HTTP {status}")));
+            return Err((Some(status), ClientError::Http(format!("HTTP {status}"))));
         }
         let total = resp.content_length();
         if let Some(len) = total {
             if len > limits.max_bytes {
-                return Err(ClientError::InvalidArgument(format!(
-                    "download size {len} exceeds transfer limit {}",
-                    limits.max_bytes
-                )));
+                return Err((
+                    None,
+                    ClientError::InvalidArgument(format!(
+                        "download size {len} exceeds transfer limit {}",
+                        limits.max_bytes
+                    )),
+                ));
             }
         }
         let mut transferred: u64 = 0;
@@ -507,33 +606,39 @@ impl<'a> MediaApi<'a> {
                     biased;
                     changed = cancel_rx.changed() => {
                         if changed.is_err() || *cancel_rx.borrow() {
-                            return Err(ClientError::InvalidArgument("transfer cancelled".to_owned()));
+                            return Err((None, ClientError::InvalidArgument("transfer cancelled".to_owned())));
                         }
                         continue;
                     }
-                    res = resp.chunk() => res.map_err(|e| ClientError::Http(e.to_string()))?,
+                    res = resp.chunk() => res.map_err(|e| (None, ClientError::Http(e.to_string())))?,
                 }
             } else {
                 resp.chunk()
                     .await
-                    .map_err(|e| ClientError::Http(e.to_string()))?
+                    .map_err(|e| (None, ClientError::Http(e.to_string())))?
             };
             let Some(chunk) = chunk_opt else {
                 break;
             };
-            transferred = transferred
-                .checked_add(chunk.len() as u64)
-                .ok_or_else(|| ClientError::InvalidArgument("download size overflow".to_owned()))?;
+            transferred = transferred.checked_add(chunk.len() as u64).ok_or_else(|| {
+                (
+                    None,
+                    ClientError::InvalidArgument("download size overflow".to_owned()),
+                )
+            })?;
             if transferred > limits.max_bytes {
-                return Err(ClientError::InvalidArgument(format!(
-                    "download size {transferred} exceeds transfer limit {}",
-                    limits.max_bytes
-                )));
+                return Err((
+                    None,
+                    ClientError::InvalidArgument(format!(
+                        "download size {transferred} exceeds transfer limit {}",
+                        limits.max_bytes
+                    )),
+                ));
             }
             writer
                 .write_all(&chunk)
                 .await
-                .map_err(|e| ClientError::Http(format!("stream write failed: {e}")))?;
+                .map_err(|e| (None, ClientError::Http(format!("stream write failed: {e}"))))?;
             if let Some(cb) = on_progress.as_deref_mut() {
                 cb(TransferProgress {
                     attempt: 1,
@@ -545,7 +650,7 @@ impl<'a> MediaApi<'a> {
         writer
             .flush()
             .await
-            .map_err(|e| ClientError::Http(format!("stream flush failed: {e}")))?;
+            .map_err(|e| (None, ClientError::Http(format!("stream flush failed: {e}"))))?;
         Ok(transferred)
     }
 
@@ -1061,5 +1166,38 @@ mod tests {
         assert!(validate_http_url("https://example.com/a").is_ok());
         assert!(validate_http_url("http://127.0.0.1/a").is_ok());
         assert!(validate_http_url("file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn f03_select_video_url_prefers_requested_and_falls_back_cleanly() {
+        let mut urls = std::collections::BTreeMap::new();
+        urls.insert("MP4_360".to_owned(), "https://cdn.example/360.mp4".to_owned());
+        urls.insert("MP4_720".to_owned(), "https://cdn.example/720.mp4".to_owned());
+        urls.insert("BAD".to_owned(), "ftp://invalid".to_owned());
+        let resp = VideoPlayResponse {
+            urls,
+            live: false,
+            start_time: 0,
+            failover_hosts: Vec::new(),
+        };
+        assert_eq!(
+            select_video_url(&resp, Some("MP4_720")),
+            Some(("MP4_720", "https://cdn.example/720.mp4"))
+        );
+        assert_eq!(
+            select_video_url(&resp, Some("MP4_1080")),
+            Some(("MP4_360", "https://cdn.example/360.mp4"))
+        );
+        assert_eq!(
+            select_video_url(&resp, Some("BAD")),
+            Some(("MP4_360", "https://cdn.example/360.mp4"))
+        );
+        let empty = VideoPlayResponse {
+            urls: std::collections::BTreeMap::new(),
+            live: false,
+            start_time: 0,
+            failover_hosts: Vec::new(),
+        };
+        assert_eq!(select_video_url(&empty, Some("MP4_720")), None);
     }
 }
