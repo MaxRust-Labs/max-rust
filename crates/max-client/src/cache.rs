@@ -296,6 +296,10 @@ impl ClientCache {
             self.upsert_message_outcome(chat_id, CachedMessage::sent(msg.clone()))
         };
 
+        if matches!(outcome, MessageUpsertOutcome::IgnoredTombstone) {
+            return;
+        }
+
         let should_increment_unread =
             sender != self.my_id && !is_edit && matches!(outcome, MessageUpsertOutcome::Inserted);
 
@@ -592,7 +596,8 @@ impl ClientCache {
 
     pub fn upsert_chat(&mut self, mut incoming: Chat) {
         incoming.new_messages = incoming.new_messages.max(0);
-        if let Some(existing) = self.chats.get(&incoming.id) {
+        let chat_id = incoming.id;
+        if let Some(existing) = self.chats.get(&chat_id) {
             if incoming.participants.is_empty() && !existing.participants.is_empty() {
                 incoming.participants = existing.participants.clone();
             }
@@ -615,7 +620,31 @@ impl ClientCache {
                 incoming.participants_count = existing.participants_count;
             }
         }
-        self.chats.insert(incoming.id, incoming);
+        if incoming
+            .last_message
+            .as_ref()
+            .is_some_and(|m| m.id != 0 && self.is_tombstoned(chat_id, m.id))
+        {
+            incoming.last_message = self.latest_non_tombstoned_message(chat_id);
+        }
+        self.chats.insert(chat_id, incoming);
+    }
+
+    fn is_tombstoned(&self, chat_id: i64, message_id: i64) -> bool {
+        message_id != 0
+            && self
+                .deleted_tombstones
+                .get(&chat_id)
+                .is_some_and(|set| set.contains(&message_id))
+    }
+
+    fn latest_non_tombstoned_message(&self, chat_id: i64) -> Option<Message> {
+        self.messages.get(&chat_id).and_then(|list| {
+            list.iter()
+                .rev()
+                .find(|m| !self.is_tombstoned(chat_id, m.msg.id))
+                .map(|m| m.msg.clone())
+        })
     }
 
     pub fn upsert_message(&mut self, chat_id: i64, entry: CachedMessage) {
@@ -1227,4 +1256,112 @@ fn c01_unread_distinguishes_insert_dup_edit_self_and_clamps_read_mark() {
         ..Default::default()
     });
     assert_eq!(cache.chats[&77].new_messages, 2);
+}
+
+#[test]
+fn c02_deleted_message_does_not_resurrect_in_history_or_preview() {
+    let mut cache = ClientCache {
+        my_id: 10,
+        ..Default::default()
+    };
+    let msg41 = Message {
+        id: 41,
+        time: 1_041,
+        sender: 20,
+        text: "earlier".to_owned(),
+        ..Default::default()
+    };
+    let msg42 = Message {
+        id: 42,
+        time: 1_042,
+        sender: 21,
+        text: "latest".to_owned(),
+        ..Default::default()
+    };
+    cache.upsert_chat(Chat {
+        id: 77,
+        chat_type: "CHAT".to_owned(),
+        last_message: Some(msg42.clone()),
+        last_event_time: 1_042,
+        ..Default::default()
+    });
+    cache.upsert_message(77, CachedMessage::sent(msg41.clone()));
+    cache.upsert_message(77, CachedMessage::sent(msg42.clone()));
+
+    // Standard delete of #42 rolls preview back to #41
+    cache.apply_notif_delete(&NotifMsgDelete {
+        chat_id: 77,
+        message_ids: vec![42],
+        ..Default::default()
+    });
+    assert_eq!(
+        cache.chats[&77].last_message.as_ref().map(|m| (m.id, m.sender, m.time)),
+        Some((41, 20, 1_041))
+    );
+
+    // Replaying #42 via NOTIF_MESSAGE must NOT resurrect history, preview, or unread
+    cache.apply_incoming_message(&NotifMessage {
+        chat_id: 77,
+        message: msg42.clone(),
+        ..Default::default()
+    });
+    assert_eq!(cache.messages[&77].len(), 1);
+    assert_eq!(cache.messages[&77][0].msg.id, 41);
+    assert_eq!(cache.chats[&77].last_message.as_ref().map(|m| m.id), Some(41));
+    assert_eq!(cache.chats[&77].new_messages, 0);
+
+    // Replaying #42 via Chat snapshot must NOT resurrect preview
+    cache.upsert_chat(Chat {
+        id: 77,
+        chat_type: "CHAT".to_owned(),
+        last_message: Some(msg42.clone()),
+        last_event_time: 1_042,
+        ..Default::default()
+    });
+    assert_eq!(cache.chats[&77].last_message.as_ref().map(|m| m.id), Some(41));
+
+    // Delete #41 too -> preview becomes None
+    cache.apply_notif_delete(&NotifMsgDelete {
+        chat_id: 77,
+        message_ids: vec![41],
+        ..Default::default()
+    });
+    assert!(cache.chats[&77].last_message.is_none());
+
+    // Anti-delete mode (preserve_deleted_messages = true) preserves text & ignores REMOVED stub
+    let msg99 = Message {
+        id: 99,
+        time: 2_000,
+        sender: 20,
+        text: "keep me".to_owned(),
+        ..Default::default()
+    };
+    cache.apply_incoming_message(&NotifMessage {
+        chat_id: 88,
+        message: msg99.clone(),
+        ..Default::default()
+    });
+    cache.apply_notif_delete_preserving(
+        &NotifMsgDelete {
+            chat_id: 88,
+            message_ids: vec![99],
+            ..Default::default()
+        },
+        2_100,
+    );
+    cache.apply_incoming_message(&NotifMessage {
+        chat_id: 88,
+        message: Message {
+            id: 99,
+            time: 2_000,
+            sender: 20,
+            text: String::new(),
+            status: Some("REMOVED".to_owned()),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let preserved = &cache.messages[&88][0];
+    assert_eq!(preserved.msg.text, "keep me");
+    assert_eq!(preserved.deleted_remotely_at, Some(2_100));
 }
