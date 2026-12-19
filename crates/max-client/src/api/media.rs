@@ -131,6 +131,34 @@ pub struct AlbumDraft {
     pub items: Vec<AlbumPhotoItem>,
 }
 
+/// Validate voice payload, optional waveform, and optional duration before upload/send (`V01`).
+pub fn validate_voice_input(
+    audio_bytes: &[u8],
+    wave: Option<&[u8]>,
+    duration_ms: Option<i64>,
+) -> Result<(), ClientError> {
+    if audio_bytes.is_empty() {
+        return Err(ClientError::InvalidArgument(
+            "voice audio bytes must not be empty".to_owned(),
+        ));
+    }
+    if let Some(d) = duration_ms {
+        if d <= 0 {
+            return Err(ClientError::InvalidArgument(
+                "voice duration_ms must be > 0".to_owned(),
+            ));
+        }
+    }
+    if let Some(w) = wave {
+        if w.is_empty() || w.len() > 128 {
+            return Err(ClientError::InvalidArgument(
+                "voice waveform must contain 1..=128 samples".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Parameters for `MediaApi::download_video_to_writer` (`F03`).
 #[cfg(feature = "media")]
 #[derive(Debug, Clone, Default)]
@@ -471,6 +499,7 @@ impl<'a> MediaApi<'a> {
         wave: Option<Vec<u8>>,
         duration_ms: Option<i64>,
     ) -> Result<MsgSendResponse, ClientError> {
+        validate_voice_input(&audio_bytes, wave.as_deref(), duration_ms)?;
         let (audio_id, token) = self.upload_file_bytes(filename, audio_bytes).await?;
         let builder = SendMessageBuilder::new(chat_id)
             .attach(OutgoingAttach::audio(Some(audio_id), token, wave, duration_ms));
@@ -1266,5 +1295,19 @@ mod tests {
             failover_hosts: Vec::new(),
         };
         assert_eq!(select_video_url(&empty, Some("MP4_720")), None);
+    }
+
+    #[test]
+    fn v01_voice_validation_rejects_empty_nonpositive_and_oversized_wave() {
+        assert!(validate_voice_input(&[], None, Some(500)).is_err());
+        assert!(validate_voice_input(&[1, 2], None, Some(0)).is_err());
+        assert!(validate_voice_input(&[1, 2], None, Some(-10)).is_err());
+        assert!(validate_voice_input(&[1, 2], Some(&[]), Some(500)).is_err());
+        let too_long = vec![0u8; 129];
+        assert!(validate_voice_input(&[1, 2], Some(&too_long), Some(500)).is_err());
+
+        let wave = compute_wave(&[0, 16000, -32000, 8000], 32);
+        assert_eq!(wave.len(), 32);
+        assert!(validate_voice_input(&[1, 2, 3], Some(&wave), Some(1_000)).is_ok());
     }
 }
