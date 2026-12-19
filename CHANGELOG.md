@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9.0
+
+- **P04 (early security fix):** Redacted proxy `username` in `fmt::Debug for ProxyConfig` (previously exposed via `debug!(proxy = ?proxy)`), removed raw proxy URLs from `ProxyConfig::from_url` errors, and avoided echoing raw `status_line` headers in HTTP CONNECT errors. Added canary tests covering `Display`, `Debug`, and captured `tracing` events.
+- **G01:** Clearing a deleted/tombstoned message now also clears `chat.pinned_message` in both `ClientCache` and `SqliteStore` (in the same transaction as `delete_messages` and on stale `upsert_chat`). Documented unmodeled pinned-message opcodes (`240`–`243`) without inventing enum values.
+- **G02:** Verified `members` pagination (`marker`, `count`, `query`, `member_type`) and ensured permission denials return `Err(ClientError::Api(_))` without wiping cached chat metadata.
+- **G03:** `ChatsApi::leave` now removes the chat from `ClientCache` and SQLite `chats` (keeping message history separate) and marks `left_chat:<id>` in `sync_markers` so stale snapshots cannot resurrect membership across DB reopen until an explicit `join_by_link`.
+- **G04:** `add_members`, `remove_members`, `join_by_link`, `set_title`, and `create_link` now persist returned `Some(chat)` snapshots to SQLite (reporting storage errors instead of swallowing them) and never create empty snapshots on `None`.
+- **G05:** Verified read-only channel history/mentions and permanent send-failure classification (`OutboxStatus::Failed` without auto-retry storms).
+- **G06:** `ChatsApi::clear` and `ChatsApi::delete` now apply confirmed `last_event_time` boundaries to `ClientCache` and SQLite (removing messages with `time <= last_event_time`, updating `last_message`/`pinned_message`, clearing FTS5 via triggers, keeping newer messages and other chats intact, and leaving deletion tombstones).
+- **B18:** Added standalone synthetic benchmark `benchmarks/harness/src/bin/b18.rs` covering 100/1000/5000 member page decoding, chat upsert, and pin deletion invariants.
+- Public signatures, Cargo features, dependencies, and SQLite schema v4 are unchanged. To roll back, restore the previous SDK revision and lockfile.
+
 ## 0.8.0
 
 - **S01** orders equally timed SQLite FTS hits by sequence, message ID, chat ID and local key. Empty local results cannot establish server history coverage.

@@ -108,6 +108,8 @@ pub struct ClientCache {
     #[serde(skip)]
     pub deleted_tombstones: HashMap<i64, HashSet<i64>>,
     #[serde(skip)]
+    pub(crate) left_chats: HashSet<i64>,
+    #[serde(skip)]
     pub transcriptions: HashMap<(i64, i64, i64), TranscriptionEntry>,
     pub last_cid: i64,
 }
@@ -678,6 +680,9 @@ impl ClientCache {
     pub fn upsert_chat(&mut self, mut incoming: Chat) {
         incoming.new_messages = incoming.new_messages.max(0);
         let chat_id = incoming.id;
+        if self.left_chats.contains(&chat_id) {
+            return;
+        }
         if let Some(existing) = self.chats.get(&chat_id) {
             if incoming.participants.is_empty() && !existing.participants.is_empty() {
                 incoming.participants = existing.participants.clone();
@@ -708,7 +713,59 @@ impl ClientCache {
         {
             incoming.last_message = self.latest_non_tombstoned_message(chat_id);
         }
+        if incoming
+            .pinned_message
+            .as_ref()
+            .is_some_and(|m| m.id != 0 && self.is_tombstoned(chat_id, m.id))
+        {
+            incoming.pinned_message = None;
+        }
         self.chats.insert(chat_id, incoming);
+    }
+
+    pub(crate) fn mark_chat_left(&mut self, chat_id: i64) {
+        self.left_chats.insert(chat_id);
+        self.chats.remove(&chat_id);
+    }
+
+    pub(crate) fn clear_chat_left(&mut self, chat_id: i64) {
+        self.left_chats.remove(&chat_id);
+    }
+
+    pub(crate) fn clear_chat_messages_up_to(&mut self, chat_id: i64, last_event_time: i64) {
+        let mut removed_ids = Vec::new();
+        let new_last = if let Some(list) = self.messages.get_mut(&chat_id) {
+            for cm in list.iter() {
+                if cm.msg.time <= last_event_time && cm.msg.id != 0 {
+                    removed_ids.push(cm.msg.id);
+                }
+            }
+            list.retain(|cm| cm.msg.time > last_event_time);
+            list.last().map(|cm| cm.msg.clone())
+        } else {
+            None
+        };
+        if !removed_ids.is_empty() {
+            let tombstones = self.deleted_tombstones.entry(chat_id).or_default();
+            tombstones.extend(removed_ids.iter().copied());
+        }
+        let id_set: HashSet<i64> = removed_ids.into_iter().collect();
+        if let Some(chat) = self.chats.get_mut(&chat_id) {
+            let last_removed = chat
+                .last_message
+                .as_ref()
+                .is_some_and(|m| m.time <= last_event_time || id_set.contains(&m.id));
+            if last_removed {
+                chat.last_message = new_last;
+            }
+            let pinned_removed = chat
+                .pinned_message
+                .as_ref()
+                .is_some_and(|m| m.time <= last_event_time || id_set.contains(&m.id));
+            if pinned_removed {
+                chat.pinned_message = None;
+            }
+        }
     }
 
     fn is_tombstoned(&self, chat_id: i64, message_id: i64) -> bool {
@@ -870,6 +927,14 @@ impl ClientCache {
                 .unwrap_or(false)
             {
                 chat.last_message = new_last;
+            }
+            if chat
+                .pinned_message
+                .as_ref()
+                .map(|m| id_set.contains(&m.id))
+                .unwrap_or(false)
+            {
+                chat.pinned_message = None;
             }
         }
     }

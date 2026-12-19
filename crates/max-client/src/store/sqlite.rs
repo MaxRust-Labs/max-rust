@@ -472,17 +472,35 @@ impl SqliteStore {
     }
 
     pub async fn upsert_chat(&self, chat: &Chat) -> Result<(), StoreError> {
+        let left_key = format!("left_chat:{}", chat.id);
+        let is_left = sqlx::query("SELECT 1 FROM sync_markers WHERE key = ? LIMIT 1")
+            .bind(&left_key)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?
+            .is_some();
+        if is_left {
+            return Ok(());
+        }
         let mut sanitized = chat.clone();
-        if sanitized
+        if let Some(last_id) = sanitized
             .last_message
             .as_ref()
-            .is_some_and(|m| m.id != 0)
+            .map(|m| m.id)
+            .filter(|&id| id != 0)
         {
-            if let Some(last_id) = sanitized.last_message.as_ref().map(|m| m.id) {
-                let tombstoned = self.is_message_deleted_tombstone(chat.id, last_id).await?;
-                if tombstoned {
-                    sanitized.last_message = self.latest_message_in_db(chat.id).await?;
-                }
+            if self.is_message_deleted_tombstone(chat.id, last_id).await? {
+                sanitized.last_message = self.latest_message_in_db(chat.id).await?;
+            }
+        }
+        if let Some(pinned_id) = sanitized
+            .pinned_message
+            .as_ref()
+            .map(|m| m.id)
+            .filter(|&id| id != 0)
+        {
+            if self.is_message_deleted_tombstone(chat.id, pinned_id).await? {
+                sanitized.pinned_message = None;
             }
         }
         let json =
@@ -868,6 +886,10 @@ impl SqliteStore {
                 .last_message
                 .as_ref()
                 .is_some_and(|m| message_ids.contains(&m.id));
+            let deleted_pinned = chat
+                .pinned_message
+                .as_ref()
+                .is_some_and(|m| message_ids.contains(&m.id));
             if deleted_last {
                 let next_row = sqlx::query(
                     "SELECT payload_json FROM messages
@@ -889,6 +911,11 @@ impl SqliteStore {
                     }
                     None => None,
                 };
+            }
+            if deleted_pinned {
+                chat.pinned_message = None;
+            }
+            if deleted_last || deleted_pinned {
                 let updated_json =
                     serde_json::to_string(&chat).map_err(|e| StoreError::Serde(e.to_string()))?;
                 sqlx::query("UPDATE chats SET payload_json = ? WHERE chat_id = ?")
@@ -900,6 +927,158 @@ impl SqliteStore {
             }
         }
         tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    pub(crate) async fn remove_chat(&self, chat_id: i64) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        sqlx::query("DELETE FROM chats WHERE chat_id = ?")
+            .bind(chat_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        sqlx::query("INSERT OR REPLACE INTO sync_markers (key, value) VALUES (?, '1')")
+            .bind(format!("left_chat:{chat_id}"))
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    pub(crate) async fn clear_chat_left(&self, chat_id: i64) -> Result<(), StoreError> {
+        sqlx::query("DELETE FROM sync_markers WHERE key = ?")
+            .bind(format!("left_chat:{chat_id}"))
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    pub(crate) async fn clear_chat_history(
+        &self,
+        chat_id: i64,
+        last_event_time: i64,
+    ) -> Result<(), StoreError> {
+        let now = SystemClock.now_millis();
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        Self::clear_messages_tx(&mut tx, chat_id, last_event_time, now).await?;
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    pub(crate) async fn delete_chat(
+        &self,
+        chat_id: i64,
+        last_event_time: i64,
+    ) -> Result<(), StoreError> {
+        let now = SystemClock.now_millis();
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        Self::clear_messages_tx(&mut tx, chat_id, last_event_time, now).await?;
+        sqlx::query("DELETE FROM chats WHERE chat_id = ?")
+            .bind(chat_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        sqlx::query("INSERT OR REPLACE INTO sync_markers (key, value) VALUES (?, '1')")
+            .bind(format!("left_chat:{chat_id}"))
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn clear_messages_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        chat_id: i64,
+        last_event_time: i64,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let rows = sqlx::query(
+            "SELECT message_id FROM messages WHERE chat_id = ? AND time <= ? AND message_id != 0",
+        )
+        .bind(chat_id)
+        .bind(last_event_time)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        let mut removed_ids = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mid: i64 = row.try_get("message_id").map_err(map_sqlx_err)?;
+            removed_ids.push(mid);
+            sqlx::query(
+                "INSERT OR REPLACE INTO deleted_messages (chat_id, message_id, deleted_at)
+                 VALUES (?, ?, ?)",
+            )
+            .bind(chat_id)
+            .bind(mid)
+            .bind(now_ms)
+            .execute(&mut **tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
+        sqlx::query("DELETE FROM messages WHERE chat_id = ? AND time <= ?")
+            .bind(chat_id)
+            .bind(last_event_time)
+            .execute(&mut **tx)
+            .await
+            .map_err(map_sqlx_err)?;
+
+        if let Some(chat_row) =
+            sqlx::query("SELECT payload_json FROM chats WHERE chat_id = ?")
+                .bind(chat_id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(map_sqlx_err)?
+        {
+            let raw: String = chat_row.try_get("payload_json").map_err(map_sqlx_err)?;
+            let mut chat: Chat =
+                serde_json::from_str(&raw).map_err(|e| StoreError::Serde(e.to_string()))?;
+            let last_cleared = chat
+                .last_message
+                .as_ref()
+                .is_some_and(|m| m.time <= last_event_time || removed_ids.contains(&m.id));
+            let pinned_cleared = chat
+                .pinned_message
+                .as_ref()
+                .is_some_and(|m| m.time <= last_event_time || removed_ids.contains(&m.id));
+            if last_cleared {
+                let next_row = sqlx::query(
+                    "SELECT payload_json FROM messages
+                     WHERE chat_id = ?
+                     ORDER BY time DESC, seq DESC, message_id DESC
+                     LIMIT 1",
+                )
+                .bind(chat_id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(map_sqlx_err)?;
+                chat.last_message = match next_row {
+                    Some(r) => {
+                        let mraw: String = r.try_get("payload_json").map_err(map_sqlx_err)?;
+                        Some(
+                            serde_json::from_str(&mraw)
+                                .map_err(|e| StoreError::Serde(e.to_string()))?,
+                        )
+                    }
+                    None => None,
+                };
+            }
+            if pinned_cleared {
+                chat.pinned_message = None;
+            }
+            if last_cleared || pinned_cleared {
+                let updated_json =
+                    serde_json::to_string(&chat).map_err(|e| StoreError::Serde(e.to_string()))?;
+                sqlx::query("UPDATE chats SET payload_json = ? WHERE chat_id = ?")
+                    .bind(updated_json)
+                    .bind(chat_id)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(map_sqlx_err)?;
+            }
+        }
         Ok(())
     }
 
@@ -1498,6 +1677,20 @@ impl SqliteStore {
         cache: &mut ClientCache,
         per_chat_messages: i64,
     ) -> Result<(), StoreError> {
+        let left_rows =
+            sqlx::query("SELECT key FROM sync_markers WHERE key LIKE 'left_chat:%'")
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?;
+        for row in left_rows {
+            let key: String = row.try_get("key").map_err(map_sqlx_err)?;
+            if let Some(id_str) = key.strip_prefix("left_chat:") {
+                if let Ok(cid) = id_str.parse::<i64>() {
+                    cache.left_chats.insert(cid);
+                }
+            }
+        }
+
         let chat_rows = sqlx::query("SELECT payload_json FROM chats")
             .fetch_all(&self.pool)
             .await
