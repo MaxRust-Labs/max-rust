@@ -96,6 +96,8 @@ pub(crate) struct SharedState {
     pub(crate) shutting_down: AtomicBool,
     #[cfg(feature = "sqlite")]
     pub(crate) outbox_flushing: AtomicBool,
+    #[cfg(feature = "media")]
+    pub(crate) http: Option<reqwest::Client>,
 }
 
 struct PendingRpc {
@@ -407,6 +409,13 @@ pub(crate) async fn spawn_client(
         shutting_down: AtomicBool::new(false),
         #[cfg(feature = "sqlite")]
         outbox_flushing: AtomicBool::new(false),
+        #[cfg(feature = "media")]
+        http: reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::limited(5))
+            .build()
+            .ok(),
     });
 
     #[cfg(feature = "sqlite")]

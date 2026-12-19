@@ -879,7 +879,10 @@ impl<'a> MediaApi<'a> {
     }
 
     #[cfg(feature = "media")]
-    fn http_client(&self) -> Result<reqwest::Client, ClientError> {
+    pub(crate) fn http_client(&self) -> Result<reqwest::Client, ClientError> {
+        if let Some(client) = &self.client.shared.http {
+            return Ok(client.clone());
+        }
         reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(15))
             .read_timeout(std::time::Duration::from_secs(60))
@@ -890,7 +893,7 @@ impl<'a> MediaApi<'a> {
 }
 
 #[cfg(feature = "media")]
-fn validate_http_url(url: &str) -> Result<(), ClientError> {
+pub(crate) fn validate_http_url(url: &str) -> Result<(), ClientError> {
     let trimmed = url.trim();
     if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
         Ok(())

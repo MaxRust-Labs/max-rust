@@ -92,12 +92,16 @@ impl<'a> StickersApi<'a> {
             .map(|i| i.url.clone())
             .or(upload.url)
             .ok_or_else(|| ClientError::Http("STICKER_UPLOAD returned no upload URL".to_owned()))?;
+        crate::api::media::validate_http_url(&target_url)?;
         let sticker_id = upload.info.first().map(|i| i.sticker_id).unwrap_or(0);
         let token = upload.info.first().and_then(|i| i.token.clone());
 
         let part = reqwest::multipart::Part::bytes(bytes).file_name(filename.to_owned());
         let form = reqwest::multipart::Form::new().part("file", part);
-        let resp = reqwest::Client::new()
+        let resp = self
+            .client
+            .media()
+            .http_client()?
             .post(&target_url)
             .multipart(form)
             .send()
