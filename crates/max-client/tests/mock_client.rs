@@ -2393,3 +2393,102 @@ async fn c06_folder_reorder_preserves_order_on_failure_and_dedups_on_success() {
 
     client.shutdown().await;
 }
+
+#[tokio::test]
+async fn c07_pin_message_updates_cache_and_preserves_state_on_rejection() {
+    use max_proto::payload::{ChatUpdateRequest, ChatUpdateResponse};
+
+    let pin_calls = Arc::new(AtomicUsize::new(0));
+    let pc = Arc::clone(&pin_calls);
+
+    let connector = MockConnector::new(move |_idx, stream| {
+        let pc = Arc::clone(&pc);
+        async move {
+            let (mut r, mut w) = split_server(stream);
+            perform_mock_handshake(&mut r, &mut w).await;
+
+            while let Ok(pkt) = r.recv_packet().await {
+                if pkt.opcode_enum() == Opcode::ChatUpdate {
+                    let req: ChatUpdateRequest = pkt.decode_msgpack().unwrap();
+                    assert_eq!(req.chat_id, 0);
+                    assert_eq!(req.pin_message_id, Some(42));
+                    assert_eq!(req.notify_pin, Some(true));
+                    let n = pc.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        let resp = ChatUpdateResponse {
+                            chat: Some(Chat {
+                                id: 0,
+                                chat_type: "DIALOG".to_owned(),
+                                pinned_message: Some(Box::new(Message {
+                                    id: 42,
+                                    text: "Pinned note".to_owned(),
+                                    ..Default::default()
+                                })),
+                                ..Default::default()
+                            }),
+                        };
+                        w.send_packet(
+                            &Packet::from_msgpack(
+                                PacketCmd::ResponseOk,
+                                pkt.seq,
+                                Opcode::ChatUpdate,
+                                &resp,
+                            )
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    } else {
+                        let err = TamError {
+                            error: "chat.denied".to_owned(),
+                            ..Default::default()
+                        };
+                        w.send_packet(
+                            &Packet::from_msgpack(
+                                PacketCmd::ResponseErr,
+                                pkt.seq,
+                                Opcode::ChatUpdate,
+                                &err,
+                            )
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                }
+            }
+        }
+    });
+
+    let client = MaxClient::builder()
+        .store(logged_in_store())
+        .connector(connector)
+        .connect()
+        .await
+        .unwrap();
+
+    let resp = client.chats().pin_message(0, 42, true).await.unwrap();
+    assert_eq!(
+        resp.chat.and_then(|c| c.pinned_message).map(|m| m.id),
+        Some(42)
+    );
+    assert_eq!(
+        client.cache().read().unwrap().chats[&0]
+            .pinned_message
+            .as_ref()
+            .map(|m| m.id),
+        Some(42)
+    );
+
+    // Server rejection must not clear the confirmed pinned message.
+    assert!(client.chats().pin_message(0, 42, true).await.is_err());
+    assert_eq!(
+        client.cache().read().unwrap().chats[&0]
+            .pinned_message
+            .as_ref()
+            .map(|m| m.id),
+        Some(42)
+    );
+
+    client.shutdown().await;
+}
