@@ -53,9 +53,6 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run clippy with optional features
-        # Advisory until pre-existing v0.3.1 lints under optional features are resolved
-        # (runtime.rs collapsible_if, pub sqlite.rs::enqueue_outbox_with_meta too_many_arguments).
-        continue-on-error: true
         run: cargo clippy --locked -p max-client --features sqlite,media,media-encode,proxy,e2ee --all-targets -- -D warnings
 
   governance:

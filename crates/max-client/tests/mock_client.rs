@@ -1845,7 +1845,6 @@ async fn sdk_02_lag_reconcile_restores_snapshot_with_settle_window() {
                             new_messages: 4,
                             ..Default::default()
                         }],
-                        ..Default::default()
                     };
                     w.send_packet(
                         &Packet::from_msgpack(PacketCmd::ResponseOk, pkt.seq, Opcode::ChatInfo, &resp)

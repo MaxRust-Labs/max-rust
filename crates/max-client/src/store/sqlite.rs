@@ -1557,6 +1557,8 @@ impl SqliteStore {
         .await
     }
 
+    // Preserved public signature for v0.3.x compatibility; refactor to a params struct in an API-approved PR.
+    #[allow(clippy::too_many_arguments)]
     pub async fn enqueue_outbox_with_meta(
         &self,
         chat_id: i64,

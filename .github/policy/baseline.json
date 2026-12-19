@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generated_from_sha": "1302e1c3dde22167736c412999b418bb97d4d43e",
+  "generated_from_sha": "c0c2293c62aa1506ad3df3840e1a1cf53803c162",
   "workspace_deps": {
     "max-client": [
       "max-core",
@@ -84,6 +84,7 @@
       "let_discard": 1
     },
     "crates/max-client/src/store/sqlite.rs": {
+      "allow": 1,
       "unwrap": 5
     },
     "crates/max-core/src/traits.rs": {
