@@ -219,38 +219,72 @@ impl MaxClient {
 
     /// Reconcile chats, folders, and an optional active chat snapshot after broadcast lag or reconnect,
     /// respecting Komet's 2-minute settle window before marking missing settled rows deleted.
+    /// Retries retryable folder/chat-info failures once and returns an error if any step fails.
     pub async fn reconcile_after_lag(&self, active_chat_id: Option<i64>) -> Result<(), ClientError> {
         #[cfg(feature = "sqlite")]
         use std::collections::HashSet;
         use max_core::{Clock, SystemClock};
 
+        let mut first_err: Option<ClientError> = None;
+
         let sync = self.shared.cache.read().unwrap().folder_sync;
-        if let Ok(_f_resp) = self.folders().list(sync).await {
-            #[cfg(feature = "sqlite")]
-            if let Some(sqlite) = &self.shared.sqlite {
-                crate::runtime::report_storage_error(
-                    &self.shared,
-                    "save_folders",
-                    sqlite
-                        .save_folders(_f_resp.folder_sync, &_f_resp.folders, &_f_resp.folders_order)
-                        .await,
-                );
+        let folders_res = match self.folders().list(sync).await {
+            Err(err) if err.is_retryable() => self.folders().list(sync).await,
+            other => other,
+        };
+        match folders_res {
+            Ok(_f_resp) => {
+                #[cfg(feature = "sqlite")]
+                if let Some(sqlite) = &self.shared.sqlite {
+                    crate::runtime::report_storage_error(
+                        &self.shared,
+                        "save_folders",
+                        sqlite
+                            .save_folders(
+                                _f_resp.folder_sync,
+                                &_f_resp.folders,
+                                &_f_resp.folders_order,
+                            )
+                            .await,
+                    );
+                }
+            }
+            Err(err) => {
+                self.emit_reconcile_error(Opcode::FoldersGet, &err);
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
             }
         }
 
         let chat_ids: Vec<i64> = {
             let cache = self.shared.cache.read().unwrap();
-            cache.chats.keys().copied().collect()
+            let mut ids: Vec<i64> = cache.chats.keys().copied().collect();
+            ids.sort_unstable();
+            ids
         };
         for chunk in chat_ids.chunks(100) {
-            if let Ok(_info_resp) = self.chats().info(chunk.to_vec()).await {
-                #[cfg(feature = "sqlite")]
-                if let Some(sqlite) = &self.shared.sqlite {
-                    crate::runtime::report_storage_error(
-                        &self.shared,
-                        "upsert_chats",
-                        sqlite.upsert_chats(&_info_resp.chats).await,
-                    );
+            let chunk_vec = chunk.to_vec();
+            let info_res = match self.chats().info(chunk_vec.clone()).await {
+                Err(err) if err.is_retryable() => self.chats().info(chunk_vec).await,
+                other => other,
+            };
+            match info_res {
+                Ok(_info_resp) => {
+                    #[cfg(feature = "sqlite")]
+                    if let Some(sqlite) = &self.shared.sqlite {
+                        crate::runtime::report_storage_error(
+                            &self.shared,
+                            "upsert_chats",
+                            sqlite.upsert_chats(&_info_resp.chats).await,
+                        );
+                    }
+                }
+                Err(err) => {
+                    self.emit_reconcile_error(Opcode::ChatInfo, &err);
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
                 }
             }
         }
@@ -319,6 +353,21 @@ impl MaxClient {
                 }
             }
         }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
         Ok(())
+    }
+
+    fn emit_reconcile_error(&self, opcode: Opcode, err: &ClientError) {
+        let api_error = match err {
+            ClientError::Api(tam) => Some(tam.clone()),
+            _ => None,
+        };
+        drop(self.shared.updates_tx.send(Update::Error {
+            opcode: Some(opcode),
+            error: err.to_string(),
+            api_error,
+        }));
     }
 }
