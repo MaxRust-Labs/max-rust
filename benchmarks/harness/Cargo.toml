@@ -32,3 +32,8 @@ path = "src/bin/verify_and_meta.rs"
 [[bench]]
 name = "sdk_bench"
 harness = false
+
+[[bin]]
+name = "b17"
+path = "src/bin/b17.rs"
+required-features = ["sqlite"]
