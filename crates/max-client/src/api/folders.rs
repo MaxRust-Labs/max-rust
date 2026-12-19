@@ -4,6 +4,7 @@ use max_proto::payload::{
 };
 use max_proto::Opcode;
 
+use crate::cache::dedup_folder_order;
 use crate::error::ClientError;
 use crate::MaxClient;
 
@@ -19,7 +20,10 @@ impl<'a> FoldersApi<'a> {
     pub async fn list(&self, folder_sync: i64) -> Result<FoldersGetResponse, ClientError> {
         let req = FoldersGetRequest { folder_sync };
         let resp: FoldersGetResponse = self.client.raw_rpc(Opcode::FoldersGet, &req).await?;
-        self.apply_folder_state(resp.folder_sync, &resp.folders, &resp.folders_order);
+        let changed = self.apply_folder_state(resp.folder_sync, &resp.folders, &resp.folders_order);
+        if changed {
+            self.persist_cache_folders().await?;
+        }
         Ok(resp)
     }
 
@@ -29,25 +33,6 @@ impl<'a> FoldersApi<'a> {
     ) -> Result<FoldersGetResponse, ClientError> {
         let req = FoldersGetByIdRequest { folder_ids };
         let resp: FoldersGetResponse = self.client.raw_rpc(Opcode::FoldersGetById, &req).await?;
-        #[cfg(feature = "sqlite")]
-        let (sync, all_folders, order) = {
-            let mut cache = self.client.shared.cache.write().unwrap();
-            for folder in &resp.folders {
-                if let Some(pos) = cache.folders.iter().position(|f| f.id == folder.id) {
-                    cache.folders[pos] = folder.clone();
-                } else {
-                    cache.folders.push(folder.clone());
-                }
-            }
-            if !resp.folders_order.is_empty() {
-                cache.folders_order = resp.folders_order.clone();
-            }
-            if resp.folder_sync != 0 {
-                cache.folder_sync = resp.folder_sync;
-            }
-            (cache.folder_sync, cache.folders.clone(), cache.folders_order.clone())
-        };
-        #[cfg(not(feature = "sqlite"))]
         {
             let mut cache = self.client.shared.cache.write().unwrap();
             for folder in &resp.folders {
@@ -58,16 +43,13 @@ impl<'a> FoldersApi<'a> {
                 }
             }
             if !resp.folders_order.is_empty() {
-                cache.folders_order = resp.folders_order.clone();
+                cache.folders_order = dedup_folder_order(&resp.folders_order);
             }
             if resp.folder_sync != 0 {
                 cache.folder_sync = resp.folder_sync;
             }
         }
-        #[cfg(feature = "sqlite")]
-        if let Some(sqlite) = self.client.shared.sqlite.clone() {
-            sqlite.save_folders(sync, &all_folders, &order).await?;
-        }
+        self.persist_cache_folders().await?;
         Ok(resp)
     }
 
@@ -77,17 +59,22 @@ impl<'a> FoldersApi<'a> {
     ) -> Result<FoldersUpdateResponse, ClientError> {
         let resp: FoldersUpdateResponse = self.client.raw_rpc(Opcode::FoldersUpdate, &req).await?;
         if !resp.folders.is_empty() || resp.folder_sync != 0 {
-            self.apply_folder_state(resp.folder_sync, &resp.folders, &resp.folders_order);
+            if self.apply_folder_state(resp.folder_sync, &resp.folders, &resp.folders_order) {
+                self.persist_cache_folders().await?;
+            }
         } else if let Some(folder) = &resp.folder {
-            let mut cache = self.client.shared.cache.write().unwrap();
-            if let Some(pos) = cache.folders.iter().position(|f| f.id == folder.id) {
-                cache.folders[pos] = folder.clone();
-            } else {
-                cache.folders.push(folder.clone());
-                if !cache.folders_order.contains(&folder.id) {
-                    cache.folders_order.push(folder.id.clone());
+            {
+                let mut cache = self.client.shared.cache.write().unwrap();
+                if let Some(pos) = cache.folders.iter().position(|f| f.id == folder.id) {
+                    cache.folders[pos] = folder.clone();
+                } else {
+                    cache.folders.push(folder.clone());
+                    if !cache.folders_order.contains(&folder.id) {
+                        cache.folders_order.push(folder.id.clone());
+                    }
                 }
             }
+            self.persist_cache_folders().await?;
         }
         Ok(resp)
     }
@@ -97,15 +84,25 @@ impl<'a> FoldersApi<'a> {
         folders_order: Vec<String>,
         folder_sync: Option<i64>,
     ) -> Result<FoldersUpdateResponse, ClientError> {
+        let deduped_req_order = dedup_folder_order(&folders_order);
         let req = FoldersReorderRequest {
-            folders_order: folders_order.clone(),
+            folders_order: deduped_req_order.clone(),
             folder_sync,
         };
         let resp: FoldersUpdateResponse = self.client.raw_rpc(Opcode::FoldersReorder, &req).await?;
         if !resp.folders.is_empty() || !resp.folders_order.is_empty() {
-            self.apply_folder_state(resp.folder_sync, &resp.folders, &resp.folders_order);
+            if self.apply_folder_state(resp.folder_sync, &resp.folders, &resp.folders_order) {
+                self.persist_cache_folders().await?;
+            }
         } else {
-            self.client.shared.cache.write().unwrap().folders_order = folders_order;
+            {
+                let mut cache = self.client.shared.cache.write().unwrap();
+                cache.folders_order = deduped_req_order;
+                if resp.folder_sync != 0 {
+                    cache.folder_sync = resp.folder_sync;
+                }
+            }
+            self.persist_cache_folders().await?;
         }
         Ok(resp)
     }
@@ -119,11 +116,16 @@ impl<'a> FoldersApi<'a> {
         };
         let resp: FoldersUpdateResponse = self.client.raw_rpc(Opcode::FoldersDelete, &req).await?;
         if !resp.folders.is_empty() || resp.folder_sync != 0 {
-            self.apply_folder_state(resp.folder_sync, &resp.folders, &resp.folders_order);
+            if self.apply_folder_state(resp.folder_sync, &resp.folders, &resp.folders_order) {
+                self.persist_cache_folders().await?;
+            }
         } else {
-            let mut cache = self.client.shared.cache.write().unwrap();
-            cache.folders.retain(|f| !folder_ids.contains(&f.id));
-            cache.folders_order.retain(|id| !folder_ids.contains(id));
+            {
+                let mut cache = self.client.shared.cache.write().unwrap();
+                cache.folders.retain(|f| !folder_ids.contains(&f.id));
+                cache.folders_order.retain(|id| !folder_ids.contains(id));
+            }
+            self.persist_cache_folders().await?;
         }
         Ok(resp)
     }
@@ -133,13 +135,34 @@ impl<'a> FoldersApi<'a> {
         folder_sync: i64,
         folders: &[max_proto::payload::Folder],
         folders_order: &[String],
-    ) {
+    ) -> bool {
         let mut cache = self.client.shared.cache.write().unwrap();
         if folders.is_empty() && !cache.folders.is_empty() && folder_sync == cache.folder_sync {
-            return;
+            return false;
         }
         cache.folder_sync = folder_sync;
-        cache.folders = folders.to_vec();
-        cache.folders_order = folders_order.to_vec();
+        if !folders.is_empty() || folders_order.is_empty() {
+            cache.folders = folders.to_vec();
+        }
+        if !folders_order.is_empty() || cache.folders.is_empty() {
+            cache.folders_order = dedup_folder_order(folders_order);
+        }
+        true
+    }
+
+    async fn persist_cache_folders(&self) -> Result<(), ClientError> {
+        #[cfg(feature = "sqlite")]
+        if let Some(sqlite) = self.client.shared.sqlite.clone() {
+            let (sync, all_folders, order) = {
+                let cache = self.client.shared.cache.read().unwrap();
+                (
+                    cache.folder_sync,
+                    cache.folders.clone(),
+                    cache.folders_order.clone(),
+                )
+            };
+            sqlite.save_folders(sync, &all_folders, &order).await?;
+        }
+        Ok(())
     }
 }

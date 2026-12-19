@@ -1419,8 +1419,9 @@ impl SqliteStore {
         folders: &[Folder],
         order: &[String],
     ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         sqlx::query("DELETE FROM folders")
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(map_sqlx_err)?;
 
@@ -1433,16 +1434,30 @@ impl SqliteStore {
             .bind(&folder.id)
             .bind(idx as i64)
             .bind(json)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(map_sqlx_err)?;
         }
 
-        self.set_sync_marker("folder_sync", &folder_sync.to_string())
-            .await?;
+        sqlx::query(
+            "INSERT INTO sync_markers (key, value) VALUES ('folder_sync', ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(folder_sync.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
         let order_json =
             serde_json::to_string(order).map_err(|e| StoreError::Serde(e.to_string()))?;
-        self.set_sync_marker("folders_order", &order_json).await?;
+        sqlx::query(
+            "INSERT INTO sync_markers (key, value) VALUES ('folders_order', ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(order_json)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        tx.commit().await.map_err(map_sqlx_err)?;
         Ok(())
     }
 
@@ -2424,6 +2439,52 @@ mod tests {
             let mut cache = ClientCache::new();
             store.hydrate_cache(&mut cache, 50).await.unwrap();
             assert!(cache.chats[&77].last_message.is_none());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn c06_folders_reorder_and_sync_survive_reopen_atomically() {
+        let dir = std::env::temp_dir().join(format!(
+            "max_rust_c06_{}_{}",
+            std::process::id(),
+            SystemClock.now_millis()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("c06.db");
+
+        let folders = vec![
+            Folder {
+                id: "a".to_owned(),
+                title: "A".to_owned(),
+                ..Default::default()
+            },
+            Folder {
+                id: "b".to_owned(),
+                title: "B".to_owned(),
+                ..Default::default()
+            },
+        ];
+        {
+            let store = SqliteStore::open(&db_path).await.unwrap();
+            store
+                .save_folders(5, &folders, &["b".to_owned(), "a".to_owned()])
+                .await
+                .unwrap();
+            // Repeated save replaces atomically without duplicating rows.
+            store
+                .save_folders(6, &folders, &["a".to_owned(), "b".to_owned()])
+                .await
+                .unwrap();
+        }
+        {
+            let store = SqliteStore::open(&db_path).await.unwrap();
+            let mut cache = ClientCache::new();
+            store.hydrate_cache(&mut cache, 10).await.unwrap();
+            assert_eq!(cache.folder_sync, 6);
+            assert_eq!(cache.folders.len(), 2);
+            assert_eq!(cache.folders_order, vec!["a", "b"]);
         }
 
         let _ = std::fs::remove_dir_all(&dir);

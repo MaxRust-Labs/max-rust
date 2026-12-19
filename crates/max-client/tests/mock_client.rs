@@ -2261,3 +2261,135 @@ async fn c04_reconcile_after_lag_reports_partial_and_total_failures_and_retries(
 
     client.shutdown().await;
 }
+
+#[tokio::test]
+async fn c06_folder_reorder_preserves_order_on_failure_and_dedups_on_success() {
+    use std::sync::atomic::AtomicU32;
+    use max_proto::payload::FoldersUpdateResponse;
+
+    let reorder_attempts = Arc::new(AtomicU32::new(0));
+    let ra = Arc::clone(&reorder_attempts);
+
+    let connector = MockConnector::new(move |_idx, stream| {
+        let ra = Arc::clone(&ra);
+        async move {
+            let (mut r, mut w) = split_server(stream);
+            perform_mock_handshake(&mut r, &mut w).await;
+
+            while let Ok(pkt) = r.recv_packet().await {
+                match pkt.opcode_enum() {
+                    Opcode::FoldersGet => {
+                        let resp = FoldersGetResponse {
+                            folder_sync: 4,
+                            folders: vec![
+                                Folder {
+                                    id: "f1".to_owned(),
+                                    title: "F1".to_owned(),
+                                    ..Default::default()
+                                },
+                                Folder {
+                                    id: "f2".to_owned(),
+                                    title: "F2".to_owned(),
+                                    ..Default::default()
+                                },
+                            ],
+                            folders_order: vec!["f1".to_owned(), "f2".to_owned()],
+                        };
+                        w.send_packet(
+                            &Packet::from_msgpack(
+                                PacketCmd::ResponseOk,
+                                pkt.seq,
+                                Opcode::FoldersGet,
+                                &resp,
+                            )
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    Opcode::FoldersReorder => {
+                        let n = ra.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            let err = TamError {
+                                error: "chat.denied".to_owned(),
+                                ..Default::default()
+                            };
+                            w.send_packet(
+                                &Packet::from_msgpack(
+                                    PacketCmd::ResponseErr,
+                                    pkt.seq,
+                                    Opcode::FoldersReorder,
+                                    &err,
+                                )
+                                .unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        } else {
+                            let resp = FoldersUpdateResponse {
+                                folder_sync: 5,
+                                folders: Vec::new(),
+                                folders_order: vec![
+                                    "f2".to_owned(),
+                                    "f1".to_owned(),
+                                    "f2".to_owned(),
+                                ],
+                                ..Default::default()
+                            };
+                            w.send_packet(
+                                &Packet::from_msgpack(
+                                    PacketCmd::ResponseOk,
+                                    pkt.seq,
+                                    Opcode::FoldersReorder,
+                                    &resp,
+                                )
+                                .unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+
+    let client = MaxClient::builder()
+        .store(logged_in_store())
+        .connector(connector)
+        .connect()
+        .await
+        .unwrap();
+
+    client.folders().list(0).await.unwrap();
+    assert_eq!(
+        client.cache().read().unwrap().folders_order,
+        vec!["f1", "f2"]
+    );
+
+    // Failed reorder must keep original order.
+    assert!(client
+        .folders()
+        .reorder(vec!["f2".to_owned(), "f1".to_owned()], Some(4))
+        .await
+        .is_err());
+    assert_eq!(
+        client.cache().read().unwrap().folders_order,
+        vec!["f1", "f2"]
+    );
+
+    // Successful retry with duplicate IDs deduplicates and keeps existing folder entries.
+    client
+        .folders()
+        .reorder(vec!["f2".to_owned(), "f1".to_owned()], Some(4))
+        .await
+        .unwrap();
+    let cache = client.cache().read().unwrap();
+    assert_eq!(cache.folders_order, vec!["f2", "f1"]);
+    assert_eq!(cache.folders.len(), 2);
+    assert_eq!(cache.folder_sync, 5);
+    drop(cache);
+
+    client.shutdown().await;
+}

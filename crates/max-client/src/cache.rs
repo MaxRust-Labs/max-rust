@@ -437,9 +437,17 @@ impl ClientCache {
     }
 
     pub fn apply_folders(&mut self, notif: NotifFolders) {
+        if notif.folders.is_empty()
+            && !self.folders.is_empty()
+            && notif.folder_sync == self.folder_sync
+        {
+            return;
+        }
         self.folder_sync = notif.folder_sync;
         self.folders = notif.folders;
-        self.folders_order = notif.folders_order;
+        if !notif.folders_order.is_empty() || self.folders.is_empty() {
+            self.folders_order = dedup_folder_order(&notif.folders_order);
+        }
     }
 
     pub fn apply_profile(&mut self, notif: &NotifProfile) {
@@ -1137,6 +1145,17 @@ fn sort_messages(list: &mut [CachedMessage]) {
     });
 }
 
+pub(crate) fn dedup_folder_order(order: &[String]) -> Vec<String> {
+    let mut seen = HashSet::with_capacity(order.len());
+    let mut out = Vec::with_capacity(order.len());
+    for id in order {
+        if seen.insert(id.as_str()) {
+            out.push(id.clone());
+        }
+    }
+    out
+}
+
 fn trim_confirmed(list: &mut Vec<CachedMessage>, limit: Option<usize>) {
     let Some(limit) = limit else { return };
     if list.len() <= limit {
@@ -1451,4 +1470,41 @@ fn c03_login_reconnect_snapshot_dedups_counters_and_ties_deterministically() {
     let defaults = SearchLimits::default();
     assert_eq!(defaults.global_count(false), 5);
     assert_eq!(defaults.global_count(true), 20);
+}
+
+#[test]
+fn c06_folders_ignore_empty_same_sync_and_dedup_order() {
+    let mut cache = ClientCache::new();
+    cache.apply_folders(NotifFolders {
+        folder_sync: 10,
+        folders: vec![
+            Folder {
+                id: "work".to_owned(),
+                title: "Work".to_owned(),
+                ..Default::default()
+            },
+            Folder {
+                id: "news".to_owned(),
+                title: "News".to_owned(),
+                ..Default::default()
+            },
+        ],
+        folders_order: vec![
+            "news".to_owned(),
+            "work".to_owned(),
+            "news".to_owned(),
+        ],
+    });
+    assert_eq!(cache.folder_sync, 10);
+    assert_eq!(cache.folders.len(), 2);
+    assert_eq!(cache.folders_order, vec!["news", "work"]);
+
+    // Empty response with the same folder_sync MUST NOT wipe existing folders or order.
+    cache.apply_folders(NotifFolders {
+        folder_sync: 10,
+        folders: Vec::new(),
+        folders_order: Vec::new(),
+    });
+    assert_eq!(cache.folders.len(), 2);
+    assert_eq!(cache.folders_order, vec!["news", "work"]);
 }
