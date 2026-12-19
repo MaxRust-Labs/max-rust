@@ -3224,3 +3224,140 @@ async fn f04_download_cancel_at_10_50_90_percent_and_monotonic_progress() {
     server.await.unwrap();
     client.shutdown().await;
 }
+
+#[cfg(feature = "media")]
+#[tokio::test]
+async fn f05_album_partial_failure_resumes_without_reupload_or_duplicates() {
+    use max_client::{AlbumDraft, AlbumPhotoItem};
+    use max_proto::payload::PhotoUploadResponse;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let http_server = tokio::spawn(async move {
+        // Attempt 1: item 0 OK, item 1 HTTP 500; Attempt 2 (retry): item 1 OK (item 0 NOT re-uploaded!)
+        let responses = [
+            ("200 OK", r#"{"token":"tok_a"}"#),
+            ("500 Internal Server Error", "transient"),
+            ("200 OK", r#"{"token":"tok_b"}"#),
+        ];
+        for (status, body) in responses {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(reply.as_bytes()).await;
+        }
+    });
+
+    let upload_url = format!("http://{addr}/upload");
+    let send_calls = Arc::new(AtomicUsize::new(0));
+    let sc = Arc::clone(&send_calls);
+    let connector = MockConnector::new(move |_idx, stream| {
+        let upload_url = upload_url.clone();
+        let sc = Arc::clone(&sc);
+        async move {
+            let (mut r, mut w) = split_server(stream);
+            perform_mock_handshake(&mut r, &mut w).await;
+            while let Ok(pkt) = r.recv_packet().await {
+                match pkt.opcode_enum() {
+                    Opcode::PhotoUpload => {
+                        let resp = PhotoUploadResponse {
+                            url: upload_url.clone(),
+                        };
+                        w.send_packet(
+                            &Packet::from_msgpack(
+                                PacketCmd::ResponseOk,
+                                pkt.seq,
+                                Opcode::PhotoUpload,
+                                &resp,
+                            )
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    Opcode::MsgSend => {
+                        sc.fetch_add(1, Ordering::SeqCst);
+                        let req: MsgSendRequest = pkt.decode_msgpack().unwrap();
+                        assert_eq!(req.message.cid, 7777);
+                        assert_eq!(req.message.text.as_deref(), Some("Trip"));
+                        assert_eq!(req.message.attaches.len(), 2);
+                        let resp = MsgSendResponse {
+                            chat_id: 0,
+                            message: Some(Message {
+                                id: 601,
+                                time: 1_710_000_050_000,
+                                sender: 10,
+                                cid: Some(7777),
+                                text: "Trip".to_owned(),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        };
+                        w.send_packet(
+                            &Packet::from_msgpack(
+                                PacketCmd::ResponseOk,
+                                pkt.seq,
+                                Opcode::MsgSend,
+                                &resp,
+                            )
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+
+    let client = MaxClient::builder()
+        .store(logged_in_store())
+        .connector(connector)
+        .connect()
+        .await
+        .unwrap();
+
+    let mut draft = AlbumDraft {
+        cid: Some(7777),
+        items: vec![
+            AlbumPhotoItem {
+                filename: "a.jpg".to_owned(),
+                bytes: vec![1, 2],
+                uploaded_token: None,
+            },
+            AlbumPhotoItem {
+                filename: "b.jpg".to_owned(),
+                bytes: vec![3, 4],
+                uploaded_token: None,
+            },
+        ],
+    };
+
+    // First attempt fails on second item -> MSG_SEND NOT called, tok_a cached.
+    assert!(client
+        .media()
+        .upload_and_send_album(0, &mut draft, Some("Trip".to_owned()))
+        .await
+        .is_err());
+    assert_eq!(send_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(draft.items[0].uploaded_token.as_deref(), Some("tok_a"));
+    assert!(draft.items[1].uploaded_token.is_none());
+
+    // Retry uploads ONLY item 1 and publishes exactly once with preserved order & caption.
+    client
+        .media()
+        .upload_and_send_album(0, &mut draft, Some("Trip".to_owned()))
+        .await
+        .unwrap();
+    assert_eq!(send_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(draft.items[1].uploaded_token.as_deref(), Some("tok_b"));
+
+    http_server.await.unwrap();
+    client.shutdown().await;
+}

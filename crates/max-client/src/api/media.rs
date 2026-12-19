@@ -113,6 +113,24 @@ pub fn select_video_url<'a>(
         .map(|(k, v)| (k.as_str(), v.as_str()))
 }
 
+/// One photo entry in a resumable multi-attachment album (`F05`).
+#[cfg(feature = "media")]
+#[derive(Debug, Clone)]
+pub struct AlbumPhotoItem {
+    pub filename: String,
+    pub bytes: Vec<u8>,
+    /// Populated once uploaded so retries do not re-upload already-succeeded items.
+    pub uploaded_token: Option<String>,
+}
+
+/// Resumable photo album state preserving order, caption, stable `cid`, and uploaded tokens (`F05`).
+#[cfg(feature = "media")]
+#[derive(Debug, Clone)]
+pub struct AlbumDraft {
+    pub cid: Option<i64>,
+    pub items: Vec<AlbumPhotoItem>,
+}
+
 /// Parameters for `MediaApi::download_video_to_writer` (`F03`).
 #[cfg(feature = "media")]
 #[derive(Debug, Clone, Default)]
@@ -379,6 +397,48 @@ impl<'a> MediaApi<'a> {
             ClientError::Http(format!("PHOTO_UPLOAD response missing photo token: {json}"))
         })?;
         let mut builder = SendMessageBuilder::new(chat_id).attach(OutgoingAttach::photo(photo_token));
+        if let Some(text) = caption {
+            builder = builder.text(text);
+        }
+        self.client.messages().send(builder).await
+    }
+
+    /// Upload and send a photo album while caching succeeded attachment tokens in `draft` (`F05`).
+    /// If any attachment fails, `MSG_SEND` is NOT called; retrying with the same `draft` uploads
+    /// only the missing attachments and keeps a stable `cid`, ordering, and caption.
+    #[cfg(feature = "media")]
+    pub async fn upload_and_send_album(
+        &self,
+        chat_id: i64,
+        draft: &mut AlbumDraft,
+        caption: Option<String>,
+    ) -> Result<MsgSendResponse, ClientError> {
+        if draft.items.is_empty() {
+            return Err(ClientError::InvalidArgument(
+                "album must contain at least one item".to_owned(),
+            ));
+        }
+        for item in &mut draft.items {
+            if item.uploaded_token.is_some() {
+                continue;
+            }
+            let json = self
+                .upload_photo_bytes(&item.filename, item.bytes.clone())
+                .await?;
+            let token = extract_photo_token(&json).ok_or_else(|| {
+                ClientError::Http(format!("PHOTO_UPLOAD response missing photo token: {json}"))
+            })?;
+            item.uploaded_token = Some(token);
+        }
+        let mut builder = SendMessageBuilder::new(chat_id);
+        if let Some(cid) = draft.cid {
+            builder = builder.cid(cid);
+        }
+        for item in &draft.items {
+            if let Some(tok) = &item.uploaded_token {
+                builder = builder.attach(OutgoingAttach::photo(tok.clone()));
+            }
+        }
         if let Some(text) = caption {
             builder = builder.text(text);
         }
