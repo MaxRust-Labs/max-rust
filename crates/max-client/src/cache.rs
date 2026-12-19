@@ -1365,3 +1365,90 @@ fn c02_deleted_message_does_not_resurrect_in_history_or_preview() {
     assert_eq!(preserved.msg.text, "keep me");
     assert_eq!(preserved.deleted_remotely_at, Some(2_100));
 }
+
+#[test]
+fn c03_login_reconnect_snapshot_dedups_counters_and_ties_deterministically() {
+    use crate::api::chats::SearchLimits;
+
+    let mut cache = ClientCache::new();
+    let base_login = LoginResponse {
+        profile: Some(max_proto::payload::Profile {
+            contact: Contact {
+                id: 10,
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+        chats: vec![
+            Chat {
+                id: 30,
+                chat_type: "CHAT".to_owned(),
+                title: Some("Alpha".to_owned()),
+                last_event_time: 5_000,
+                new_messages: 2,
+                ..Default::default()
+            },
+            Chat {
+                id: 20,
+                chat_type: "CHAT".to_owned(),
+                title: Some("Beta".to_owned()),
+                last_event_time: 5_000,
+                new_messages: 0,
+                ..Default::default()
+            },
+            // Duplicate ID in the same snapshot must still yield one chat per ID.
+            Chat {
+                id: 30,
+                chat_type: "CHAT".to_owned(),
+                title: Some("Alpha".to_owned()),
+                last_event_time: 5_000,
+                new_messages: 3,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    cache.apply_login(&base_login);
+    assert_eq!(cache.chats.len(), 2);
+    assert_eq!(cache.chats[&30].new_messages, 3);
+    assert_eq!(cache.sorted_chat_ids(""), vec![20, 30]);
+
+    // Reconnect snapshot updates counters and moves 30 ahead when its timestamp advances.
+    let reconnect_login = LoginResponse {
+        chats: vec![
+            Chat {
+                id: 20,
+                chat_type: "CHAT".to_owned(),
+                last_event_time: 5_000,
+                new_messages: 1,
+                ..Default::default()
+            },
+            Chat {
+                id: 30,
+                chat_type: "CHAT".to_owned(),
+                last_event_time: 6_000,
+                new_messages: 0,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    cache.apply_login(&reconnect_login);
+    assert_eq!(cache.chats.len(), 2);
+    assert_eq!(cache.chats[&20].new_messages, 1);
+    assert_eq!(cache.chats[&30].new_messages, 0);
+    assert_eq!(cache.chats[&30].title.as_deref(), Some("Alpha"));
+    assert_eq!(cache.sorted_chat_ids(""), vec![30, 20]);
+
+    // Verify SearchLimits::global_count boundaries
+    let limits = SearchLimits {
+        local_collapsed_limit: 3,
+        global_collapsed_limit: 0,
+        global_expanded_limit: 3,
+    };
+    assert_eq!(limits.global_count(false), 1);
+    assert_eq!(limits.global_count(true), 5);
+    let defaults = SearchLimits::default();
+    assert_eq!(defaults.global_count(false), 5);
+    assert_eq!(defaults.global_count(true), 20);
+}

@@ -57,7 +57,12 @@ impl<'a> ChatsApi<'a> {
         Self { client }
     }
 
-    pub async fn info(&self, chat_ids: Vec<i64>) -> Result<ChatInfoResponse, ClientError> {
+    pub async fn info(&self, mut chat_ids: Vec<i64>) -> Result<ChatInfoResponse, ClientError> {
+        chat_ids.sort_unstable();
+        chat_ids.dedup();
+        if chat_ids.is_empty() {
+            return Ok(ChatInfoResponse { chats: Vec::new() });
+        }
         let req = ChatInfoRequest { chat_ids };
         let resp: ChatInfoResponse = self.client.raw_rpc(Opcode::ChatInfo, &req).await?;
         {
