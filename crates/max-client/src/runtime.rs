@@ -1440,6 +1440,15 @@ async fn handle_session_event(
                 .send(Update::DelayedMessageUpdated(notif));
         }
         SessionEvent::TranscriptionUpdated(notif) => {
+            if let Ok(mut cache) = rt.shared.cache.write() {
+                cache.apply_transcription(
+                    notif.chat_id,
+                    notif.message_id,
+                    notif.media_id,
+                    notif.transcription.clone(),
+                    notif.transcription_status,
+                );
+            }
             let _ = rt
                 .shared
                 .updates_tx

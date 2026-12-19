@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.0
+
+- **V01 (voice validation):** Added and exported `validate_voice_input`, rejecting empty audio bytes, non-positive `duration_ms`, and invalid waveform lengths (`0` or `> 128`) before any RPC/HTTP upload inside `MediaApi::send_voice`.
+- **V02 & V03 (FFmpeg hardening):** Replaced colliding temp directory names with unique atomic+timestamp+PID `TempDirGuard` (`Drop` cleanup on all paths), switched temp I/O to `tokio::fs`, added `.kill_on_drop(true)` on every `ffmpeg` child process, rejected empty/corrupt inputs and zero-duration voice decodes without masking, and eliminated all `let _ =` discards in `media.rs`.
+- **V04 (stickers & Lottie):** Capped `.tgs` / Lottie JSON decompression and downloads at 4 MiB (preventing gzip-bomb OOM), validated JSON object root, and verified healthy stickers remain readable alongside missing/corrupt entries.
+- **V05 (polls):** Reconciled `PollsApi::vote` and `PollsApi::updates` messages through `ClientCache::upsert_message` with monotonic `update_time` ordering so out-of-order/repeated events never roll back poll state and server rejections preserve cached state.
+- **V06 (transcribe):** Added `TranscriptionEntry`, `ClientCache::apply_transcription`, and `ClientCache::transcription` keyed strictly by `(chat_id, message_id, media_id)` across both `MessagesApi::transcribe` and `NOTIF_TRANSCRIPTION`, preventing late `Processing`/`Failed`/`MediaNotReady` events from overwriting settled `Success` results or cross-contaminating IDs.
+- **V07 (matrix verification):** Verified full `media` / `media-encode` / non-SQLite / `sqlite,media,media-encode,proxy,e2ee` build and test matrix (no SQLite schema migration required).
+
 ## 0.6.0
 
 - **F01 (`SDK-06`, streaming transfers):** Enabled `reqwest/stream` and `tokio/fs`; added `TransferLimits`, `TransferProgress`, `download_url_to_writer`, `download_url_to_writer_with_controls`, and `upload_{file,photo,video}_from_path` with bounded memory and explicit per-transfer size limits while preserving backward-compatible byte APIs.

@@ -794,6 +794,20 @@ impl<'a> MessagesApi<'a> {
             message_id,
             chat_id,
         };
-        self.client.raw_rpc(Opcode::TranscribeMedia, &req).await
+        let resp: TranscribeMediaResponse =
+            self.client.raw_rpc(Opcode::TranscribeMedia, &req).await?;
+        self.client
+            .shared
+            .cache
+            .write()
+            .map_err(|_| ClientError::Disconnected)?
+            .apply_transcription(
+                chat_id,
+                message_id,
+                media_id,
+                resp.transcription.clone(),
+                resp.transcription_status,
+            );
+        Ok(resp)
     }
 }
