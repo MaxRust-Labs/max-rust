@@ -407,9 +407,7 @@ impl ClientCache {
     }
 
     pub fn apply_presence(&mut self, notif: &NotifPresence) {
-        if notif.user_id != 0 {
-            self.presence.insert(notif.user_id, notif.presence.clone());
-        }
+        self.apply_presence_map([(notif.user_id, notif.presence.clone())]);
     }
 
     pub fn apply_presence_map<I>(&mut self, entries: I)
@@ -417,9 +415,21 @@ impl ClientCache {
         I: IntoIterator<Item = (i64, Presence)>,
     {
         for (uid, pres) in entries {
-            if uid != 0 {
-                self.presence.insert(uid, pres);
+            if uid == 0 {
+                continue;
             }
+            // Only positive timestamps are comparable. An absent/hidden
+            // timestamp must be able to clear a previously online state.
+            let seen = pres.seen_ms();
+            if seen > 0
+                && self
+                    .presence
+                    .get(&uid)
+                    .is_some_and(|old| old.seen_ms() > seen)
+            {
+                continue;
+            }
+            self.presence.insert(uid, pres);
         }
     }
 

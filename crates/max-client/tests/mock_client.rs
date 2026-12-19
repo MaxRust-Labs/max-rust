@@ -3475,3 +3475,6 @@ async fn v05_poll_vote_and_updates_handle_out_of_order_and_rejection() {
 
     client.shutdown().await;
 }
+
+#[path = "mock_client/search_contacts.rs"]
+mod search_contacts;

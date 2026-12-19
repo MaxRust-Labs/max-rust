@@ -47,10 +47,19 @@ impl<'a> SessionsApi<'a> {
     ) -> Result<ProfileUpdateResponse, ClientError> {
         let resp: ProfileUpdateResponse = self.client.raw_rpc(Opcode::Profile, &req).await?;
         if let Some(p) = &resp.profile {
-            let mut cache = self.client.shared.cache.write().unwrap();
-            cache.my_id = p.contact.id;
-            cache.my_name = p.contact.display_name();
-            cache.contacts.insert(p.contact.id, p.contact.clone());
+            {
+                let mut cache = self.client.shared.cache.write().unwrap();
+                cache.my_id = p.contact.id;
+                cache.apply_contacts(vec![p.contact.clone()]);
+            }
+            #[cfg(feature = "sqlite")]
+            if let Some(sqlite) = &self.client.shared.sqlite {
+                crate::runtime::report_storage_error(
+                    &self.client.shared,
+                    "upsert_contact",
+                    sqlite.upsert_contact(&p.contact).await,
+                );
+            }
         }
         Ok(resp)
     }

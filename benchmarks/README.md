@@ -19,11 +19,23 @@ Independent Criterion release-benchmark suite and regression-control pipeline fo
 | `B04` | Outbox enqueue → due → ack cycle | Implemented | Verifies zero leftover/duplicate rows |
 | `B05` | Cache ingest with 25% duplicates, sort, snapshot | Implemented | `message_limit = Some(512)`, dedup invariant |
 | `B07` | Semantics (`MsgSendRequest` MessagePack round-trip) | Implemented | Preserves `cid` and Unicode text |
+| `B17` | Search and contacts | Standalone | SQLite FTS5, paged contact decoding, presence ordering and blocked IDs. Run separately from Criterion |
 | `B02`, `B06`, `B08`–`B16` | Runtime, recovery, edits, media, Opus, circles, stickers, build size, soak | Planned | Require dedicated mock/FFmpeg/soak harnesses |
 
 ## Known Limitations
 - **`v0.3.0` without `sqlite` feature:** `cargo check -p max-client --no-default-features` fails on `v0.3.0` (fixed in `v0.3.1` / `1302e1c`). `run_paired.py` records this explicitly in `non_sqlite_build` without blocking comparison over common `sqlite` features.
 - **Git tags:** Never move, delete, or overwrite existing tags (`v0.3.0`, `v0.3.1`, etc.).
+
+## B17 · Search and contacts
+
+Run `cargo run --release --manifest-path benchmarks/harness/Cargo.toml --bin b17` from the repository root. The command emits one JSON line per workload after its assertions pass. Expect two lines and a successful exit. The paired Criterion runner does not invoke this binary.
+
+| Messages | Contacts (50 per batch) | Blocked IDs (100 per page) |
+|---:|---:|---:|
+| 10,000 | 1,000 | 100 |
+| 100,000 | 10,000 | 1,000 |
+
+The probe checks a seeded multilingual corpus against a reference scan, globally and within one chat. Each search measures 50 queries after one warm-up. It reports microseconds for p50/p95, deletion and contact decode/application, milliseconds for inserting the corpus, and input/result checksums. SQLite runs in memory. Contact timings include MessagePack decoding and cache updates. [Mock RPC tests](../crates/max-client/tests/mock_client/search_contacts.rs) cover cursor types, retries and profile persistence separately. This probe does not measure network latency, file size or RSS.
 
 ## Commands
 

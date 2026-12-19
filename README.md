@@ -54,9 +54,11 @@ Applications · [MaxCLI](https://github.com/MaxRust-Labs/max-cli) · [MaxGram / 
 
 ### Use the SDK
 
+[MaxRust 0.8.0](CHANGELOG.md) covers [search and contacts](docs/roadmap/0.8.0.md). The example pins the SDK revision so it also works before the release tag is published.
+
 ```toml
 [dependencies]
-max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", tag = "v0.3.1" }
+max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.8.0", rev = "5bca81f030d6f78a5fb6f55b163f3e0cc86779dc" }
 tokio = { version = "1", features = ["full"] }
 ```
 

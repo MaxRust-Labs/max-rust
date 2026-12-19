@@ -37,11 +37,11 @@
 
 ### Подключение SDK
 
-Добавьте в `Cargo.toml` (при подключении через Git):
+В [MaxRust 0.8.0](../CHANGELOG.md) обновлены [поиск и контакты](roadmap/0.8.0.ru.md). В примере для `Cargo.toml` закреплён коммит SDK, доступный до публикации тега.
 
 ```toml
 [dependencies]
-max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", tag = "v0.1.2" } # по умолчанию включена фича `json-store`
+max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.8.0", rev = "5bca81f030d6f78a5fb6f55b163f3e0cc86779dc" } # по умолчанию включена фича `json-store`
 tokio = { version = "1", features = ["full"] }
 ```
 
