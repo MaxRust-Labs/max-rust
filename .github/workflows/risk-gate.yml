@@ -4,6 +4,8 @@ on:
   pull_request_target:
     branches: ["main"]
     types: [opened, synchronize, reopened, edited]
+  pull_request_review:
+    types: [submitted, dismissed]
 
 permissions:
   contents: read
@@ -13,6 +15,7 @@ permissions:
 jobs:
   risk-gate:
     name: risk-gate
+    if: github.event.pull_request.base.ref == 'main'
     runs-on: ubuntu-latest
     steps:
       # Security invariant: NEVER execute code from the PR head.
@@ -31,8 +34,8 @@ jobs:
 
       - name: Fetch PR head commit objects (no checkout, no execution)
         env:
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: git fetch --no-tags origin "refs/pull/${{ github.event.pull_request.number }}/head"
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
 
       - name: Classify PR risk from base-branch policy (ignores labels)
         id: classify
@@ -58,25 +61,57 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Publish commit status for risk-gate
+      - name: Enforce owner approval and publish commit status
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
           RISK: ${{ steps.classify.outputs.risk }}
+          OWNER_LOGIN: "stipic159"
         run: |
+          set -euo pipefail
+          SHORT_SHA="${HEAD_SHA:0:7}"
           if [ "$RISK" = "normal" ]; then
             gh api "repos/${REPO}/statuses/${HEAD_SHA}" \
               -f state=success \
               -f context="risk-gate" \
               -f description="Normal risk PR (eligible for CI + independent review)"
-          else
-            # Critical PRs remain blocked from autonomous merge until owner approves via CODEOWNERS.
+            exit 0
+          fi
+
+          # For critical PRs (including content-based critical diffs outside CODEOWNERS),
+          # require an active APPROVED review by the owner on the exact HEAD_SHA.
+          REVIEWS_JSON="$(gh api --paginate --slurp "repos/${REPO}/pulls/${PR_NUMBER}/reviews")"
+          OWNER_APPROVED="$(python3 -c '
+          import json, sys
+          pages = json.loads(sys.stdin.read() or "[]")
+          data = [rev for page in pages for rev in (page if isinstance(page, list) else [page])]
+          owner = sys.argv[1].lower()
+          head = sys.argv[2]
+          latest = None
+          for rev in data:
+              user = (rev.get("user") or {}).get("login", "").lower()
+              if user != owner:
+                  continue
+              state = rev.get("state", "")
+              if state in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+                  latest = (state, rev.get("commit_id", ""))
+          print("true" if latest == ("APPROVED", head) else "false")
+          ' "$OWNER_LOGIN" "$HEAD_SHA" <<< "$REVIEWS_JSON")"
+
+          if [ "$OWNER_APPROVED" = "true" ]; then
             gh api "repos/${REPO}/statuses/${HEAD_SHA}" \
               -f state=success \
               -f context="risk-gate" \
-              -f description="CRITICAL risk PR — personal owner approval (@stipic159) required"
-            echo "::warning::CRITICAL risk PR detected. Owner approval (@stipic159) is mandatory before merge."
+              -f description="CRITICAL risk PR approved by @${OWNER_LOGIN} on ${SHORT_SHA}"
+          else
+            gh api "repos/${REPO}/statuses/${HEAD_SHA}" \
+              -f state=failure \
+              -f context="risk-gate" \
+              -f description="CRITICAL risk PR — awaiting APPROVED review by @${OWNER_LOGIN} on ${SHORT_SHA}"
+            echo "::error::CRITICAL risk PR requires APPROVED review by @${OWNER_LOGIN} on exact commit ${SHORT_SHA}."
+            exit 1
           fi
 
       - name: Upload risk classification artifact

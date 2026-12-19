@@ -179,14 +179,29 @@ def check_git_diff(root: Path, base_sha: str) -> tuple[list[str], list[str]]:
     except subprocess.CalledProcessError as exc:
         return [f"failed to run git diff against {base_sha}: {exc}"], warnings
 
+    old_file = ""
     current_file = ""
     removed_tests: dict[str, int] = {}
     added_tests: dict[str, int] = {}
     for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            old_file = ""
+            current_file = ""
+            continue
+        if line.startswith("--- a/"):
+            old_file = line[6:].strip()
+            continue
+        if line.startswith("--- /dev/null"):
+            old_file = ""
+            continue
         if line.startswith("+++ b/"):
             current_file = line[6:].strip()
             continue
-        if line.startswith("+++ ") or line.startswith("--- "):
+        if line.startswith("+++ /dev/null"):
+            # Deleted file: attribute removed lines to the original path.
+            current_file = old_file
+            continue
+        if line.startswith("+++ ") or line.startswith("--- ") or line.startswith("@@ "):
             continue
         if current_file in ("Cargo.toml", "Cargo.lock") or current_file.endswith("/Cargo.toml"):
             if line.startswith("+") or line.startswith("-"):

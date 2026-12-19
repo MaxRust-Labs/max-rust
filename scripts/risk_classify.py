@@ -70,6 +70,7 @@ def analyze_diff(name_status: list[tuple[str, list[str]]], patch_text: str, rule
         for item in rules.get("critical_removed_line_patterns", [])
     ]
 
+    old_file = ""
     current_file = ""
     removed_tests: dict[str, int] = {}
     added_tests: dict[str, int] = {}
@@ -77,8 +78,22 @@ def analyze_diff(name_status: list[tuple[str, list[str]]], patch_text: str, rule
     added_asserts: dict[str, int] = {}
 
     for line in patch_text.splitlines():
+        if line.startswith("diff --git "):
+            old_file = ""
+            current_file = ""
+            continue
+        if line.startswith("--- a/"):
+            old_file = line[6:].strip()
+            continue
+        if line.startswith("--- /dev/null"):
+            old_file = ""
+            continue
         if line.startswith("+++ b/"):
             current_file = line[6:].strip()
+            continue
+        if line.startswith("+++ /dev/null"):
+            # Deleted file: attribute all removed lines to the source path.
+            current_file = old_file
             continue
         if line.startswith("+++ ") or line.startswith("--- ") or line.startswith("@@ "):
             continue

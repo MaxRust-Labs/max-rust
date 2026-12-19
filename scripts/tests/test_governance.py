@@ -113,6 +113,52 @@ class TestRiskClassify(unittest.TestCase):
         res = risk_classify.analyze_diff(ns, patch, RULES)
         self.assertEqual(res["risk"], "critical")
 
+    def test_deleted_whole_test_file_is_critical(self) -> None:
+        ns = [
+            ("M", ["README.md"]),
+            ("D", ["crates/max-client/tests/regression.rs"]),
+        ]
+        patch = (
+            "diff --git a/README.md b/README.md\n"
+            "--- a/README.md\n"
+            "+++ b/README.md\n"
+            "+doc tweak\n"
+            "diff --git a/crates/max-client/tests/regression.rs b/crates/max-client/tests/regression.rs\n"
+            "deleted file mode 100644\n"
+            "--- a/crates/max-client/tests/regression.rs\n"
+            "+++ /dev/null\n"
+            "@@ -1,4 +0,0 @@\n"
+            "-#[test]\n"
+            "-fn regression_case() {\n"
+            "-    assert_eq!(1, 1);\n"
+            "-}\n"
+        )
+        res = risk_classify.analyze_diff(ns, patch, RULES)
+        self.assertEqual(res["risk"], "critical")
+        self.assertTrue(any("net_test_removal" in r and "regression.rs" in r for r in res["reasons"]))
+
+    def test_check_boundaries_detects_deleted_whole_test_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.check_call(["git", "init", "-q"], cwd=repo)
+            subprocess.check_call(["git", "config", "user.email", "t@example.com"], cwd=repo)
+            subprocess.check_call(["git", "config", "user.name", "Test"], cwd=repo)
+            test_file = repo / "crates" / "max-client" / "tests" / "regression.rs"
+            test_file.parent.mkdir(parents=True)
+            test_file.write_text("#[test]\nfn regression_case() { assert_eq!(1, 1); }\n", encoding="utf-8")
+            (repo / "README.md").write_text("hi\n", encoding="utf-8")
+            subprocess.check_call(["git", "add", "."], cwd=repo)
+            subprocess.check_call(["git", "commit", "-q", "-m", "base"], cwd=repo)
+            base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+            (repo / "README.md").write_text("hi there\n", encoding="utf-8")
+            test_file.unlink()
+            subprocess.check_call(["git", "add", "-A"], cwd=repo)
+            subprocess.check_call(["git", "commit", "-q", "-m", "delete test"], cwd=repo)
+
+            errs, _ = check_boundaries.check_git_diff(repo, base)
+            self.assertTrue(any("net test attribute removal" in e and "regression.rs" in e for e in errs))
+
     def test_cli_end_to_end_on_temp_repo(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
