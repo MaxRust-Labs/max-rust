@@ -588,13 +588,16 @@ impl<'a> MediaApi<'a> {
                 .await
             {
                 Ok(n) => return Ok((quality, n)),
-                Err((Some(status), _))
-                    if can_refresh && matches!(status.as_u16(), 403 | 404 | 410) =>
-                {
-                    can_refresh = false;
-                    continue;
+                Err(err) => {
+                    let (status, client_err) = *err;
+                    if can_refresh
+                        && status.is_some_and(|s| matches!(s.as_u16(), 403 | 404 | 410))
+                    {
+                        can_refresh = false;
+                        continue;
+                    }
+                    return Err(client_err);
                 }
-                Err((_, err)) => return Err(err),
             }
         }
     }
@@ -611,7 +614,7 @@ impl<'a> MediaApi<'a> {
     ) -> Result<u64, ClientError> {
         self.download_url_to_writer_inner(url, writer, limits, cancel, on_progress)
             .await
-            .map_err(|(_, err)| err)
+            .map_err(|e| e.1)
     }
 
     #[cfg(feature = "media")]
@@ -622,41 +625,44 @@ impl<'a> MediaApi<'a> {
         limits: TransferLimits,
         mut cancel: Option<&mut tokio::sync::watch::Receiver<bool>>,
         mut on_progress: Option<&mut (dyn FnMut(TransferProgress) + Send)>,
-    ) -> Result<u64, (Option<reqwest::StatusCode>, ClientError)> {
-        validate_http_url(url).map_err(|e| (None, e))?;
+    ) -> Result<u64, Box<(Option<reqwest::StatusCode>, ClientError)>> {
+        validate_http_url(url).map_err(|e| Box::new((None, e)))?;
         if limits.max_bytes == 0 {
-            return Err((
+            return Err(Box::new((
                 None,
                 ClientError::InvalidArgument("transfer max_bytes must be > 0".to_owned()),
-            ));
+            )));
         }
         if cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
-            return Err((
+            return Err(Box::new((
                 None,
                 ClientError::InvalidArgument("transfer cancelled".to_owned()),
-            ));
+            )));
         }
         let mut resp = self
             .http_client()
-            .map_err(|e| (None, e))?
+            .map_err(|e| Box::new((None, e)))?
             .get(url)
             .send()
             .await
-            .map_err(|e| (None, ClientError::Http(e.to_string())))?;
+            .map_err(|e| Box::new((None, ClientError::Http(e.to_string()))))?;
         let status = resp.status();
         if !status.is_success() {
-            return Err((Some(status), ClientError::Http(format!("HTTP {status}"))));
+            return Err(Box::new((
+                Some(status),
+                ClientError::Http(format!("HTTP {status}")),
+            )));
         }
         let total = resp.content_length();
         if let Some(len) = total {
             if len > limits.max_bytes {
-                return Err((
+                return Err(Box::new((
                     None,
                     ClientError::InvalidArgument(format!(
                         "download size {len} exceeds transfer limit {}",
                         limits.max_bytes
                     )),
-                ));
+                )));
             }
         }
         let mut transferred: u64 = 0;
@@ -666,39 +672,38 @@ impl<'a> MediaApi<'a> {
                     biased;
                     changed = cancel_rx.changed() => {
                         if changed.is_err() || *cancel_rx.borrow() {
-                            return Err((None, ClientError::InvalidArgument("transfer cancelled".to_owned())));
+                            return Err(Box::new((None, ClientError::InvalidArgument("transfer cancelled".to_owned()))));
                         }
                         continue;
                     }
-                    res = resp.chunk() => res.map_err(|e| (None, ClientError::Http(e.to_string())))?,
+                    res = resp.chunk() => res.map_err(|e| Box::new((None, ClientError::Http(e.to_string()))))?,
                 }
             } else {
                 resp.chunk()
                     .await
-                    .map_err(|e| (None, ClientError::Http(e.to_string())))?
+                    .map_err(|e| Box::new((None, ClientError::Http(e.to_string()))))?
             };
             let Some(chunk) = chunk_opt else {
                 break;
             };
             transferred = transferred.checked_add(chunk.len() as u64).ok_or_else(|| {
-                (
+                Box::new((
                     None,
                     ClientError::InvalidArgument("download size overflow".to_owned()),
-                )
+                ))
             })?;
             if transferred > limits.max_bytes {
-                return Err((
+                return Err(Box::new((
                     None,
                     ClientError::InvalidArgument(format!(
                         "download size {transferred} exceeds transfer limit {}",
                         limits.max_bytes
                     )),
-                ));
+                )));
             }
-            writer
-                .write_all(&chunk)
-                .await
-                .map_err(|e| (None, ClientError::Http(format!("stream write failed: {e}"))))?;
+            writer.write_all(&chunk).await.map_err(|e| {
+                Box::new((None, ClientError::Http(format!("stream write failed: {e}"))))
+            })?;
             if let Some(cb) = on_progress.as_deref_mut() {
                 cb(TransferProgress {
                     attempt: 1,
@@ -707,10 +712,9 @@ impl<'a> MediaApi<'a> {
                 });
             }
         }
-        writer
-            .flush()
-            .await
-            .map_err(|e| (None, ClientError::Http(format!("stream flush failed: {e}"))))?;
+        writer.flush().await.map_err(|e| {
+            Box::new((None, ClientError::Http(format!("stream flush failed: {e}"))))
+        })?;
         Ok(transferred)
     }
 

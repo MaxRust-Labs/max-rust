@@ -3021,7 +3021,7 @@ async fn f02_upload_and_send_photo_atomicity_and_caption() {
         .await
         .is_err());
     assert_eq!(msg_send_calls.load(Ordering::SeqCst), 0);
-    assert!(client.cache().read().unwrap().messages.get(&0).is_none());
+    assert!(!client.cache().read().unwrap().messages.contains_key(&0));
 
     // Valid upload + caption succeeds and matches reloaded history
     client
@@ -3220,7 +3220,7 @@ async fn f04_download_cancel_at_10_50_90_percent_and_monotonic_progress() {
         assert!(*progress_log.last().unwrap() < total_size as u64);
     }
 
-    assert!(client.cache().read().unwrap().messages.get(&0).is_none());
+    assert!(!client.cache().read().unwrap().messages.contains_key(&0));
     server.await.unwrap();
     client.shutdown().await;
 }

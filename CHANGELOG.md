@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.0
+
+- **F01 (`SDK-06`, streaming transfers):** Enabled `reqwest/stream` and `tokio/fs`; added `TransferLimits`, `TransferProgress`, `download_url_to_writer`, `download_url_to_writer_with_controls`, and `upload_{file,photo,video}_from_path` with bounded memory and explicit per-transfer size limits while preserving backward-compatible byte APIs.
+- **F02 (photo atomicity):** Rejected empty uploads before any RPC/HTTP call and verified HTTP 500 / missing-token failures never invoke `MSG_SEND` or pollute cache, while valid photo+caption uploads match reloaded history.
+- **F03 (video qualities & bounded refresh):** Added `select_video_url`, `VideoDownloadTarget`, and `MediaApi::download_video_to_writer` selecting preferred or fallback valid HTTP(S) qualities and refreshing expired URLs (`403`/`404`/`410`) at most once.
+- **F04 (`SDK-07`, cancellation & progress):** Verified cancellation at 10%, 50%, and 90% with strictly monotonic non-decreasing progress, immediate socket release, and zero phantom sends.
+- **F05 (resumable albums):** Added `AlbumDraft`, `AlbumPhotoItem`, and `MediaApi::upload_and_send_album` caching uploaded attachment tokens on partial failure so retries avoid re-uploads, preserve order/caption, and reuse a stable `cid`.
+- **F06 (pooled HTTP client & URL validation):** Shared a configured `reqwest::Client` (connect/read timeouts, limited redirects) on `SharedState` across `media` and `stickers`, and enforced `http://`/`https://` URL validation before requests.
+
 ## 0.5.0
 
 - **M01 (reply_to):** Preserved optimistic `REPLY` `MessageLink` even when the source message is deleted or missing from cache (with `message: None`, never inventing text), and retained `link` across cache/SQLite merges.
