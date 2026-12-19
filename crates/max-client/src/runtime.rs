@@ -887,11 +887,15 @@ async fn run_single_connection(
 
             _ = rt.shared.reconnect_notify.notified() => {
                 if rt.shared.shutting_down.load(Ordering::SeqCst) {
-                    let _ = tokio::time::timeout(rt.config.request_timeout, writer.shutdown()).await;
+                    if let Err(err) = tokio::time::timeout(rt.config.request_timeout, writer.shutdown()).await {
+                        debug!(%err, "writer shutdown timed out");
+                    }
                     return LoopOutcome::Shutdown;
                 }
                 if rt.shared.reconnect_pending.swap(false, Ordering::SeqCst) {
-                    let _ = tokio::time::timeout(rt.config.request_timeout, writer.shutdown()).await;
+                    if let Err(err) = tokio::time::timeout(rt.config.request_timeout, writer.shutdown()).await {
+                        debug!(%err, "writer shutdown timed out on reconnect");
+                    }
                     return LoopOutcome::Reconnect {
                         immediate: true,
                         reason: "manual reconnect".to_owned(),
