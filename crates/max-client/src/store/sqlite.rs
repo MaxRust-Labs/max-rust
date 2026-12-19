@@ -733,6 +733,12 @@ impl SqliteStore {
                         {
                             final_msg.attaches = old_msg.attaches;
                         }
+                        if final_msg.link.is_none()
+                            && old_msg.link.is_some()
+                            && !final_msg.is_removed()
+                        {
+                            final_msg.link = old_msg.link;
+                        }
                         if old_msg.text != final_msg.text
                             && !old_msg.text.is_empty()
                             && !final_msg.is_removed()

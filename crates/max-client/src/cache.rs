@@ -1132,6 +1132,9 @@ fn merge_cached_message(old: &CachedMessage, mut incoming: CachedMessage) -> Cac
     {
         incoming.msg.attaches = old.msg.attaches.clone();
     }
+    if incoming.msg.link.is_none() && old.msg.link.is_some() && !incoming.msg.is_removed() {
+        incoming.msg.link = old.msg.link.clone();
+    }
     incoming
 }
 
@@ -1506,4 +1509,50 @@ fn c06_folders_ignore_empty_same_sync_and_dedup_order() {
     });
     assert_eq!(cache.folders.len(), 2);
     assert_eq!(cache.folders_order, vec!["news", "work"]);
+}
+
+#[cfg(test)]
+mod semantic_tests {
+    use super::*;
+
+    #[test]
+    fn m01_reply_link_survives_deleted_or_missing_source_without_invented_text() {
+        let mut cache = ClientCache {
+            my_id: 10,
+            ..Default::default()
+        };
+        let reply = Message {
+            id: 500,
+            time: 2_000,
+            sender: 10,
+            text: "Replying to missing".to_owned(),
+            link: Some(MessageLink {
+                link_type: "REPLY".to_owned(),
+                chat_id: Some(77),
+                message_id: Some(42),
+                message: None,
+            }),
+            ..Default::default()
+        };
+        cache.upsert_message(77, CachedMessage::sent(reply));
+
+        // Subsequent update without link field must preserve the REPLY link and keep message: None.
+        cache.upsert_message(
+            77,
+            CachedMessage::sent(Message {
+                id: 500,
+                time: 2_000,
+                update_time: Some(2_010),
+                sender: 10,
+                text: "Replying to missing (edited)".to_owned(),
+                link: None,
+                ..Default::default()
+            }),
+        );
+        let stored = &cache.messages[&77][0].msg;
+        let link = stored.link.as_ref().unwrap();
+        assert_eq!(link.link_type, "REPLY");
+        assert_eq!(link.message_id, Some(42));
+        assert!(link.message.is_none());
+    }
 }

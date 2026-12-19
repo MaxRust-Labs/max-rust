@@ -200,16 +200,20 @@ impl<'a> MessagesApi<'a> {
         let mut outbox_row_id: Option<i64> = None;
 
         if !is_scheduled {
-            let link = reply_target.map(|target| MessageLink {
-                link_type: "REPLY".to_owned(),
-                chat_id: if builder.chat_id != 0 {
-                    Some(builder.chat_id)
-                } else {
-                    None
-                },
-                message_id: Some(target.id),
-                message: Some(Box::new(target)),
-            });
+            let link = if let Some(rid) = builder.reply_to {
+                Some(MessageLink {
+                    link_type: "REPLY".to_owned(),
+                    chat_id: if builder.chat_id != 0 {
+                        Some(builder.chat_id)
+                    } else {
+                        None
+                    },
+                    message_id: Some(rid),
+                    message: reply_target.map(Box::new),
+                })
+            } else {
+                None
+            };
             let local_msg = Message {
                 id: 0,
                 time: now_ms,
