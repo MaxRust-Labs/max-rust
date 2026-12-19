@@ -23,7 +23,11 @@ impl Drop for PendingLookups<'_> {
         if self.batches.is_empty() {
             return;
         }
-        let mut cache = self.client.cache().write().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self
+            .client
+            .cache()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         for id in self.batches.drain(..).flatten() {
             if !cache.contacts.contains_key(&id) {
                 cache.pending_contact_ids.push(id);
@@ -119,8 +123,10 @@ impl<'a> ContactsApi<'a> {
         let req = ContactInfoByPhoneRequest {
             phone: phone.into(),
         };
-        let resp: ContactInfoByPhoneResponse =
-            self.client.raw_rpc(Opcode::ContactInfoByPhone, &req).await?;
+        let resp: ContactInfoByPhoneResponse = self
+            .client
+            .raw_rpc(Opcode::ContactInfoByPhone, &req)
+            .await?;
         if let Some(c) = &resp.contact {
             self.client
                 .shared
@@ -150,9 +156,11 @@ impl<'a> ContactsApi<'a> {
         self.update(req).await
     }
 
-    async fn update(&self, req: ContactUpdateRequest) -> Result<ContactUpdateResponse, ClientError> {
-        let resp: ContactUpdateResponse =
-            self.client.raw_rpc(Opcode::ContactUpdate, &req).await?;
+    async fn update(
+        &self,
+        req: ContactUpdateRequest,
+    ) -> Result<ContactUpdateResponse, ClientError> {
+        let resp: ContactUpdateResponse = self.client.raw_rpc(Opcode::ContactUpdate, &req).await?;
         if let Some(c) = &resp.contact {
             self.client
                 .shared

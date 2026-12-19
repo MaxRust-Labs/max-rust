@@ -421,7 +421,12 @@ impl ClientCache {
             // Only positive timestamps are comparable. An absent/hidden
             // timestamp must be able to clear a previously online state.
             let seen = pres.seen_ms();
-            if seen > 0 && self.presence.get(&uid).is_some_and(|old| old.seen_ms() > seen) {
+            if seen > 0
+                && self
+                    .presence
+                    .get(&uid)
+                    .is_some_and(|old| old.seen_ms() > seen)
+            {
                 continue;
             }
             self.presence.insert(uid, pres);
