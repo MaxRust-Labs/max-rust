@@ -2116,3 +2116,449 @@ fn sdk_08_broken_attach_does_not_fail_notif_history_or_login() {
     assert_eq!(login.messages[&10][0].text, "Readable text");
     assert!(login.messages[&10][0].attaches[0].malformed);
 }
+
+#[tokio::test]
+async fn c04_reconcile_after_lag_reports_partial_and_total_failures_and_retries() {
+    use std::sync::atomic::AtomicU32;
+    use max_proto::payload::ChatInfoResponse;
+
+    let folder_attempts = Arc::new(AtomicU32::new(0));
+    let info_attempts = Arc::new(AtomicU32::new(0));
+    let fa = Arc::clone(&folder_attempts);
+    let ia = Arc::clone(&info_attempts);
+
+    let connector = MockConnector::new(move |_idx, stream| {
+        let fa = Arc::clone(&fa);
+        let ia = Arc::clone(&ia);
+        async move {
+            let (mut r, mut w) = split_server(stream);
+            perform_mock_handshake(&mut r, &mut w).await;
+
+            while let Ok(pkt) = r.recv_packet().await {
+                match pkt.opcode_enum() {
+                    Opcode::FoldersGet => {
+                        let n = fa.fetch_add(1, Ordering::SeqCst);
+                        // Attempt 0: permanent fail; Attempt 1: retryable fail; Attempt 2: succeed
+                        if n == 0 {
+                            let err = TamError {
+                                error: "folders.denied".to_owned(),
+                                message: Some("denied".to_owned()),
+                                ..Default::default()
+                            };
+                            w.send_packet(
+                                &Packet::from_msgpack(
+                                    PacketCmd::ResponseErr,
+                                    pkt.seq,
+                                    Opcode::FoldersGet,
+                                    &err,
+                                )
+                                .unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        } else if n == 1 {
+                            let err = TamError {
+                                error: "not.ready".to_owned(),
+                                message: Some("retry".to_owned()),
+                                ..Default::default()
+                            };
+                            w.send_packet(
+                                &Packet::from_msgpack(
+                                    PacketCmd::ResponseErr,
+                                    pkt.seq,
+                                    Opcode::FoldersGet,
+                                    &err,
+                                )
+                                .unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        } else {
+                            let resp = FoldersGetResponse {
+                                folder_sync: 7,
+                                ..Default::default()
+                            };
+                            w.send_packet(
+                                &Packet::from_msgpack(
+                                    PacketCmd::ResponseOk,
+                                    pkt.seq,
+                                    Opcode::FoldersGet,
+                                    &resp,
+                                )
+                                .unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        }
+                    }
+                    Opcode::ChatInfo => {
+                        let n = ia.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            // First reconcile: total failure
+                            let err = TamError {
+                                error: "chat.denied".to_owned(),
+                                message: Some("denied".to_owned()),
+                                ..Default::default()
+                            };
+                            w.send_packet(
+                                &Packet::from_msgpack(
+                                    PacketCmd::ResponseErr,
+                                    pkt.seq,
+                                    Opcode::ChatInfo,
+                                    &err,
+                                )
+                                .unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        } else {
+                            let resp = ChatInfoResponse {
+                                chats: vec![Chat {
+                                    id: 0,
+                                    chat_type: "DIALOG".to_owned(),
+                                    title: Some("Updated".to_owned()),
+                                    ..Default::default()
+                                }],
+                            };
+                            w.send_packet(
+                                &Packet::from_msgpack(
+                                    PacketCmd::ResponseOk,
+                                    pkt.seq,
+                                    Opcode::ChatInfo,
+                                    &resp,
+                                )
+                                .unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+
+    let client = MaxClient::builder()
+        .store(logged_in_store())
+        .connector(connector)
+        .connect()
+        .await
+        .unwrap();
+
+    // 1. Both folders and chat info fail without active chat -> MUST return Err (no false Ok)
+    let err = client.reconcile_after_lag(None).await;
+    assert!(err.is_err(), "total failure must return Err, got {err:?}");
+
+    // 2. Retryable folders error recovers on retry and chat info succeeds -> Ok(())
+    let ok = client.reconcile_after_lag(None).await;
+    assert!(ok.is_ok(), "retry should recover, got {ok:?}");
+    assert_eq!(folder_attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        client.cache().read().unwrap().chats[&0].title.as_deref(),
+        Some("Updated")
+    );
+
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn c06_folder_reorder_preserves_order_on_failure_and_dedups_on_success() {
+    use std::sync::atomic::AtomicU32;
+    use max_proto::payload::FoldersUpdateResponse;
+
+    let reorder_attempts = Arc::new(AtomicU32::new(0));
+    let ra = Arc::clone(&reorder_attempts);
+
+    let connector = MockConnector::new(move |_idx, stream| {
+        let ra = Arc::clone(&ra);
+        async move {
+            let (mut r, mut w) = split_server(stream);
+            perform_mock_handshake(&mut r, &mut w).await;
+
+            while let Ok(pkt) = r.recv_packet().await {
+                match pkt.opcode_enum() {
+                    Opcode::FoldersGet => {
+                        let resp = FoldersGetResponse {
+                            folder_sync: 4,
+                            folders: vec![
+                                Folder {
+                                    id: "f1".to_owned(),
+                                    title: "F1".to_owned(),
+                                    ..Default::default()
+                                },
+                                Folder {
+                                    id: "f2".to_owned(),
+                                    title: "F2".to_owned(),
+                                    ..Default::default()
+                                },
+                            ],
+                            folders_order: vec!["f1".to_owned(), "f2".to_owned()],
+                        };
+                        w.send_packet(
+                            &Packet::from_msgpack(
+                                PacketCmd::ResponseOk,
+                                pkt.seq,
+                                Opcode::FoldersGet,
+                                &resp,
+                            )
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    Opcode::FoldersReorder => {
+                        let n = ra.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            let err = TamError {
+                                error: "chat.denied".to_owned(),
+                                ..Default::default()
+                            };
+                            w.send_packet(
+                                &Packet::from_msgpack(
+                                    PacketCmd::ResponseErr,
+                                    pkt.seq,
+                                    Opcode::FoldersReorder,
+                                    &err,
+                                )
+                                .unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        } else {
+                            let resp = FoldersUpdateResponse {
+                                folder_sync: 5,
+                                folders: Vec::new(),
+                                folders_order: vec![
+                                    "f2".to_owned(),
+                                    "f1".to_owned(),
+                                    "f2".to_owned(),
+                                ],
+                                ..Default::default()
+                            };
+                            w.send_packet(
+                                &Packet::from_msgpack(
+                                    PacketCmd::ResponseOk,
+                                    pkt.seq,
+                                    Opcode::FoldersReorder,
+                                    &resp,
+                                )
+                                .unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+
+    let client = MaxClient::builder()
+        .store(logged_in_store())
+        .connector(connector)
+        .connect()
+        .await
+        .unwrap();
+
+    client.folders().list(0).await.unwrap();
+    assert_eq!(
+        client.cache().read().unwrap().folders_order,
+        vec!["f1", "f2"]
+    );
+
+    // Failed reorder must keep original order.
+    assert!(client
+        .folders()
+        .reorder(vec!["f2".to_owned(), "f1".to_owned()], Some(4))
+        .await
+        .is_err());
+    assert_eq!(
+        client.cache().read().unwrap().folders_order,
+        vec!["f1", "f2"]
+    );
+
+    // Successful retry with duplicate IDs deduplicates and keeps existing folder entries.
+    client
+        .folders()
+        .reorder(vec!["f2".to_owned(), "f1".to_owned()], Some(4))
+        .await
+        .unwrap();
+    {
+        let cache = client.cache().read().unwrap();
+        assert_eq!(cache.folders_order, vec!["f2", "f1"]);
+        assert_eq!(cache.folders.len(), 2);
+        assert_eq!(cache.folder_sync, 5);
+    }
+
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn c07_pin_message_updates_cache_and_preserves_state_on_rejection() {
+    use max_proto::payload::{ChatUpdateRequest, ChatUpdateResponse};
+
+    let pin_calls = Arc::new(AtomicUsize::new(0));
+    let pc = Arc::clone(&pin_calls);
+
+    let connector = MockConnector::new(move |_idx, stream| {
+        let pc = Arc::clone(&pc);
+        async move {
+            let (mut r, mut w) = split_server(stream);
+            perform_mock_handshake(&mut r, &mut w).await;
+
+            while let Ok(pkt) = r.recv_packet().await {
+                if pkt.opcode_enum() == Opcode::ChatUpdate {
+                    let req: ChatUpdateRequest = pkt.decode_msgpack().unwrap();
+                    assert_eq!(req.chat_id, 0);
+                    assert_eq!(req.pin_message_id, Some(42));
+                    assert_eq!(req.notify_pin, Some(true));
+                    let n = pc.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        let resp = ChatUpdateResponse {
+                            chat: Some(Chat {
+                                id: 0,
+                                chat_type: "DIALOG".to_owned(),
+                                pinned_message: Some(Box::new(Message {
+                                    id: 42,
+                                    text: "Pinned note".to_owned(),
+                                    ..Default::default()
+                                })),
+                                ..Default::default()
+                            }),
+                        };
+                        w.send_packet(
+                            &Packet::from_msgpack(
+                                PacketCmd::ResponseOk,
+                                pkt.seq,
+                                Opcode::ChatUpdate,
+                                &resp,
+                            )
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    } else {
+                        let err = TamError {
+                            error: "chat.denied".to_owned(),
+                            ..Default::default()
+                        };
+                        w.send_packet(
+                            &Packet::from_msgpack(
+                                PacketCmd::ResponseErr,
+                                pkt.seq,
+                                Opcode::ChatUpdate,
+                                &err,
+                            )
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                }
+            }
+        }
+    });
+
+    let client = MaxClient::builder()
+        .store(logged_in_store())
+        .connector(connector)
+        .connect()
+        .await
+        .unwrap();
+
+    let resp = client.chats().pin_message(0, 42, true).await.unwrap();
+    assert_eq!(
+        resp.chat.and_then(|c| c.pinned_message).map(|m| m.id),
+        Some(42)
+    );
+    assert_eq!(
+        client.cache().read().unwrap().chats[&0]
+            .pinned_message
+            .as_ref()
+            .map(|m| m.id),
+        Some(42)
+    );
+
+    // Server rejection must not clear the confirmed pinned message.
+    assert!(client.chats().pin_message(0, 42, true).await.is_err());
+    assert_eq!(
+        client.cache().read().unwrap().chats[&0]
+            .pinned_message
+            .as_ref()
+            .map(|m| m.id),
+        Some(42)
+    );
+
+    client.shutdown().await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn c08_mark_read_persists_to_sqlite_and_flushes_on_shutdown() {
+    use max_client::SqliteStore;
+    use max_proto::payload::ChatMarkResponse;
+
+    let sqlite = SqliteStore::open_in_memory().await.unwrap();
+    let rec = {
+        let mut r = SessionRecord::new_random(1_700_000_000_000);
+        r.login_token = Some("valid_test_token".to_owned());
+        r
+    };
+    sqlite.save_session_async(&rec).await.unwrap();
+    sqlite
+        .upsert_chat(&Chat {
+            id: 0,
+            chat_type: "DIALOG".to_owned(),
+            owner: Some(10),
+            new_messages: 4,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let connector = MockConnector::new(|_idx, stream| async move {
+        let (mut r, mut w) = split_server(stream);
+        perform_mock_handshake(&mut r, &mut w).await;
+
+        while let Ok(pkt) = r.recv_packet().await {
+            if pkt.opcode_enum() == Opcode::ChatMark {
+                let resp = ChatMarkResponse {
+                    mark: 1_710_000_005_000,
+                    unread: 0,
+                    success: Some(true),
+                };
+                w.send_packet(
+                    &Packet::from_msgpack(
+                        PacketCmd::ResponseOk,
+                        pkt.seq,
+                        Opcode::ChatMark,
+                        &resp,
+                    )
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            }
+        }
+    });
+
+    let client = MaxClient::builder()
+        .sqlite_store(sqlite.clone())
+        .connector(connector)
+        .connect()
+        .await
+        .unwrap();
+
+    client
+        .messages()
+        .mark_read(0, 1_710_000_005_000, Some(100))
+        .await
+        .unwrap();
+    client.shutdown().await;
+
+    let persisted = sqlite.get_chat(0).await.unwrap().unwrap();
+    assert_eq!(persisted.new_messages, 0);
+    assert_eq!(persisted.participants.get(&10), Some(&1_710_000_005_000));
+}

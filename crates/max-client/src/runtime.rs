@@ -150,6 +150,7 @@ enum DbWriteOp {
         resp: Box<LoginResponse>,
         my_id: i64,
         shared: Arc<SharedState>,
+        ack: oneshot::Sender<()>,
     },
     IncomingMessage {
         chat_id: i64,
@@ -215,15 +216,16 @@ fn spawn_db_writer(
     sqlite: SqliteStore,
     capacity: usize,
     shared: Arc<SharedState>,
-) -> mpsc::Sender<DbWriteOp> {
+) -> (mpsc::Sender<DbWriteOp>, tokio::task::JoinHandle<()>) {
     let (tx, mut rx) = mpsc::channel::<DbWriteOp>(capacity);
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         while let Some(op) = rx.recv().await {
             match op {
                 DbWriteOp::LoggedIn {
                     resp,
                     my_id,
                     shared: login_shared,
+                    ack,
                 } => {
                     if my_id != 0 {
                         report_storage_error(
@@ -266,6 +268,7 @@ fn spawn_db_writer(
                     tokio::spawn(async move {
                         flush_due_outbox(sqlite_clone, login_shared).await;
                     });
+                    let _ = ack.send(());
                 }
                 DbWriteOp::IncomingMessage { chat_id, chat, msg } => {
                     if let Some(chat) = chat {
@@ -354,7 +357,7 @@ fn spawn_db_writer(
             }
         }
     });
-    tx
+    (tx, handle)
 }
 
 pub(crate) async fn spawn_client(
@@ -407,10 +410,14 @@ pub(crate) async fn spawn_client(
     });
 
     #[cfg(feature = "sqlite")]
-    let db_tx = config
+    let (db_tx, db_handle) = match config
         .sqlite
         .clone()
-        .map(|s| spawn_db_writer(s, capacity, Arc::clone(&shared)));
+        .map(|s| spawn_db_writer(s, capacity, Arc::clone(&shared)))
+    {
+        Some((tx, handle)) => (Some(tx), Some(handle)),
+        None => (None, None),
+    };
 
     let rt = ActorRuntime {
         config,
@@ -422,6 +429,8 @@ pub(crate) async fn spawn_client(
         initial_ready: Some(ready_tx),
         #[cfg(feature = "sqlite")]
         db_tx,
+        #[cfg(feature = "sqlite")]
+        db_handle,
     };
     let duration = rt
         .config
@@ -462,9 +471,19 @@ struct ActorRuntime {
     initial_ready: Option<oneshot::Sender<Result<(), ClientError>>>,
     #[cfg(feature = "sqlite")]
     db_tx: Option<mpsc::Sender<DbWriteOp>>,
+    #[cfg(feature = "sqlite")]
+    db_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl ActorRuntime {
+    #[cfg(feature = "sqlite")]
+    async fn flush_db_writer(&mut self) {
+        drop(self.db_tx.take());
+        if let Some(handle) = self.db_handle.take() {
+            drop(tokio::time::timeout(Duration::from_secs(5), handle).await);
+        }
+    }
+
     fn set_connection_state(&self, state: ConnectionState) {
         *self.shared.connection_state.write().unwrap() = state.clone();
         let _ = self.shared.updates_tx.send(Update::ConnectionState(state));
@@ -614,11 +633,15 @@ async fn run_actor(
                 if let Some(tx) = rt.initial_ready.take() {
                     let _ = tx.send(Err(ClientError::Disconnected));
                 }
+                #[cfg(feature = "sqlite")]
+                rt.flush_db_writer().await;
                 rt.set_connection_state(ConnectionState::Disconnected);
                 return;
             }
             LoopOutcome::SessionExpired => {
                 rt.fail_all_pending_session_expired();
+                #[cfg(feature = "sqlite")]
+                rt.flush_db_writer().await;
                 rt.set_connection_state(ConnectionState::Disconnected);
                 return;
             }
@@ -626,6 +649,8 @@ async fn run_actor(
                 rt.fail_all_pending_disconnected();
                 if let Some(tx) = rt.initial_ready.take() {
                     let _ = tx.send(Err(ClientError::Disconnected));
+                    #[cfg(feature = "sqlite")]
+                    rt.flush_db_writer().await;
                     rt.set_connection_state(ConnectionState::Disconnected);
                     return;
                 }
@@ -635,6 +660,8 @@ async fn run_actor(
                         .max_reconnect_attempts
                         .is_some_and(|max| attempts >= max)
                 {
+                    #[cfg(feature = "sqlite")]
+                    rt.flush_db_writer().await;
                     rt.set_connection_state(ConnectionState::Disconnected);
                     return;
                 }
@@ -1168,13 +1195,18 @@ async fn handle_session_event(
             #[cfg(feature = "sqlite")]
             if let Some(db_tx) = &rt.db_tx {
                 let my_id = rt.shared.cache.read().unwrap().my_id;
-                let _ = db_tx
+                let (ack_tx, ack_rx) = oneshot::channel();
+                let sent = db_tx
                     .send(DbWriteOp::LoggedIn {
                         resp: resp.clone(),
                         my_id,
                         shared: Arc::clone(&rt.shared),
+                        ack: ack_tx,
                     })
                     .await;
+                if sent.is_ok() {
+                    drop(ack_rx.await);
+                }
             }
             rt.set_connection_state(ConnectionState::Connected);
             if let Some(tx) = rt.initial_ready.take() {

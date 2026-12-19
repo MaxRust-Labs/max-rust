@@ -57,7 +57,12 @@ impl<'a> ChatsApi<'a> {
         Self { client }
     }
 
-    pub async fn info(&self, chat_ids: Vec<i64>) -> Result<ChatInfoResponse, ClientError> {
+    pub async fn info(&self, mut chat_ids: Vec<i64>) -> Result<ChatInfoResponse, ClientError> {
+        chat_ids.sort_unstable();
+        chat_ids.dedup();
+        if chat_ids.is_empty() {
+            return Ok(ChatInfoResponse { chats: Vec::new() });
+        }
         let req = ChatInfoRequest { chat_ids };
         let resp: ChatInfoResponse = self.client.raw_rpc(Opcode::ChatInfo, &req).await?;
         {
@@ -167,6 +172,14 @@ impl<'a> ChatsApi<'a> {
         Ok(resp)
     }
 
+    /// Pin a message inside a chat via `CHAT_UPDATE (55)` (`pinMessageId`, `notifyPin`).
+    ///
+    /// Protocol capability note (`C07`):
+    /// - Pin message: confirmed via `CHAT_UPDATE (55)` (`pin_message`). `PINNED_MESSAGE_UPDATE (242)`
+    ///   (`PinnedMessageUpdateRequest`) also exists in `max-proto`, but action enum values are not
+    ///   modeled yet and must be verified before wrapping.
+    /// - Archive chat / pin chat: not currently confirmed as standalone opcodes or `ChatUpdateRequest`
+    ///   fields in `max-proto` (`CHAT_HIDE (196)` has no modeled payload).
     pub async fn pin_message(
         &self,
         chat_id: i64,
@@ -182,6 +195,10 @@ impl<'a> ChatsApi<'a> {
                 .write()
                 .unwrap()
                 .upsert_chat(chat.clone());
+            #[cfg(feature = "sqlite")]
+            if let Some(sqlite) = self.client.shared.sqlite.clone() {
+                sqlite.upsert_chat(chat).await?;
+            }
         }
         Ok(resp)
     }

@@ -472,7 +472,21 @@ impl SqliteStore {
     }
 
     pub async fn upsert_chat(&self, chat: &Chat) -> Result<(), StoreError> {
-        let json = serde_json::to_string(chat).map_err(|e| StoreError::Serde(e.to_string()))?;
+        let mut sanitized = chat.clone();
+        if sanitized
+            .last_message
+            .as_ref()
+            .is_some_and(|m| m.id != 0)
+        {
+            if let Some(last_id) = sanitized.last_message.as_ref().map(|m| m.id) {
+                let tombstoned = self.is_message_deleted_tombstone(chat.id, last_id).await?;
+                if tombstoned {
+                    sanitized.last_message = self.latest_message_in_db(chat.id).await?;
+                }
+            }
+        }
+        let json =
+            serde_json::to_string(&sanitized).map_err(|e| StoreError::Serde(e.to_string()))?;
         sqlx::query(
             "INSERT INTO chats (chat_id, chat_type, title, last_event_time, modified, payload_json)
              VALUES (?, ?, ?, ?, ?, ?)
@@ -483,16 +497,38 @@ impl SqliteStore {
                 modified = excluded.modified,
                 payload_json = excluded.payload_json",
         )
-        .bind(chat.id)
-        .bind(&chat.chat_type)
-        .bind(&chat.title)
-        .bind(chat.last_event_time)
-        .bind(chat.modified)
+        .bind(sanitized.id)
+        .bind(&sanitized.chat_type)
+        .bind(&sanitized.title)
+        .bind(sanitized.last_event_time)
+        .bind(sanitized.modified)
         .bind(json)
         .execute(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
         Ok(())
+    }
+
+    async fn latest_message_in_db(&self, chat_id: i64) -> Result<Option<Message>, StoreError> {
+        let row = sqlx::query(
+            "SELECT payload_json FROM messages
+             WHERE chat_id = ?
+             ORDER BY time DESC, seq DESC, message_id DESC
+             LIMIT 1",
+        )
+        .bind(chat_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        match row {
+            Some(r) => {
+                let raw: String = r.try_get("payload_json").map_err(map_sqlx_err)?;
+                let msg: Message =
+                    serde_json::from_str(&raw).map_err(|e| StoreError::Serde(e.to_string()))?;
+                Ok(Some(msg))
+            }
+            None => Ok(None),
+        }
     }
 
     pub async fn upsert_chats(&self, chats: &[Chat]) -> Result<(), StoreError> {
@@ -810,6 +846,51 @@ impl SqliteStore {
                 .execute(&mut *tx)
                 .await
                 .map_err(map_sqlx_err)?;
+            }
+        }
+        if let Some(chat_row) =
+            sqlx::query("SELECT payload_json FROM chats WHERE chat_id = ?")
+                .bind(chat_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?
+        {
+            let raw: String = chat_row.try_get("payload_json").map_err(map_sqlx_err)?;
+            let mut chat: Chat =
+                serde_json::from_str(&raw).map_err(|e| StoreError::Serde(e.to_string()))?;
+            let deleted_last = chat
+                .last_message
+                .as_ref()
+                .is_some_and(|m| message_ids.contains(&m.id));
+            if deleted_last {
+                let next_row = sqlx::query(
+                    "SELECT payload_json FROM messages
+                     WHERE chat_id = ?
+                     ORDER BY time DESC, seq DESC, message_id DESC
+                     LIMIT 1",
+                )
+                .bind(chat_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+                chat.last_message = match next_row {
+                    Some(r) => {
+                        let mraw: String = r.try_get("payload_json").map_err(map_sqlx_err)?;
+                        Some(
+                            serde_json::from_str(&mraw)
+                                .map_err(|e| StoreError::Serde(e.to_string()))?,
+                        )
+                    }
+                    None => None,
+                };
+                let updated_json =
+                    serde_json::to_string(&chat).map_err(|e| StoreError::Serde(e.to_string()))?;
+                sqlx::query("UPDATE chats SET payload_json = ? WHERE chat_id = ?")
+                    .bind(updated_json)
+                    .bind(chat_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_sqlx_err)?;
             }
         }
         tx.commit().await.map_err(map_sqlx_err)?;
@@ -1338,8 +1419,9 @@ impl SqliteStore {
         folders: &[Folder],
         order: &[String],
     ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         sqlx::query("DELETE FROM folders")
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(map_sqlx_err)?;
 
@@ -1352,16 +1434,30 @@ impl SqliteStore {
             .bind(&folder.id)
             .bind(idx as i64)
             .bind(json)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(map_sqlx_err)?;
         }
 
-        self.set_sync_marker("folder_sync", &folder_sync.to_string())
-            .await?;
+        sqlx::query(
+            "INSERT INTO sync_markers (key, value) VALUES ('folder_sync', ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(folder_sync.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
         let order_json =
             serde_json::to_string(order).map_err(|e| StoreError::Serde(e.to_string()))?;
-        self.set_sync_marker("folders_order", &order_json).await?;
+        sqlx::query(
+            "INSERT INTO sync_markers (key, value) VALUES ('folders_order', ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(order_json)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        tx.commit().await.map_err(map_sqlx_err)?;
         Ok(())
     }
 
@@ -1464,6 +1560,26 @@ impl SqliteStore {
             let cid: i64 = row.try_get("chat_id").map_err(map_sqlx_err)?;
             let mid: i64 = row.try_get("message_id").map_err(map_sqlx_err)?;
             cache.deleted_tombstones.entry(cid).or_default().insert(mid);
+        }
+
+        let tombstoned_chats: Vec<i64> = cache
+            .chats
+            .iter()
+            .filter_map(|(&chat_id, chat)| {
+                let last_id = chat.last_message.as_ref()?.id;
+                (last_id != 0
+                    && cache
+                        .deleted_tombstones
+                        .get(&chat_id)
+                        .is_some_and(|s| s.contains(&last_id)))
+                .then_some(chat_id)
+            })
+            .collect();
+        for chat_id in tombstoned_chats {
+            let fallback = self.latest_message_in_db(chat_id).await?;
+            if let Some(chat) = cache.chats.get_mut(&chat_id) {
+                chat.last_message = fallback;
+            }
         }
 
         Ok(())
@@ -2235,5 +2351,142 @@ mod tests {
         let rx = after[0].msg.reaction_info.as_ref().unwrap();
         assert_eq!(rx.total_count, 3);
         assert_eq!(rx.your_reaction.as_ref().unwrap().id, "❤️");
+    }
+
+    #[tokio::test]
+    async fn c02_sqlite_delete_updates_preview_and_blocks_resurrection_after_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "max_rust_c02_{}_{}",
+            std::process::id(),
+            SystemClock.now_millis()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("c02.db");
+
+        {
+            let store = SqliteStore::open(&db_path).await.unwrap();
+            let msg41 = Message {
+                id: 41,
+                time: 1_041,
+                sender: 20,
+                text: "earlier".to_owned(),
+                ..Default::default()
+            };
+            let msg42 = Message {
+                id: 42,
+                time: 1_042,
+                sender: 21,
+                text: "latest".to_owned(),
+                ..Default::default()
+            };
+            store
+                .upsert_chat(&Chat {
+                    id: 77,
+                    chat_type: "CHAT".to_owned(),
+                    last_message: Some(msg42.clone()),
+                    last_event_time: 1_042,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            store
+                .upsert_message(77, &CachedMessage::sent(msg41))
+                .await
+                .unwrap();
+            store
+                .upsert_message(77, &CachedMessage::sent(msg42.clone()))
+                .await
+                .unwrap();
+
+            store.delete_messages(77, &[42]).await.unwrap();
+            // Attempting to re-insert deleted #42 or stale chat snapshot must not resurrect it.
+            store
+                .upsert_message(77, &CachedMessage::sent(msg42.clone()))
+                .await
+                .unwrap();
+            store
+                .upsert_chat(&Chat {
+                    id: 77,
+                    chat_type: "CHAT".to_owned(),
+                    last_message: Some(msg42),
+                    last_event_time: 1_042,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+
+        // Reopen from disk and hydrate cache
+        {
+            let store = SqliteStore::open(&db_path).await.unwrap();
+            let mut cache = ClientCache::new();
+            store.hydrate_cache(&mut cache, 50).await.unwrap();
+            assert_eq!(cache.messages[&77].len(), 1);
+            assert_eq!(cache.messages[&77][0].msg.id, 41);
+            assert_eq!(
+                cache.chats[&77]
+                    .last_message
+                    .as_ref()
+                    .map(|m| (m.id, m.sender, m.time)),
+                Some((41, 20, 1_041))
+            );
+            assert!(cache.deleted_tombstones[&77].contains(&42));
+            store.delete_messages(77, &[41]).await.unwrap();
+        }
+
+        {
+            let store = SqliteStore::open(&db_path).await.unwrap();
+            let mut cache = ClientCache::new();
+            store.hydrate_cache(&mut cache, 50).await.unwrap();
+            assert!(cache.chats[&77].last_message.is_none());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn c06_folders_reorder_and_sync_survive_reopen_atomically() {
+        let dir = std::env::temp_dir().join(format!(
+            "max_rust_c06_{}_{}",
+            std::process::id(),
+            SystemClock.now_millis()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("c06.db");
+
+        let folders = vec![
+            Folder {
+                id: "a".to_owned(),
+                title: "A".to_owned(),
+                ..Default::default()
+            },
+            Folder {
+                id: "b".to_owned(),
+                title: "B".to_owned(),
+                ..Default::default()
+            },
+        ];
+        {
+            let store = SqliteStore::open(&db_path).await.unwrap();
+            store
+                .save_folders(5, &folders, &["b".to_owned(), "a".to_owned()])
+                .await
+                .unwrap();
+            // Repeated save replaces atomically without duplicating rows.
+            store
+                .save_folders(6, &folders, &["a".to_owned(), "b".to_owned()])
+                .await
+                .unwrap();
+        }
+        {
+            let store = SqliteStore::open(&db_path).await.unwrap();
+            let mut cache = ClientCache::new();
+            store.hydrate_cache(&mut cache, 10).await.unwrap();
+            assert_eq!(cache.folder_sync, 6);
+            assert_eq!(cache.folders.len(), 2);
+            assert_eq!(cache.folders_order, vec!["a", "b"]);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

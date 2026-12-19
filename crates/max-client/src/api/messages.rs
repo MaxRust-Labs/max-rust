@@ -556,12 +556,20 @@ impl<'a> MessagesApi<'a> {
     ) -> Result<ChatMarkResponse, ClientError> {
         let req = ChatMarkRequest::read_message(chat_id, mark_ms, message_id);
         let resp: ChatMarkResponse = self.client.raw_rpc(Opcode::ChatMark, &req).await?;
-        self.client
-            .shared
-            .cache
-            .write()
-            .unwrap()
-            .apply_chat_marked_read(chat_id, resp.mark, resp.unread);
+        let _my_id = {
+            let mut cache = self.client.shared.cache.write().unwrap();
+            cache.apply_chat_marked_read(chat_id, resp.mark, resp.unread);
+            cache.my_id
+        };
+        #[cfg(feature = "sqlite")]
+        if let Some(sqlite) = self.client.shared.sqlite.clone() {
+            sqlite
+                .update_chat_read_mark(chat_id, _my_id, resp.mark, resp.unread.max(0))
+                .await
+                .map_err(|err| {
+                    map_storage_error(&self.client.shared, "update_chat_read_mark", err)
+                })?;
+        }
         Ok(resp)
     }
 

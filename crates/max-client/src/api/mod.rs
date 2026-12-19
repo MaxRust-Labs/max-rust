@@ -219,38 +219,70 @@ impl MaxClient {
 
     /// Reconcile chats, folders, and an optional active chat snapshot after broadcast lag or reconnect,
     /// respecting Komet's 2-minute settle window before marking missing settled rows deleted.
+    /// Retries retryable folder/chat-info failures once and returns an error if any step fails.
     pub async fn reconcile_after_lag(&self, active_chat_id: Option<i64>) -> Result<(), ClientError> {
-        #[cfg(feature = "sqlite")]
-        use std::collections::HashSet;
         use max_core::{Clock, SystemClock};
 
+        let mut first_err: Option<ClientError> = None;
+
         let sync = self.shared.cache.read().unwrap().folder_sync;
-        if let Ok(_f_resp) = self.folders().list(sync).await {
-            #[cfg(feature = "sqlite")]
-            if let Some(sqlite) = &self.shared.sqlite {
-                crate::runtime::report_storage_error(
-                    &self.shared,
-                    "save_folders",
-                    sqlite
-                        .save_folders(_f_resp.folder_sync, &_f_resp.folders, &_f_resp.folders_order)
-                        .await,
-                );
+        let folders_res = match self.folders().list(sync).await {
+            Err(err) if err.is_retryable() => self.folders().list(sync).await,
+            other => other,
+        };
+        match folders_res {
+            Ok(_f_resp) => {
+                #[cfg(feature = "sqlite")]
+                if let Some(sqlite) = &self.shared.sqlite {
+                    crate::runtime::report_storage_error(
+                        &self.shared,
+                        "save_folders",
+                        sqlite
+                            .save_folders(
+                                _f_resp.folder_sync,
+                                &_f_resp.folders,
+                                &_f_resp.folders_order,
+                            )
+                            .await,
+                    );
+                }
+            }
+            Err(err) => {
+                self.emit_reconcile_error(Opcode::FoldersGet, &err);
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
             }
         }
 
         let chat_ids: Vec<i64> = {
             let cache = self.shared.cache.read().unwrap();
-            cache.chats.keys().copied().collect()
+            let mut ids: Vec<i64> = cache.chats.keys().copied().collect();
+            ids.sort_unstable();
+            ids
         };
         for chunk in chat_ids.chunks(100) {
-            if let Ok(_info_resp) = self.chats().info(chunk.to_vec()).await {
-                #[cfg(feature = "sqlite")]
-                if let Some(sqlite) = &self.shared.sqlite {
-                    crate::runtime::report_storage_error(
-                        &self.shared,
-                        "upsert_chats",
-                        sqlite.upsert_chats(&_info_resp.chats).await,
-                    );
+            let chunk_vec = chunk.to_vec();
+            let info_res = match self.chats().info(chunk_vec.clone()).await {
+                Err(err) if err.is_retryable() => self.chats().info(chunk_vec).await,
+                other => other,
+            };
+            match info_res {
+                Ok(_info_resp) => {
+                    #[cfg(feature = "sqlite")]
+                    if let Some(sqlite) = &self.shared.sqlite {
+                        crate::runtime::report_storage_error(
+                            &self.shared,
+                            "upsert_chats",
+                            sqlite.upsert_chats(&_info_resp.chats).await,
+                        );
+                    }
+                }
+                Err(err) => {
+                    self.emit_reconcile_error(Opcode::ChatInfo, &err);
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
                 }
             }
         }
@@ -259,31 +291,29 @@ impl MaxClient {
             let now_ms = SystemClock.now_millis();
             let _resp = self
                 .messages()
-                .history(chat_id, now_ms.saturating_add(60_000), 50, 0)
+                .history(
+                    chat_id,
+                    now_ms.saturating_add(60_000),
+                    RECONCILE_HISTORY_PAGE_LIMIT as i32,
+                    0,
+                )
                 .await?;
             #[cfg(feature = "sqlite")]
             if let (Some(oldest), Some(newest)) = (
                 _resp.messages.iter().map(|m| m.time).min(),
                 _resp.messages.iter().map(|m| m.time).max(),
             ) {
-                let remote_ids: HashSet<i64> = _resp.messages.iter().map(|m| m.id).collect();
                 let settled_before = now_ms.saturating_sub(120_000);
                 if let Some(sqlite) = &self.shared.sqlite {
                     let local_rows = sqlite
                         .list_messages_in_time_range(chat_id, oldest, newest)
                         .await?;
-                    let missing_ids: Vec<i64> = local_rows
-                        .into_iter()
-                        .filter(|cm| {
-                            cm.msg.id != 0
-                                && matches!(cm.status, crate::cache::SendStatus::Sent)
-                                && cm.deleted_remotely_at.is_none()
-                                && cm.msg.time >= oldest
-                                && cm.msg.time < settled_before
-                                && !remote_ids.contains(&cm.msg.id)
-                        })
-                        .map(|cm| cm.msg.id)
-                        .collect();
+                    let missing_ids = select_settled_missing_ids(
+                        &local_rows,
+                        &_resp.messages,
+                        RECONCILE_HISTORY_PAGE_LIMIT,
+                        settled_before,
+                    );
                     if !missing_ids.is_empty() {
                         if self.shared.preserve_deleted_messages {
                             crate::runtime::report_storage_error(
@@ -319,6 +349,129 @@ impl MaxClient {
                 }
             }
         }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
         Ok(())
+    }
+
+    fn emit_reconcile_error(&self, opcode: Opcode, err: &ClientError) {
+        let api_error = match err {
+            ClientError::Api(tam) => Some(tam.clone()),
+            _ => None,
+        };
+        drop(self.shared.updates_tx.send(Update::Error {
+            opcode: Some(opcode),
+            error: err.to_string(),
+            api_error,
+        }));
+    }
+}
+
+const RECONCILE_HISTORY_PAGE_LIMIT: usize = 50;
+
+/// Select confirmed local messages that are proven missing from a history page and past the settle window.
+/// Never deletes on an empty response, an all-equal-timestamp full page, or the lower timestamp boundary
+/// of a potentially truncated page (50-item boundary safety for `C05`).
+#[cfg(any(feature = "sqlite", test))]
+pub(crate) fn select_settled_missing_ids(
+    local_rows: &[crate::cache::CachedMessage],
+    remote_msgs: &[max_proto::payload::Message],
+    page_limit: usize,
+    settled_before_ms: i64,
+) -> Vec<i64> {
+    if remote_msgs.is_empty() {
+        return Vec::new();
+    }
+    let (Some(oldest), Some(newest)) = (
+        remote_msgs.iter().map(|m| m.time).min(),
+        remote_msgs.iter().map(|m| m.time).max(),
+    ) else {
+        return Vec::new();
+    };
+    let page_may_be_truncated = remote_msgs.len() >= page_limit;
+    if page_may_be_truncated && oldest == newest {
+        return Vec::new();
+    }
+    let remote_ids: std::collections::HashSet<i64> = remote_msgs.iter().map(|m| m.id).collect();
+    local_rows
+        .iter()
+        .filter(|cm| {
+            let after_lower_bound = if page_may_be_truncated {
+                cm.msg.time > oldest
+            } else {
+                cm.msg.time >= oldest
+            };
+            cm.msg.id != 0
+                && matches!(cm.status, crate::cache::SendStatus::Sent)
+                && cm.deleted_remotely_at.is_none()
+                && after_lower_bound
+                && cm.msg.time <= newest
+                && cm.msg.time < settled_before_ms
+                && !remote_ids.contains(&cm.msg.id)
+        })
+        .map(|cm| cm.msg.id)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::CachedMessage;
+    use max_proto::payload::Message;
+
+    fn cm(id: i64, time: i64) -> CachedMessage {
+        CachedMessage::sent(Message {
+            id,
+            time,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn c05_boundary_51_equal_timestamps_and_settle_window_prevent_false_deletes() {
+        let now_ms = 1_000_000;
+        let settled_before = now_ms - 120_000;
+
+        // 1. 51 local IDs sharing the exact same timestamp, server returns 50 -> ZERO deletes.
+        let local_same: Vec<CachedMessage> = (1..=51).map(|i| cm(i, 500_000)).collect();
+        let remote_same: Vec<Message> = local_same.iter().take(50).map(|c| c.msg.clone()).collect();
+        assert!(
+            select_settled_missing_ids(&local_same, &remote_same, 50, settled_before).is_empty()
+        );
+
+        // 2. Full page (50) with mixed timestamps: 51st message sharing `oldest` is NOT deleted,
+        //    while a genuinely missing message strictly above `oldest` and past settle window IS deleted.
+        let mut local_mixed: Vec<CachedMessage> = (1..=49)
+            .map(|i| cm(i, 500_000 + i * 1_000))
+            .collect();
+        local_mixed.push(cm(50, 500_000)); // boundary oldest on server
+        local_mixed.push(cm(51, 500_000)); // 51st sharing boundary oldest (must NOT delete)
+        local_mixed.push(cm(999, 510_500)); // strictly inside (oldest, newest) and settled -> delete
+        local_mixed.push(cm(1000, now_ms - 119_000)); // inside 2-min settle window (must NOT delete)
+        let mut remote_mixed: Vec<Message> = (1..=49)
+            .map(|i| cm(i, 500_000 + i * 1_000).msg)
+            .collect();
+        remote_mixed.push(cm(50, 500_000).msg);
+        assert_eq!(
+            select_settled_missing_ids(&local_mixed, &remote_mixed, 50, settled_before),
+            vec![999]
+        );
+
+        // 3. Empty/incomplete server response -> ZERO deletes.
+        assert!(select_settled_missing_ids(&local_same, &[], 50, settled_before).is_empty());
+
+        // 4. Proven-complete short page (< 50): real deletion at oldest and both sides of 2-min window.
+        let local_short = vec![
+            cm(1, now_ms - 200_000),
+            cm(2, now_ms - 121_000), // settled and missing -> delete
+            cm(3, now_ms - 119_000), // unsettled -> keep
+            cm(4, now_ms - 100_000),
+        ];
+        let remote_short = vec![cm(1, now_ms - 200_000).msg, cm(4, now_ms - 100_000).msg];
+        assert_eq!(
+            select_settled_missing_ids(&local_short, &remote_short, 50, settled_before),
+            vec![2]
+        );
     }
 }

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.0
+
+- **C01 (unread counters):** Distinguished insert, duplicate, edit, pending reconciliation, and tombstone ignore inside `ClientCache::apply_incoming_message`; clamped read-mark and snapshot unread counts to `>= 0`.
+- **C02 (deletion / preview safety):** Blocked tombstoned messages from resurrecting in `chat.last_message` / history in both `ClientCache` and `SqliteStore` (transactional preview rollback in `delete_messages`, tombstone checks in `upsert_chat` and `hydrate_cache`).
+- **C03 (chat snapshots & sorting):** Deduplicated `ChatsApi::info` IDs and verified login/reconnect snapshot uniqueness, confirmed counters, `SearchLimits::global_count`, and deterministic tie-breaking on equal timestamps.
+- **C04 (reconcile error propagation):** `MaxClient::reconcile_after_lag` now retries retryable (`not.ready`) folder/chat-info requests once, emits `Update::Error` on failures, and returns `Err` on partial/total failures instead of a false `Ok(())`.
+- **C05 (50-message page boundary safety):** Added `select_settled_missing_ids` so empty pages, full pages with equal timestamps (e.g., 51 IDs), and the lower timestamp boundary of potentially truncated pages never trigger false deletions.
+- **C06 (folders persistence & sync guards):** Persisted `list`, `update`, `reorder`, and `delete` to `SqliteStore` inside a single transaction, deduplicated `folders_order`, ignored empty responses with unchanged `folder_sync`, and left existing order untouched on RPC rejection.
+- **C07 (pin & archive audit):** Persisted `ChatsApi::pin_message` updates to SQLite and documented confirmed vs unconfirmed protocol ops (`CHAT_UPDATE` pin confirmed; `PINNED_MESSAGE_UPDATE` actions, chat archive, and chat pin remain unmodeled limitations).
+- **C08 (read mark persistence & shutdown flush):** Persisted `MessagesApi::mark_read` to SQLite, waited for `DbWriteOp::LoggedIn` snapshot commit before completing initial login writes (eliminating a startup clobber race), and drained the background SQLite writer on actor shutdown.
+
 ## 0.3.1
 
 - Guarded `rt.shared.sqlite` in `SessionAction::PersistSession` behind `#[cfg(feature = "sqlite")]` so `max-client` compiles cleanly without the `sqlite` feature (`default`, `minimal`, `json-store`, `media`, `media-encode`, `proxy`, `webrtc`, `e2ee`).
