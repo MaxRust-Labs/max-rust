@@ -555,3 +555,129 @@ fn s06_unknown_fields_preserve_known_values_and_truncation_fails() {
         },
     );
 }
+
+#[tokio::test]
+async fn s02_cancelled_lookup_requeues_pending_ids() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let client = connect(MockConnector::new(move |_, stream| {
+        let tx = tx.clone();
+        async move {
+            let (mut r, mut w) = split_server(stream);
+            perform_mock_handshake(&mut r, &mut w).await;
+            let p = r.recv_packet().await.unwrap();
+            assert_eq!(p.opcode_enum(), Opcode::ContactInfo);
+            tx.send(()).await.unwrap();
+            while r.recv_packet().await.is_ok() {}
+        }
+    }))
+    .await;
+    client.cache().write().unwrap().pending_contact_ids = vec![42, 43];
+    let other = client.clone();
+    let task = tokio::spawn(async move { other.contacts().resolve_missing_from_cache().await });
+    tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    client.cache().write().unwrap().pending_contact_ids.push(44);
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(
+        client.cache().read().unwrap().pending_contact_ids,
+        [44, 42, 43]
+    );
+    client.shutdown().await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn s04_storage_failure_is_reported_without_replaying_profile_rpc() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let (client, db, path) = disk_client(
+        server(move |p| {
+            observed.fetch_add(1, Ordering::SeqCst);
+            ok(
+                p,
+                ProfileUpdateResponse {
+                    profile: Some(Profile {
+                        contact: contact(10, "Confirmed"),
+                        ..Default::default()
+                    }),
+                },
+            )
+        }),
+        "storage",
+    )
+    .await;
+    let mut updates = client.subscribe();
+    sqlx::query("CREATE TRIGGER reject_contact BEFORE INSERT ON contacts BEGIN SELECT RAISE(FAIL, 'test rejection'); END")
+        .execute(db.pool()).await.unwrap();
+    client
+        .sessions()
+        .update_profile(ProfileUpdateRequest {
+            first_name: Some("Confirmed".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Update::StorageError { operation, .. } = updates.recv().await.unwrap() {
+                if operation == "upsert_contact" {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(client.cache().read().unwrap().my_name, "Confirmed");
+    let cache = reopen(client, db, path).await;
+    assert_ne!(cache.contacts.get(&10), Some(&contact(10, "Confirmed")));
+}
+
+#[tokio::test]
+async fn s05_blocked_list_is_read_again_after_login() {
+    let blocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let login = || {
+        let state = blocked.clone();
+        connect(server(move |p| {
+            if p.opcode_enum() == Opcode::ContactList {
+                let contacts = if state.load(Ordering::SeqCst) {
+                    vec![contact(42, "BLOCK")]
+                } else {
+                    Vec::new()
+                };
+                return ok(p, ContactListResponse { contacts });
+            }
+            let req: ContactUpdateRequest = p.decode_msgpack().unwrap();
+            state.store(req.action == "BLOCK", Ordering::SeqCst);
+            mutations(p)
+        }))
+    };
+    let first = login().await;
+    first.contacts().block(42).await.unwrap();
+    first.shutdown().await;
+    let second = login().await;
+    assert_eq!(
+        second
+            .contacts()
+            .blocked_list(None, 50)
+            .await
+            .unwrap()
+            .contacts,
+        [contact(42, "BLOCK")]
+    );
+    second.contacts().unblock(42).await.unwrap();
+    second.shutdown().await;
+    let third = login().await;
+    assert!(third
+        .contacts()
+        .blocked_list(None, 50)
+        .await
+        .unwrap()
+        .contacts
+        .is_empty());
+    third.shutdown().await;
+}
