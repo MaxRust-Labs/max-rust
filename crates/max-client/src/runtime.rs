@@ -1,7 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64};
-#[cfg(feature = "sqlite")]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -1387,7 +1385,7 @@ async fn handle_session_event(
             let _ = rt.shared.updates_tx.send(Update::Typing(notif));
         }
         SessionEvent::ReadMarkUpdate(notif) => {
-            let my_id = {
+            let _my_id = {
                 let mut cache = rt.shared.cache.write().unwrap();
                 cache.apply_read_mark(&notif);
                 cache.my_id
@@ -1397,7 +1395,7 @@ async fn handle_session_event(
                 let _ = db_tx
                     .send(DbWriteOp::ReadMark {
                         chat_id: notif.chat_id,
-                        my_id,
+                        my_id: _my_id,
                         user_id: notif.user_id,
                         mark_ms: notif.mark,
                         unread: notif.unread,
