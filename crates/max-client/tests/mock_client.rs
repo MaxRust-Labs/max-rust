@@ -2875,3 +2875,171 @@ async fn m06_optimistic_message_preserves_elements_and_attaches_before_ack() {
     send_task.await.unwrap().unwrap();
     client.shutdown().await;
 }
+
+#[cfg(feature = "media")]
+#[tokio::test]
+async fn f02_upload_and_send_photo_atomicity_and_caption() {
+    use max_proto::payload::{ChatHistoryResponse, MessageAttach, PhotoUploadResponse};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let http_server = tokio::spawn(async move {
+        // Request 0: HTTP 500 error; Request 1: valid JSON missing token; Request 2: valid token
+        let responses = [
+            ("500 Internal Server Error", "boom"),
+            ("200 OK", r#"{"photos":{}}"#),
+            ("200 OK", r#"{"token":"photo_tok_f02"}"#),
+        ];
+        for (status, body) in responses {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(reply.as_bytes()).await;
+        }
+    });
+
+    let msg_send_calls = Arc::new(AtomicUsize::new(0));
+    let msc = Arc::clone(&msg_send_calls);
+    let upload_url = format!("http://{addr}/upload");
+    let connector = MockConnector::new(move |_idx, stream| {
+        let msc = Arc::clone(&msc);
+        let upload_url = upload_url.clone();
+        async move {
+            let (mut r, mut w) = split_server(stream);
+            perform_mock_handshake(&mut r, &mut w).await;
+            while let Ok(pkt) = r.recv_packet().await {
+                match pkt.opcode_enum() {
+                    Opcode::PhotoUpload => {
+                        let resp = PhotoUploadResponse {
+                            url: upload_url.clone(),
+                        };
+                        w.send_packet(
+                            &Packet::from_msgpack(
+                                PacketCmd::ResponseOk,
+                                pkt.seq,
+                                Opcode::PhotoUpload,
+                                &resp,
+                            )
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    Opcode::MsgSend => {
+                        msc.fetch_add(1, Ordering::SeqCst);
+                        let req: MsgSendRequest = pkt.decode_msgpack().unwrap();
+                        assert_eq!(req.message.text.as_deref(), Some("Sunset"));
+                        let resp = MsgSendResponse {
+                            chat_id: 0,
+                            message: Some(Message {
+                                id: 321,
+                                time: 1_710_000_030_000,
+                                sender: 10,
+                                cid: Some(req.message.cid),
+                                text: "Sunset".to_owned(),
+                                attaches: vec![MessageAttach {
+                                    attach_type: "PHOTO".to_owned(),
+                                    ..Default::default()
+                                }],
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        };
+                        w.send_packet(
+                            &Packet::from_msgpack(
+                                PacketCmd::ResponseOk,
+                                pkt.seq,
+                                Opcode::MsgSend,
+                                &resp,
+                            )
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    Opcode::ChatHistory => {
+                        let resp = ChatHistoryResponse {
+                            messages: vec![Message {
+                                id: 321,
+                                time: 1_710_000_030_000,
+                                sender: 10,
+                                text: "Sunset".to_owned(),
+                                attaches: vec![MessageAttach {
+                                    attach_type: "PHOTO".to_owned(),
+                                    ..Default::default()
+                                }],
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        };
+                        w.send_packet(
+                            &Packet::from_msgpack(
+                                PacketCmd::ResponseOk,
+                                pkt.seq,
+                                Opcode::ChatHistory,
+                                &resp,
+                            )
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+
+    let client = MaxClient::builder()
+        .store(logged_in_store())
+        .connector(connector)
+        .connect()
+        .await
+        .unwrap();
+
+    // Empty bytes rejected before RPC/HTTP
+    assert!(client
+        .media()
+        .upload_and_send_photo(0, "p.jpg", Vec::new(), Some("empty".to_owned()))
+        .await
+        .is_err());
+    // HTTP 500 -> no MSG_SEND
+    assert!(client
+        .media()
+        .upload_and_send_photo(0, "p.jpg", vec![1, 2, 3], Some("fail".to_owned()))
+        .await
+        .is_err());
+    // Missing token -> no MSG_SEND
+    assert!(client
+        .media()
+        .upload_and_send_photo(0, "p.jpg", vec![1, 2, 3], Some("notok".to_owned()))
+        .await
+        .is_err());
+    assert_eq!(msg_send_calls.load(Ordering::SeqCst), 0);
+    assert!(client.cache().read().unwrap().messages.get(&0).is_none());
+
+    // Valid upload + caption succeeds and matches reloaded history
+    client
+        .media()
+        .upload_and_send_photo(0, "p.jpg", vec![1, 2, 3, 4], Some("Sunset".to_owned()))
+        .await
+        .unwrap();
+    assert_eq!(msg_send_calls.load(Ordering::SeqCst), 1);
+
+    let hist = client
+        .messages()
+        .history(0, 1_710_000_040_000, 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(hist.messages[0].id, 321);
+    assert_eq!(hist.messages[0].text, "Sunset");
+    assert_eq!(hist.messages[0].attaches[0].attach_type, "PHOTO");
+
+    http_server.await.unwrap();
+    client.shutdown().await;
+}

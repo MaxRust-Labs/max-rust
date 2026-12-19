@@ -281,38 +281,17 @@ impl<'a> MediaApi<'a> {
         bytes: Vec<u8>,
         kind: UploadKind,
     ) -> Result<(i64, Option<String>, String), ClientError> {
+        if bytes.is_empty() {
+            return Err(ClientError::InvalidArgument(
+                "upload bytes must not be empty".to_owned(),
+            ));
+        }
         let bytes = bytes::Bytes::from(bytes);
-        let http = reqwest::Client::new();
+        let http = self.http_client()?;
         let mut can_refresh = self.retry.enabled;
         loop {
-            let (url, id, token) = match kind {
-                UploadKind::Photo => (self.request_photo_upload(1, None).await?.url, 0, None),
-                UploadKind::File => {
-                    let target = self
-                        .request_file_upload(1)
-                        .await?
-                        .info
-                        .into_iter()
-                        .next()
-                        .ok_or_else(|| {
-                            ClientError::Http("FILE_UPLOAD returned empty info list".to_owned())
-                        })?;
-                    (target.url, target.file_id, target.token)
-                }
-                UploadKind::Video(video_type) => {
-                    let uploader = (video_type == 1).then(|| "VIDEO_MSG".to_owned());
-                    let target = self
-                        .request_video_upload(video_type, 1, uploader)
-                        .await?
-                        .info
-                        .into_iter()
-                        .next()
-                        .ok_or_else(|| {
-                            ClientError::Http("VIDEO_UPLOAD returned empty info list".to_owned())
-                        })?;
-                    (target.url, target.video_id, target.token)
-                }
-            };
+            let (url, id, token) = self.allocate_upload_target(&kind).await?;
+            validate_http_url(&url)?;
             let part =
                 reqwest::multipart::Part::stream_with_length(bytes.clone(), bytes.len() as u64)
                     .file_name(filename.to_owned());
@@ -341,13 +320,7 @@ impl<'a> MediaApi<'a> {
                 .text()
                 .await
                 .map_err(|e| ClientError::Http(e.to_string()))?;
-            let retry_code = self.retry.enabled
-                && !self.retry.response_body_codes.is_empty()
-                && serde_json::from_str::<serde_json::Value>(&body)
-                    .ok()
-                    .and_then(|v| v.get("code")?.as_i64())
-                    .and_then(|n| i32::try_from(n).ok())
-                    .is_some_and(|code| self.retry.response_body_codes.contains(&code));
+            let retry_code = self.is_retry_body_code(&body);
             if can_refresh && retry_code {
                 can_refresh = false;
                 continue;
