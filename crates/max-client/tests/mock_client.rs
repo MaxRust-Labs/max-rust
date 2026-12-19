@@ -3144,3 +3144,83 @@ async fn f03_download_video_refreshes_expired_url_at_most_once() {
     http_server.await.unwrap();
     client.shutdown().await;
 }
+
+#[cfg(feature = "media")]
+#[tokio::test]
+async fn f04_download_cancel_at_10_50_90_percent_and_monotonic_progress() {
+    use max_client::{TransferLimits, TransferProgress};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let chunk_size = 16 * 1024usize;
+    let total_chunks = 20usize; // 320 KiB
+    let total_size = chunk_size * total_chunks;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        for _ in 0..3 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {total_size}\r\nConnection: close\r\n\r\n"
+            );
+            if sock.write_all(header.as_bytes()).await.is_err() {
+                continue;
+            }
+            let payload = vec![0x5Au8; chunk_size];
+            for _ in 0..total_chunks {
+                if sock.write_all(&payload).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    });
+
+    let connector = MockConnector::new(|_idx, stream| async move {
+        let (mut r, mut w) = split_server(stream);
+        perform_mock_handshake(&mut r, &mut w).await;
+        while r.recv_packet().await.is_ok() {}
+    });
+
+    let client = MaxClient::builder()
+        .store(logged_in_store())
+        .connector(connector)
+        .connect()
+        .await
+        .unwrap();
+
+    let url = format!("http://{addr}/stream.bin");
+    for pct in [10u64, 50u64, 90u64] {
+        let threshold = (total_size as u64 * pct) / 100;
+        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+        let mut progress_log: Vec<u64> = Vec::new();
+        let mut on_progress = |p: TransferProgress| {
+            progress_log.push(p.transferred);
+            if p.transferred >= threshold {
+                let _ = cancel_tx.send(true);
+            }
+        };
+        let mut sink = tokio::io::sink();
+        let err = client
+            .media()
+            .download_url_to_writer_with_controls(
+                &url,
+                &mut sink,
+                TransferLimits::default(),
+                Some(&mut cancel_rx),
+                Some(&mut on_progress),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "got {err:?}");
+        assert!(!progress_log.is_empty());
+        assert!(progress_log.windows(2).all(|w| w[0] <= w[1]));
+        assert!(*progress_log.last().unwrap() < total_size as u64);
+    }
+
+    assert!(client.cache().read().unwrap().messages.get(&0).is_none());
+    server.await.unwrap();
+    client.shutdown().await;
+}
