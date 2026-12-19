@@ -96,6 +96,22 @@ impl<'a> ChatsApi<'a> {
         self.client.raw_rpc(Opcode::ChatMembers, &req).await
     }
 
+    async fn persist_updated_chat(&self, chat: &max_proto::payload::Chat) -> Result<(), ClientError> {
+        self.client
+            .shared
+            .cache
+            .write()
+            .unwrap()
+            .upsert_chat(chat.clone());
+        #[cfg(feature = "sqlite")]
+        if let Some(sqlite) = self.client.shared.sqlite.clone() {
+            sqlite.upsert_chat(chat).await.map_err(|err| {
+                crate::runtime::map_storage_error(&self.client.shared, "upsert_chat", err)
+            })?;
+        }
+        Ok(())
+    }
+
     pub async fn add_members(
         &self,
         chat_id: i64,
@@ -106,12 +122,7 @@ impl<'a> ChatsApi<'a> {
         let resp: ChatMembersUpdateResponse =
             self.client.raw_rpc(Opcode::ChatMembersUpdate, &req).await?;
         if let Some(chat) = &resp.chat {
-            self.client
-                .shared
-                .cache
-                .write()
-                .unwrap()
-                .upsert_chat(chat.clone());
+            self.persist_updated_chat(chat).await?;
         }
         Ok(resp)
     }
@@ -125,12 +136,7 @@ impl<'a> ChatsApi<'a> {
         let resp: ChatMembersUpdateResponse =
             self.client.raw_rpc(Opcode::ChatMembersUpdate, &req).await?;
         if let Some(chat) = &resp.chat {
-            self.client
-                .shared
-                .cache
-                .write()
-                .unwrap()
-                .upsert_chat(chat.clone());
+            self.persist_updated_chat(chat).await?;
         }
         Ok(resp)
     }
@@ -144,14 +150,34 @@ impl<'a> ChatsApi<'a> {
                 .cache
                 .write()
                 .unwrap()
-                .upsert_chat(chat.clone());
+                .clear_chat_left(chat.id);
+            #[cfg(feature = "sqlite")]
+            if let Some(sqlite) = self.client.shared.sqlite.clone() {
+                sqlite.clear_chat_left(chat.id).await.map_err(|err| {
+                    crate::runtime::map_storage_error(&self.client.shared, "clear_chat_left", err)
+                })?;
+            }
+            self.persist_updated_chat(chat).await?;
         }
         Ok(resp)
     }
 
     pub async fn leave(&self, chat_id: i64) -> Result<(), ClientError> {
         let req = ChatLeaveRequest { chat_id };
-        self.client.raw_rpc_unit(Opcode::ChatLeave, &req).await
+        self.client.raw_rpc_unit(Opcode::ChatLeave, &req).await?;
+        self.client
+            .shared
+            .cache
+            .write()
+            .unwrap()
+            .mark_chat_left(chat_id);
+        #[cfg(feature = "sqlite")]
+        if let Some(sqlite) = self.client.shared.sqlite.clone() {
+            sqlite.remove_chat(chat_id).await.map_err(|err| {
+                crate::runtime::map_storage_error(&self.client.shared, "remove_chat", err)
+            })?;
+        }
+        Ok(())
     }
 
     pub async fn set_title(
@@ -162,22 +188,20 @@ impl<'a> ChatsApi<'a> {
         let req = ChatUpdateRequest::set_title(chat_id, title);
         let resp: ChatUpdateResponse = self.client.raw_rpc(Opcode::ChatUpdate, &req).await?;
         if let Some(chat) = &resp.chat {
-            self.client
-                .shared
-                .cache
-                .write()
-                .unwrap()
-                .upsert_chat(chat.clone());
+            self.persist_updated_chat(chat).await?;
         }
         Ok(resp)
     }
 
     /// Pin a message inside a chat via `CHAT_UPDATE (55)` (`pinMessageId`, `notifyPin`).
     ///
-    /// Protocol capability note (`C07`):
-    /// - Pin message: confirmed via `CHAT_UPDATE (55)` (`pin_message`). `PINNED_MESSAGE_UPDATE (242)`
-    ///   (`PinnedMessageUpdateRequest`) also exists in `max-proto`, but action enum values are not
-    ///   modeled yet and must be verified before wrapping.
+    /// Protocol capability note (`C07`, `G01`):
+    /// - Pin message: confirmed via `CHAT_UPDATE (55)` (`pin_message`).
+    /// - `GET_PINNED_MESSAGE_STATES (240)` and `PINNED_MESSAGES_GET (241)`: opcode names are
+    ///   known, but request/response payloads are not yet modeled in `max-proto`.
+    /// - `PINNED_MESSAGE_UPDATE (242)`: `PinnedMessageUpdateRequest` exists in `max-proto`,
+    ///   but `action: i16` enum values are unconfirmed and must not be guessed.
+    /// - `NOTIF_CHAT_MESSAGE_PINNED (243)`: opcode name is known, payload is not yet modeled.
     /// - Archive chat / pin chat: not currently confirmed as standalone opcodes or `ChatUpdateRequest`
     ///   fields in `max-proto` (`CHAT_HIDE (196)` has no modeled payload).
     pub async fn pin_message(
@@ -214,7 +238,27 @@ impl<'a> ChatsApi<'a> {
             last_event_time,
             for_all,
         };
-        self.client.raw_rpc_unit(Opcode::ChatClear, &req).await
+        self.client.raw_rpc_unit(Opcode::ChatClear, &req).await?;
+        self.client
+            .shared
+            .cache
+            .write()
+            .unwrap()
+            .clear_chat_messages_up_to(chat_id, last_event_time);
+        #[cfg(feature = "sqlite")]
+        if let Some(sqlite) = self.client.shared.sqlite.clone() {
+            sqlite
+                .clear_chat_history(chat_id, last_event_time)
+                .await
+                .map_err(|err| {
+                    crate::runtime::map_storage_error(
+                        &self.client.shared,
+                        "clear_chat_history",
+                        err,
+                    )
+                })?;
+        }
+        Ok(())
     }
 
     pub async fn delete(
@@ -228,7 +272,22 @@ impl<'a> ChatsApi<'a> {
             last_event_time,
             for_all,
         };
-        self.client.raw_rpc_unit(Opcode::ChatDelete, &req).await
+        self.client.raw_rpc_unit(Opcode::ChatDelete, &req).await?;
+        {
+            let mut cache = self.client.shared.cache.write().unwrap();
+            cache.clear_chat_messages_up_to(chat_id, last_event_time);
+            cache.mark_chat_left(chat_id);
+        }
+        #[cfg(feature = "sqlite")]
+        if let Some(sqlite) = self.client.shared.sqlite.clone() {
+            sqlite
+                .delete_chat(chat_id, last_event_time)
+                .await
+                .map_err(|err| {
+                    crate::runtime::map_storage_error(&self.client.shared, "delete_chat", err)
+                })?;
+        }
+        Ok(())
     }
 
     pub async fn search(
@@ -291,12 +350,7 @@ impl<'a> ChatsApi<'a> {
         let resp: ChatLinkCreateResponse =
             self.client.raw_rpc(Opcode::ChatLinkCreate, &req).await?;
         if let Some(chat) = &resp.chat {
-            self.client
-                .shared
-                .cache
-                .write()
-                .unwrap()
-                .upsert_chat(chat.clone());
+            self.persist_updated_chat(chat).await?;
         }
         Ok(resp)
     }
