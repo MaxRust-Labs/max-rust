@@ -255,10 +255,25 @@ impl ClientCache {
     }
 
     pub fn apply_message_edited(&mut self, chat_id: i64, edited: Message) {
+        let edited_id = edited.id;
         self.upsert_message(chat_id, CachedMessage::sent(edited.clone()));
+        let canonical = self
+            .messages
+            .get(&chat_id)
+            .and_then(|list| list.iter().find(|m| m.msg.id == edited_id))
+            .map(|m| m.msg.clone());
         if let Some(chat) = self.chats.get_mut(&chat_id) {
-            if chat.last_message.as_ref().map(|m| m.id) == Some(edited.id) {
-                chat.last_message = Some(edited);
+            if chat.last_message.as_ref().map(|m| m.id) == Some(edited_id) {
+                let current_ut = chat
+                    .last_message
+                    .as_ref()
+                    .and_then(|m| m.update_time)
+                    .unwrap_or(0);
+                let next = canonical.unwrap_or(edited);
+                let next_ut = next.update_time.unwrap_or(0);
+                if !(current_ut > 0 && next_ut < current_ut) {
+                    chat.last_message = Some(next);
+                }
             }
         }
     }
@@ -1554,5 +1569,87 @@ mod semantic_tests {
         assert_eq!(link.link_type, "REPLY");
         assert_eq!(link.message_id, Some(42));
         assert!(link.message.is_none());
+    }
+
+    #[test]
+    fn m03_out_of_order_edit_keeps_latest_message_and_preview() {
+        let mut cache = ClientCache {
+            my_id: 10,
+            ..Default::default()
+        };
+        let v0 = Message {
+            id: 50,
+            time: 1_000,
+            sender: 20,
+            text: "v0".to_owned(),
+            ..Default::default()
+        };
+        cache.upsert_chat(Chat {
+            id: 7,
+            chat_type: "DIALOG".to_owned(),
+            last_message: Some(v0.clone()),
+            last_event_time: 1_000,
+            ..Default::default()
+        });
+        cache.upsert_message(7, CachedMessage::sent(v0));
+
+        // Two forward edits
+        cache.apply_message_edited(
+            7,
+            Message {
+                id: 50,
+                time: 1_000,
+                update_time: Some(1_100),
+                sender: 20,
+                text: "v1".to_owned(),
+                status: Some("EDITED".to_owned()),
+                ..Default::default()
+            },
+        );
+        cache.apply_message_edited(
+            7,
+            Message {
+                id: 50,
+                time: 1_000,
+                update_time: Some(1_200),
+                sender: 20,
+                text: "v2".to_owned(),
+                status: Some("EDITED".to_owned()),
+                ..Default::default()
+            },
+        );
+        // Late stale edit (update_time 1_150 < 1_200)
+        cache.apply_message_edited(
+            7,
+            Message {
+                id: 50,
+                time: 1_000,
+                update_time: Some(1_150),
+                sender: 20,
+                text: "stale".to_owned(),
+                status: Some("EDITED".to_owned()),
+                ..Default::default()
+            },
+        );
+        // Late edit without update_time
+        cache.apply_message_edited(
+            7,
+            Message {
+                id: 50,
+                time: 1_000,
+                update_time: None,
+                sender: 20,
+                text: "stale-none".to_owned(),
+                status: Some("EDITED".to_owned()),
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(cache.messages[&7][0].msg.text, "v2");
+        assert_eq!(cache.messages[&7][0].msg.sender, 20);
+        assert_eq!(
+            cache.chats[&7].last_message.as_ref().map(|m| m.text.as_str()),
+            Some("v2")
+        );
     }
 }

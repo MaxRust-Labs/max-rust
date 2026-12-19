@@ -2495,4 +2495,142 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn m03_sqlite_out_of_order_edits_and_reactions_outside_cache_survive_reopen() {
+        use max_proto::payload::{Reaction, ReactionCounter};
+        let dir = std::env::temp_dir().join(format!(
+            "max_rust_m03_{}_{}",
+            std::process::id(),
+            SystemClock.now_millis()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("m03.db");
+
+        {
+            let store = SqliteStore::open(&db_path).await.unwrap();
+            let base = Message {
+                id: 101,
+                time: 1_000,
+                sender: 20,
+                text: "orig".to_owned(),
+                ..Default::default()
+            };
+            store
+                .upsert_message(55, &CachedMessage::sent(base))
+                .await
+                .unwrap();
+            store
+                .upsert_message(
+                    55,
+                    &CachedMessage::sent(Message {
+                        id: 101,
+                        time: 1_000,
+                        update_time: Some(1_100),
+                        sender: 20,
+                        text: "edit1".to_owned(),
+                        status: Some("EDITED".to_owned()),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap();
+            store
+                .upsert_message(
+                    55,
+                    &CachedMessage::sent(Message {
+                        id: 101,
+                        time: 1_000,
+                        update_time: Some(1_200),
+                        sender: 20,
+                        text: "edit2".to_owned(),
+                        status: Some("EDITED".to_owned()),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap();
+            // Late stale edit must be rejected.
+            store
+                .upsert_message(
+                    55,
+                    &CachedMessage::sent(Message {
+                        id: 101,
+                        time: 1_000,
+                        update_time: Some(1_150),
+                        sender: 20,
+                        text: "stale".to_owned(),
+                        status: Some("EDITED".to_owned()),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap();
+
+            // Apply reaction and update, then cancel.
+            store
+                .update_message_reaction_info(
+                    55,
+                    101,
+                    Some(&MessageReactionInfo {
+                        counters: vec![ReactionCounter {
+                            reaction: Reaction::emoji("👍"),
+                            count: 1,
+                        }],
+                        total_count: 1,
+                        your_reaction: Some(Reaction::emoji("👍")),
+                    }),
+                )
+                .await
+                .unwrap();
+            store
+                .apply_reactions_changed(&NotifMsgReactionsChanged {
+                    chat_id: 55,
+                    post_id: None,
+                    message_id: 101,
+                    total_count: 2,
+                    counters: vec![ReactionCounter {
+                        reaction: Reaction::emoji("👍"),
+                        count: 2,
+                    }],
+                })
+                .await
+                .unwrap();
+            // Cancel own reaction
+            store
+                .update_message_reaction_info(
+                    55,
+                    101,
+                    Some(&MessageReactionInfo {
+                        counters: vec![ReactionCounter {
+                            reaction: Reaction::emoji("👍"),
+                            count: 1,
+                        }],
+                        total_count: 1,
+                        your_reaction: None,
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+
+        // Reopen from disk and check state + edit history.
+        {
+            let store = SqliteStore::open(&db_path).await.unwrap();
+            let rows = store.list_messages_paginated(55, None, 10).await.unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].msg.text, "edit2");
+            assert_eq!(rows[0].msg.sender, 20);
+            let rx = rows[0].msg.reaction_info.as_ref().unwrap();
+            assert_eq!(rx.total_count, 1);
+            assert!(rx.your_reaction.is_none());
+
+            let history = store.get_edit_history(55, 101).await.unwrap();
+            assert_eq!(history.len(), 2);
+            assert_eq!(history[0].new_text, "edit1");
+            assert_eq!(history[1].new_text, "edit2");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
