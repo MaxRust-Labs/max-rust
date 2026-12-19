@@ -71,7 +71,11 @@
     },
     {
       "name": "removed_public_item",
-      "regex": "^\\s*pub(\\([^)]*\\))?\\s+(async\\s+)?(fn|struct|enum|trait|type|const|static|mod)\\b"
+      "regex": "^\\s*pub(\\([^)]*\\))?\\s+((async|const|unsafe|extern(\\s+\"[^\"]*\")?)\\s+)*(fn|struct|enum|trait|type|const|static|mod|use)\\b"
+    },
+    {
+      "name": "removed_public_field",
+      "regex": "^\\s*pub\\s+(r#)?[A-Za-z_][A-Za-z0-9_]*\\s*:"
     }
   ],
   "detect_net_test_removal": true,

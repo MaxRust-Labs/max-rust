@@ -113,6 +113,32 @@ class TestRiskClassify(unittest.TestCase):
         res = risk_classify.analyze_diff(ns, patch, RULES)
         self.assertEqual(res["risk"], "critical")
 
+    def test_removed_public_struct_field_is_critical(self) -> None:
+        ns = [("M", ["crates/max-client/src/api/chats.rs"])]
+        patch = (
+            "diff --git a/crates/max-client/src/api/chats.rs b/crates/max-client/src/api/chats.rs\n"
+            "--- a/crates/max-client/src/api/chats.rs\n"
+            "+++ b/crates/max-client/src/api/chats.rs\n"
+            "-    pub global_expanded_limit: i32,\n"
+        )
+        res = risk_classify.analyze_diff(ns, patch, RULES)
+        self.assertEqual(res["risk"], "critical")
+        self.assertTrue(any("removed_public_field" in r for r in res["reasons"]))
+
+    def test_removed_public_reexport_and_unsafe_fn_are_critical(self) -> None:
+        ns = [("M", ["crates/max-client/src/api/chats.rs"])]
+        patch = (
+            "diff --git a/crates/max-client/src/api/chats.rs b/crates/max-client/src/api/chats.rs\n"
+            "--- a/crates/max-client/src/api/chats.rs\n"
+            "+++ b/crates/max-client/src/api/chats.rs\n"
+            "-pub use crate::foo::Bar;\n"
+            "-pub unsafe fn raw_op() {}\n"
+        )
+        res = risk_classify.analyze_diff(ns, patch, RULES)
+        self.assertEqual(res["risk"], "critical")
+        self.assertTrue(any("removed_public_item" in r and "Bar" in r for r in res["reasons"]))
+        self.assertTrue(any("removed_public_item" in r and "raw_op" in r for r in res["reasons"]))
+
     def test_deleted_whole_test_file_is_critical(self) -> None:
         ns = [
             ("M", ["README.md"]),

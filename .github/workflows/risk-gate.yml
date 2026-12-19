@@ -4,18 +4,32 @@ on:
   pull_request_target:
     branches: ["main"]
     types: [opened, synchronize, reopened, edited]
-  pull_request_review:
-    types: [submitted, dismissed]
+  workflow_run:
+    workflows: ["Risk Gate Review Trigger"]
+    types: [completed]
 
 permissions:
+  actions: read
   contents: read
   pull-requests: read
   statuses: write
 
+concurrency:
+  group: risk-gate-status
+  cancel-in-progress: false
+
 jobs:
-  risk-gate:
-    name: risk-gate
-    if: github.event.pull_request.base.ref == 'main'
+  # Intentionally named `risk-gate-evaluate` (not `risk-gate`) so this job's
+  # check run does not collide with the authoritative `risk-gate` commit status
+  # published on HEAD_SHA. Otherwise a check run failure from an earlier
+  # pull_request_target run could mask a later success commit status posted
+  # after owner approval via workflow_run.
+  risk-gate-evaluate:
+    name: risk-gate-evaluate
+    if: >-
+      github.event_name == 'pull_request_target' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'pull_request_review')
     runs-on: ubuntu-latest
     steps:
       # Security invariant: NEVER execute code from the PR head.
@@ -24,7 +38,7 @@ jobs:
       - name: Checkout trusted base branch
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.ref }}
+          ref: main
           fetch-depth: 0
           persist-credentials: false
 
@@ -32,16 +46,74 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Fetch PR head commit objects (no checkout, no execution)
+      - name: Download review event artifact (workflow_run only)
+        if: github.event_name == 'workflow_run'
+        uses: actions/download-artifact@v4
+        with:
+          name: pr-review-event
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: .review-event
+
+      - name: Resolve authoritative PR metadata
+        id: pr
         env:
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request_target" ]; then
+            PR_NUMBER="$EVENT_PR_NUMBER"
+          else
+            PR_NUMBER="$(python3 -c '
+          import json
+          data = json.load(open(".review-event/pr-review-event.json", encoding="utf-8"))
+          num = data.get("pr_number")
+          if not isinstance(num, int) or isinstance(num, bool) or num <= 0:
+              raise SystemExit(f"Invalid pr_number in artifact: {num!r}")
+          print(num)
+          ')"
+          fi
+
+          PR_JSON="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}")"
+          python3 -c '
+          import json, os, sys
+          pr = json.loads(sys.stdin.read())
+          number = pr["number"]
+          state = pr.get("state", "")
+          base_ref = (pr.get("base") or {}).get("ref", "")
+          base_sha = (pr.get("base") or {}).get("sha", "")
+          head_sha = (pr.get("head") or {}).get("sha", "")
+          skip = (state != "open" or base_ref != "main")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"skip={str(skip).lower()}\n")
+              fh.write(f"number={number}\n")
+              fh.write(f"state={state}\n")
+              fh.write(f"base_ref={base_ref}\n")
+              fh.write(f"base_sha={base_sha}\n")
+              fh.write(f"head_sha={head_sha}\n")
+          ' <<< "$PR_JSON"
+
+      - name: Fetch PR head commit objects (no checkout, no execution)
+        if: steps.pr.outputs.skip != 'true'
+        env:
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          BASE_SHA: ${{ steps.pr.outputs.base_sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
+          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "${BASE_SHA}"
+          fi
 
       - name: Classify PR risk from base-branch policy (ignores labels)
+        if: steps.pr.outputs.skip != 'true'
         id: classify
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ steps.pr.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
         run: |
           set -euo pipefail
           python3 scripts/risk_classify.py \
@@ -62,10 +134,11 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Enforce owner approval and publish commit status
+        if: steps.pr.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
           REPO: ${{ github.repository }}
           RISK: ${{ steps.classify.outputs.risk }}
           OWNER_LOGIN: "stipic159"
@@ -110,12 +183,11 @@ jobs:
               -f state=failure \
               -f context="risk-gate" \
               -f description="CRITICAL risk PR — awaiting APPROVED review by @${OWNER_LOGIN} on ${SHORT_SHA}"
-            echo "::error::CRITICAL risk PR requires APPROVED review by @${OWNER_LOGIN} on exact commit ${SHORT_SHA}."
-            exit 1
+            echo "::warning::CRITICAL risk PR requires APPROVED review by @${OWNER_LOGIN} on exact commit ${SHORT_SHA}."
           fi
 
       - name: Upload risk classification artifact
-        if: always()
+        if: always() && steps.pr.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: risk-classification
