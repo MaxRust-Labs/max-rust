@@ -1400,17 +1400,14 @@ mod tests {
         assert!(encode_voice_opus(b"not a valid audio file", "wav").await.is_err());
         assert!(encode_video_circle_mp4(b"not a valid video file", "mp4").await.is_err());
 
-        // Check that no max_voice_<pid>_* or max_vcircle_<pid>_* temp dirs remain.
-        let pid_prefix_v = format!("max_voice_{}_", std::process::id());
-        let pid_prefix_c = format!("max_vcircle_{}_", std::process::id());
-        let leftovers: Vec<_> = std::fs::read_dir(std::env::temp_dir())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                name.starts_with(&pid_prefix_v) || name.starts_with(&pid_prefix_c)
-            })
-            .collect();
-        assert!(leftovers.is_empty(), "leftover temp dirs: {leftovers:?}");
+        // Verify TempDirGuard deterministically removes its directory on drop without racing sibling tests.
+        let guard_path = {
+            let guard = TempDirGuard::create("max_guard_verify").await.unwrap();
+            let p = guard.path().to_path_buf();
+            assert!(p.exists());
+            tokio::fs::write(p.join("part.bin"), b"tmp").await.unwrap();
+            p
+        };
+        assert!(!guard_path.exists(), "TempDirGuard leaked {}", guard_path.display());
     }
 }

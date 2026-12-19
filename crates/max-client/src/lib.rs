@@ -19,7 +19,9 @@ pub use api::media::{
     AlbumDraft, AlbumPhotoItem, TransferLimits, TransferProgress, UploadRetryPolicy,
     VideoDownloadTarget,
 };
-pub use api::media::{compute_thumbhash_preview, compute_wave, select_video_url, MediaApi};
+pub use api::media::{
+    compute_thumbhash_preview, compute_wave, select_video_url, validate_voice_input, MediaApi,
+};
 pub use api::messages::{MessagesApi, SendMessageBuilder};
 pub use api::polls::PollsApi;
 pub use api::sessions::SessionsApi;
