@@ -294,6 +294,14 @@ impl ClientCache {
 
     pub fn apply_chat_marked_read(&mut self, chat_id: i64, mark: i64, unread: i32) {
         if let Some(chat) = self.chats.get_mut(&chat_id) {
+            let existing = if self.my_id != 0 {
+                chat.participants.get(&self.my_id).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            if self.my_id != 0 && mark > 0 && mark < existing {
+                return;
+            }
             chat.new_messages = unread.max(0);
             if self.my_id != 0 && mark > 0 {
                 chat.participants.insert(self.my_id, mark);
@@ -389,10 +397,19 @@ impl ClientCache {
 
     pub fn apply_read_mark(&mut self, notif: &NotifMark) {
         if let Some(chat) = self.chats.get_mut(&notif.chat_id) {
+            let existing = if notif.user_id != 0 {
+                chat.participants.get(&notif.user_id).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            let is_stale = notif.user_id != 0 && notif.mark < existing;
+            if is_stale {
+                return;
+            }
             if notif.user_id != 0 {
                 chat.participants.insert(notif.user_id, notif.mark);
             }
-            if notif.user_id == self.my_id {
+            if notif.user_id == self.my_id && self.my_id != 0 {
                 chat.new_messages = notif.unread.max(0);
             }
         }
