@@ -278,8 +278,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Err(e) = store.upsert_chats(&msg_ds.chats).await {
                 return (false, 0, 0, format!("upsert_chats failed: {e}"));
             }
+            let mut expected_fts_ids = std::collections::HashSet::new();
+            let mut chat_100_count = 0usize;
             for (i, msg) in msg_ds.messages.iter().take(200).enumerate() {
                 let chat_id = 100 + (i % msg_ds.chats.len()) as i64;
+                if chat_id == 100 {
+                    chat_100_count += 1;
+                }
+                if msg.text.split_whitespace().any(|w| w == "привет") {
+                    expected_fts_ids.insert(msg.id);
+                }
                 if let Err(e) = store.upsert_message(chat_id, &CachedMessage::sent(msg.clone())).await {
                     return (false, 0, 0, format!("upsert_message failed: {e}"));
                 }
@@ -292,14 +300,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(h) => h,
                 Err(e) => return (false, 0, 0, format!("fts failed: {e}")),
             };
+            let expected_page_len = chat_100_count.min(50);
+            let expected_fts_len = expected_fts_ids.len().min(50);
+            let fts_ids_valid = fts.iter().all(|h| expected_fts_ids.contains(&h.message_id));
             let db_bytes = file_len(&db_path);
             let wal_bytes = file_len(&wal_path);
-            let ok = !page.is_empty() && page.len() <= 50;
+            let ok = page.len() == expected_page_len
+                && fts.len() == expected_fts_len
+                && expected_fts_len > 0
+                && fts_ids_valid;
             (
                 ok,
                 db_bytes,
                 wal_bytes,
-                format!("page_len={}, fts_hits={}, db_bytes={db_bytes}, wal_bytes={wal_bytes}", page.len(), fts.len()),
+                format!(
+                    "page_len={}/{expected_page_len}, fts_hits={}/{expected_fts_len}, fts_ids_valid={fts_ids_valid}, db_bytes={db_bytes}, wal_bytes={wal_bytes}",
+                    page.len(),
+                    fts.len()
+                ),
             )
         })
     });

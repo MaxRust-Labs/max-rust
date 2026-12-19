@@ -145,13 +145,14 @@ fn bench_b03_sqlite(c: &mut Criterion) {
     let read_db_path = tmp_dir.path().join("b03_read.db");
 
     // Pre-seed read database strictly outside the timed loop.
+    // Put all 1,000 messages in chat 100 so `list_messages_paginated(100, None, 50)`
+    // actually returns a full 50-row page over a 1,000-message conversation.
     let read_store = rt.block_on(async {
         let store = SqliteStore::open(&read_db_path).await.expect("open read db");
         store.upsert_chats(&msg_ds.chats).await.expect("upsert chats");
-        for (i, msg) in msg_ds.messages.iter().enumerate() {
-            let chat_id = 100 + (i % msg_ds.chats.len()) as i64;
+        for msg in &msg_ds.messages {
             store
-                .upsert_message(chat_id, &CachedMessage::sent(msg.clone()))
+                .upsert_message(100, &CachedMessage::sent(msg.clone()))
                 .await
                 .expect("seed msg");
         }

@@ -77,9 +77,13 @@ jobs:
             --output-dir bench-out
           cat bench-out/summary.md >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Run calibration proposal or regression gate
+      - name: Run calibration proposal or 2-of-3 regression gate
         env:
           MODE: ${{ github.event.inputs.mode || 'compare' }}
+          BASE_REF: ${{ github.event.inputs.base_ref || 'v0.3.0' }}
+          HEAD_REF: ${{ github.event.inputs.head_ref || 'main' }}
+          PAIRS: ${{ github.event.inputs.pairs || '1' }}
+          MAXRUST_RUNNER_CLASS: "github-ubuntu-latest"
         run: |
           set -euo pipefail
           if [ "$MODE" = "calibrate" ]; then
@@ -87,25 +91,76 @@ jobs:
               --report bench-out/report.json \
               --inject-slowdown-check \
               --output bench-out/thresholds.proposed.json
-          else
-            python3 scripts/bench/confirm_regression.py \
-              --report bench-out/report.json \
-              --thresholds benchmarks/thresholds.json \
-              --output bench-out/decision.json
+            exit 0
           fi
 
-      - name: Render SVG history snapshot
+          set +e
+          python3 scripts/bench/confirm_regression.py \
+            --report bench-out/report.json \
+            --thresholds benchmarks/thresholds.json \
+            --output bench-out/decision.json
+          GATE_RC=$?
+          set -e
+
+          if [ "$GATE_RC" -eq 2 ]; then
+            STATUS="$(python3 -c 'import json; print(json.load(open("bench-out/decision.json"))["status"])')"
+            if [ "$STATUS" = "needs_retest" ]; then
+              echo "::warning::Initial performance breach detected — running 2 independent confirmation re-runs (BM-04)."
+              python3 scripts/bench/run_paired.py \
+                --base "$BASE_REF" \
+                --head "$HEAD_REF" \
+                --pairs "$PAIRS" \
+                --features sqlite \
+                --output-dir bench-out/retest-2
+              python3 scripts/bench/run_paired.py \
+                --base "$BASE_REF" \
+                --head "$HEAD_REF" \
+                --pairs "$PAIRS" \
+                --features sqlite \
+                --output-dir bench-out/retest-3
+              python3 scripts/bench/confirm_regression.py \
+                --report bench-out/report.json \
+                --report bench-out/retest-2/report.json \
+                --report bench-out/retest-3/report.json \
+                --thresholds benchmarks/thresholds.json \
+                --output bench-out/decision.json
+              exit 0
+            fi
+          fi
+          exit "$GATE_RC"
+
+      - name: Restore persistent benchmark history cache
         if: always()
+        uses: actions/cache/restore@v4
+        with:
+          path: bench-history/
+          key: bench-history-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: |
+            bench-history-${{ runner.os }}-
+
+      - name: Append history and render SVG charts
+        if: always()
+        env:
+          MODE: ${{ github.event.inputs.mode || 'compare' }}
         run: |
           set -euo pipefail
-          if [ -f bench-out/report.json ]; then
+          mkdir -p bench-history bench-out/charts
+          if [ "$MODE" = "compare" ] && [ -f bench-out/report.json ]; then
             python3 scripts/bench/history.py append \
-              --history bench-out/runs.jsonl \
+              --history bench-history/runs.jsonl \
               --report bench-out/report.json
             python3 scripts/bench/history.py render \
-              --history bench-out/runs.jsonl \
+              --history bench-history/runs.jsonl \
               --output-dir bench-out/charts
+            cp bench-history/runs.jsonl bench-out/runs.jsonl
           fi
+
+      - name: Save persistent benchmark history cache
+        if: success() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (github.event.inputs.mode || 'compare') == 'compare'
+        uses: actions/cache/save@v4
+        with:
+          path: bench-history/
+          key: bench-history-${{ runner.os }}-${{ github.run_id }}
 
       - name: Upload JSON/CSV/SVG benchmark artifacts
         if: always()
