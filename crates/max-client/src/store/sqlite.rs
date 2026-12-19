@@ -1509,22 +1509,61 @@ impl SqliteStore {
         mark_ms: i64,
         unread: i32,
     ) -> Result<(), StoreError> {
+        let my_id = self
+            .get_sync_marker("my_id")
+            .await?
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        self.update_chat_read_mark_for_account(chat_id, my_id, user_id, mark_ms, unread)
+            .await
+    }
+
+    pub(crate) async fn update_chat_read_mark_for_account(
+        &self,
+        chat_id: i64,
+        my_id: i64,
+        user_id: i64,
+        mark_ms: i64,
+        unread: i32,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let Some(row) = sqlx::query("SELECT payload_json FROM chats WHERE chat_id = ?")
             .bind(chat_id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(map_sqlx_err)?
         else {
+            tx.commit().await.map_err(map_sqlx_err)?;
             return Ok(());
         };
         let payload_json: String = row.try_get("payload_json").map_err(map_sqlx_err)?;
         let mut chat: Chat =
             serde_json::from_str(&payload_json).map_err(|e| StoreError::Serde(e.to_string()))?;
+        let existing = if user_id != 0 {
+            chat.participants.get(&user_id).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        if user_id != 0 && mark_ms < existing {
+            tx.commit().await.map_err(map_sqlx_err)?;
+            return Ok(());
+        }
         if user_id != 0 {
             chat.participants.insert(user_id, mark_ms);
         }
-        chat.new_messages = unread;
-        self.upsert_chat(&chat).await
+        if my_id != 0 && user_id == my_id {
+            chat.new_messages = unread.max(0);
+        }
+        let updated_json =
+            serde_json::to_string(&chat).map_err(|e| StoreError::Serde(e.to_string()))?;
+        sqlx::query("UPDATE chats SET payload_json = ? WHERE chat_id = ?")
+            .bind(updated_json)
+            .bind(chat_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(())
     }
 
     pub async fn update_message_reaction_info(

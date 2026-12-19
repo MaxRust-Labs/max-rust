@@ -42,3 +42,7 @@ required-features = ["sqlite"]
 name = "b18"
 path = "src/bin/b18.rs"
 required-features = ["sqlite"]
+
+[[bin]]
+name = "b19"
+path = "src/bin/b19.rs"

@@ -586,7 +586,13 @@ impl<'a> MessagesApi<'a> {
         #[cfg(feature = "sqlite")]
         if let Some(sqlite) = self.client.shared.sqlite.clone() {
             sqlite
-                .update_chat_read_mark(chat_id, _my_id, resp.mark, resp.unread.max(0))
+                .update_chat_read_mark_for_account(
+                    chat_id,
+                    _my_id,
+                    _my_id,
+                    resp.mark,
+                    resp.unread.max(0),
+                )
                 .await
                 .map_err(|err| {
                     map_storage_error(&self.client.shared, "update_chat_read_mark", err)

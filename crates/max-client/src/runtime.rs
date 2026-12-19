@@ -1,7 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64};
-#[cfg(feature = "sqlite")]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -94,6 +92,8 @@ pub(crate) struct SharedState {
     pub(crate) cmd_tx: mpsc::Sender<ActorCommand>,
     pub(crate) session_epoch: AtomicU64,
     pub(crate) shutting_down: AtomicBool,
+    pub(crate) reconnect_pending: AtomicBool,
+    pub(crate) reconnect_notify: tokio::sync::Notify,
     #[cfg(feature = "sqlite")]
     pub(crate) outbox_flushing: AtomicBool,
     #[cfg(feature = "media")]
@@ -178,6 +178,7 @@ enum DbWriteOp {
     },
     ReadMark {
         chat_id: i64,
+        my_id: i64,
         user_id: i64,
         mark_ms: i64,
         unread: i32,
@@ -335,6 +336,7 @@ fn spawn_db_writer(
                 }
                 DbWriteOp::ReadMark {
                     chat_id,
+                    my_id,
                     user_id,
                     mark_ms,
                     unread,
@@ -343,7 +345,9 @@ fn spawn_db_writer(
                         &shared,
                         "update_chat_read_mark",
                         sqlite
-                            .update_chat_read_mark(chat_id, user_id, mark_ms, unread)
+                            .update_chat_read_mark_for_account(
+                                chat_id, my_id, user_id, mark_ms, unread,
+                            )
                             .await,
                     );
                 }
@@ -407,6 +411,8 @@ pub(crate) async fn spawn_client(
         cmd_tx,
         session_epoch: AtomicU64::new(1),
         shutting_down: AtomicBool::new(false),
+        reconnect_pending: AtomicBool::new(false),
+        reconnect_notify: tokio::sync::Notify::new(),
         #[cfg(feature = "sqlite")]
         outbox_flushing: AtomicBool::new(false),
         #[cfg(feature = "media")]
@@ -584,8 +590,14 @@ async fn run_actor(
                         if let Some(tx) = rt.initial_ready.take() {
                             let _ = tx.send(Err(ClientError::Disconnected));
                         }
+                        #[cfg(feature = "sqlite")]
+                        rt.flush_db_writer().await;
                         rt.set_connection_state(ConnectionState::Disconnected);
                         return;
+                    }
+                    Some(ActorCommand::Reconnect) => {
+                        rt.shared.reconnect_pending.store(false, Ordering::SeqCst);
+                        None
                     }
                     Some(other) => {
                         reject_command(other, ClientError::Disconnected);
@@ -605,19 +617,31 @@ async fn run_actor(
                     rt.set_connection_state(ConnectionState::Disconnected);
                     return;
                 }
-                if !rt.config.auto_reconnect
+                if rt.shared.shutting_down.load(Ordering::SeqCst)
+                    || !rt.config.auto_reconnect
                     || rt
                         .config
                         .max_reconnect_attempts
                         .is_some_and(|max| attempts >= max)
                 {
+                    #[cfg(feature = "sqlite")]
+                    rt.flush_db_writer().await;
                     rt.set_connection_state(ConnectionState::Disconnected);
                     return;
                 }
                 attempts += 1;
-                let delay = rt.config.reconnect_backoff[backoff_idx];
-                backoff_idx = (backoff_idx + 1).min(rt.config.reconnect_backoff.len() - 1);
+                let delay = rt
+                    .config
+                    .reconnect_backoff
+                    .get(backoff_idx)
+                    .copied()
+                    .unwrap_or(Duration::from_secs(1));
+                if !rt.config.reconnect_backoff.is_empty() {
+                    backoff_idx = (backoff_idx + 1).min(rt.config.reconnect_backoff.len() - 1);
+                }
                 if !wait_backoff(&rt, delay, reason, &mut cmd_rx, &mut backoff_idx).await {
+                    #[cfg(feature = "sqlite")]
+                    rt.flush_db_writer().await;
                     rt.set_connection_state(ConnectionState::Disconnected);
                     return;
                 }
@@ -663,7 +687,8 @@ async fn run_actor(
                     rt.set_connection_state(ConnectionState::Disconnected);
                     return;
                 }
-                if !rt.config.auto_reconnect
+                if rt.shared.shutting_down.load(Ordering::SeqCst)
+                    || !rt.config.auto_reconnect
                     || rt
                         .config
                         .max_reconnect_attempts
@@ -674,14 +699,23 @@ async fn run_actor(
                     rt.set_connection_state(ConnectionState::Disconnected);
                     return;
                 }
-                if immediate {
+                if immediate || rt.shared.reconnect_pending.swap(false, Ordering::SeqCst) {
                     backoff_idx = 0;
                     continue;
                 }
                 attempts += 1;
-                let delay = rt.config.reconnect_backoff[backoff_idx];
-                backoff_idx = (backoff_idx + 1).min(rt.config.reconnect_backoff.len() - 1);
+                let delay = rt
+                    .config
+                    .reconnect_backoff
+                    .get(backoff_idx)
+                    .copied()
+                    .unwrap_or(Duration::from_secs(1));
+                if !rt.config.reconnect_backoff.is_empty() {
+                    backoff_idx = (backoff_idx + 1).min(rt.config.reconnect_backoff.len() - 1);
+                }
                 if !wait_backoff(&rt, delay, reason, &mut cmd_rx, &mut backoff_idx).await {
+                    #[cfg(feature = "sqlite")]
+                    rt.flush_db_writer().await;
                     rt.set_connection_state(ConnectionState::Disconnected);
                     return;
                 }
@@ -728,17 +762,34 @@ async fn wait_backoff(
         delay,
         reason: reason.clone(),
     });
+    if rt.shared.shutting_down.load(Ordering::SeqCst) {
+        return false;
+    }
+    if rt.shared.reconnect_pending.swap(false, Ordering::SeqCst) {
+        *backoff_idx = 0;
+        return true;
+    }
     let sleep = tokio::time::sleep(delay);
     tokio::pin!(sleep);
     loop {
         tokio::select! {
-            _ = &mut sleep => return true,
+            _ = &mut sleep => return !rt.shared.shutting_down.load(Ordering::SeqCst),
+            _ = rt.shared.reconnect_notify.notified() => {
+                if rt.shared.shutting_down.load(Ordering::SeqCst) {
+                    return false;
+                }
+                if rt.shared.reconnect_pending.swap(false, Ordering::SeqCst) {
+                    *backoff_idx = 0;
+                    return true;
+                }
+            }
             cmd = cmd_rx.recv() => {
                 match cmd {
                     None | Some(ActorCommand::Shutdown) => return false,
                     Some(ActorCommand::Reconnect) => {
+                        rt.shared.reconnect_pending.store(false, Ordering::SeqCst);
                         *backoff_idx = 0;
-                        return true;
+                        return !rt.shared.shutting_down.load(Ordering::SeqCst);
                     }
                     Some(other) => reject_command(other, ClientError::Disconnected),
                 }
@@ -832,6 +883,24 @@ async fn run_single_connection(
                 }
             }
 
+            _ = rt.shared.reconnect_notify.notified() => {
+                if rt.shared.shutting_down.load(Ordering::SeqCst) {
+                    if let Err(err) = tokio::time::timeout(rt.config.request_timeout, writer.shutdown()).await {
+                        debug!(%err, "writer shutdown timed out");
+                    }
+                    return LoopOutcome::Shutdown;
+                }
+                if rt.shared.reconnect_pending.swap(false, Ordering::SeqCst) {
+                    if let Err(err) = tokio::time::timeout(rt.config.request_timeout, writer.shutdown()).await {
+                        debug!(%err, "writer shutdown timed out on reconnect");
+                    }
+                    return LoopOutcome::Reconnect {
+                        immediate: true,
+                        reason: "manual reconnect".to_owned(),
+                    };
+                }
+            }
+
             maybe_cmd = cmd_rx.recv() => {
                 let Some(cmd) = maybe_cmd else {
                     let _ = tokio::time::timeout(rt.config.request_timeout, writer.shutdown()).await;
@@ -843,6 +912,7 @@ async fn run_single_connection(
                         return LoopOutcome::Shutdown;
                     }
                     ActorCommand::Reconnect => {
+                        rt.shared.reconnect_pending.store(false, Ordering::SeqCst);
                         let _ = tokio::time::timeout(rt.config.request_timeout, writer.shutdown()).await;
                         return LoopOutcome::Reconnect {
                             immediate: true,
@@ -1315,12 +1385,17 @@ async fn handle_session_event(
             let _ = rt.shared.updates_tx.send(Update::Typing(notif));
         }
         SessionEvent::ReadMarkUpdate(notif) => {
-            rt.shared.cache.write().unwrap().apply_read_mark(&notif);
+            let _my_id = {
+                let mut cache = rt.shared.cache.write().unwrap();
+                cache.apply_read_mark(&notif);
+                cache.my_id
+            };
             #[cfg(feature = "sqlite")]
             if let Some(db_tx) = &rt.db_tx {
                 let _ = db_tx
                     .send(DbWriteOp::ReadMark {
                         chat_id: notif.chat_id,
+                        my_id: _my_id,
                         user_id: notif.user_id,
                         mark_ms: notif.mark,
                         unread: notif.unread,

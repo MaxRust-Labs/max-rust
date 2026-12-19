@@ -77,7 +77,15 @@ impl MaxClient {
     }
 
     /// Request an immediate transport reconnect.
+    ///
+    /// Sets an atomic pending flag and notifies the actor directly so the signal is never
+    /// dropped even when the bounded command queue is full.
     pub fn reconnect(&self) {
+        if self.shared.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        self.shared.reconnect_pending.store(true, Ordering::SeqCst);
+        self.shared.reconnect_notify.notify_one();
         let _ = self.shared.cmd_tx.try_send(ActorCommand::Reconnect);
     }
 
@@ -89,7 +97,9 @@ impl MaxClient {
     /// Gracefully shut down the client background actor.
     pub async fn shutdown(&self) {
         self.shared.shutting_down.store(true, Ordering::SeqCst);
+        self.shared.reconnect_pending.store(false, Ordering::SeqCst);
         self.shared.session_epoch.fetch_add(1, Ordering::SeqCst);
+        self.shared.reconnect_notify.notify_one();
         let tx = &self.shared.cmd_tx;
         let _ = tx.send(ActorCommand::Shutdown).await;
         tx.closed().await;
@@ -220,6 +230,9 @@ impl MaxClient {
     /// Reconcile chats, folders, and an optional active chat snapshot after broadcast lag or reconnect,
     /// respecting Komet's 2-minute settle window before marking missing settled rows deleted.
     /// Retries retryable folder/chat-info failures once and returns an error if any step fails.
+    ///
+    /// Note (`L05`): background OS push delivery while the process is stopped is not implemented
+    /// or claimed by this SDK.
     pub async fn reconcile_after_lag(&self, active_chat_id: Option<i64>) -> Result<(), ClientError> {
         use max_core::{Clock, SystemClock};
 

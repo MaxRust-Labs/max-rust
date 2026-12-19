@@ -8,6 +8,11 @@ use crate::cache::dedup_folder_order;
 use crate::error::ClientError;
 use crate::MaxClient;
 
+/// Folder synchronization and management API.
+///
+/// Protocol capability note (`L04`): `CONFIG (22)`, `CHAT_PERSONAL_CONFIG (61)`, and
+/// `NOTIF_CONFIG (134)` notification-setting opcodes are not yet modeled with confirmed
+/// payloads in `max-proto`; callers must not assume unverified mute/exception fields.
 pub struct FoldersApi<'a> {
     client: &'a MaxClient,
 }

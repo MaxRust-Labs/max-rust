@@ -3481,3 +3481,6 @@ mod search_contacts;
 
 #[path = "mock_client/groups_channels.rs"]
 mod groups_channels;
+
+#[path = "mock_client/connection_background.rs"]
+mod connection_background;
