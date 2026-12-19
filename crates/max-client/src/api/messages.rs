@@ -200,7 +200,14 @@ impl<'a> MessagesApi<'a> {
         let mut outbox_row_id: Option<i64> = None;
 
         if !is_scheduled {
-            let link = if let Some(rid) = builder.reply_to {
+            let link = if let Some((from_chat_id, msg_id)) = builder.forward {
+                Some(MessageLink {
+                    link_type: "FORWARD".to_owned(),
+                    chat_id: Some(from_chat_id),
+                    message_id: Some(msg_id),
+                    message: None,
+                })
+            } else if let Some(rid) = builder.reply_to {
                 Some(MessageLink {
                     link_type: "REPLY".to_owned(),
                     chat_id: if builder.chat_id != 0 {

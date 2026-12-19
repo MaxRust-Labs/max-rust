@@ -2562,3 +2562,133 @@ async fn c08_mark_read_persists_to_sqlite_and_flushes_on_shutdown() {
     assert_eq!(persisted.new_messages, 0);
     assert_eq!(persisted.participants.get(&10), Some(&1_710_000_005_000));
 }
+
+#[tokio::test]
+async fn m02_forward_between_chats_preserves_link_and_attachment_order() {
+    use max_proto::payload::{ChatHistoryResponse, MessageAttach, MessageLink};
+
+    let fwd_msg = Message {
+        id: 700,
+        time: 1_710_000_010_000,
+        sender: 10,
+        cid: Some(9001),
+        text: "fwd caption".to_owned(),
+        link: Some(MessageLink {
+            link_type: "FORWARD".to_owned(),
+            chat_id: Some(100),
+            message_id: Some(55),
+            message: Some(Box::new(Message {
+                id: 55,
+                sender: 20,
+                text: "orig".to_owned(),
+                attaches: vec![
+                    MessageAttach {
+                        attach_type: "PHOTO".to_owned(),
+                        ..Default::default()
+                    },
+                    MessageAttach {
+                        attach_type: "FILE".to_owned(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            })),
+        }),
+        ..Default::default()
+    };
+    let fwd_resp_msg = fwd_msg.clone();
+
+    let connector = MockConnector::new(move |_idx, stream| {
+        let fwd_resp_msg = fwd_resp_msg.clone();
+        async move {
+            let (mut r, mut w) = split_server(stream);
+            perform_mock_handshake(&mut r, &mut w).await;
+
+            while let Ok(pkt) = r.recv_packet().await {
+                match pkt.opcode_enum() {
+                    Opcode::MsgSend => {
+                        let req: MsgSendRequest = pkt.decode_msgpack().unwrap();
+                        assert_eq!(req.chat_id, Some(200));
+                        let link = req.message.link.as_ref().unwrap();
+                        assert_eq!(link.link_type, "FORWARD");
+                        assert_eq!(link.chat_id, Some(100));
+                        assert_eq!(link.message_id, 55);
+                        let resp = MsgSendResponse {
+                            chat_id: 200,
+                            message: Some(fwd_resp_msg.clone()),
+                            ..Default::default()
+                        };
+                        w.send_packet(
+                            &Packet::from_msgpack(
+                                PacketCmd::ResponseOk,
+                                pkt.seq,
+                                Opcode::MsgSend,
+                                &resp,
+                            )
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    Opcode::ChatHistory => {
+                        let resp = ChatHistoryResponse {
+                            messages: vec![fwd_resp_msg.clone()],
+                            ..Default::default()
+                        };
+                        w.send_packet(
+                            &Packet::from_msgpack(
+                                PacketCmd::ResponseOk,
+                                pkt.seq,
+                                Opcode::ChatHistory,
+                                &resp,
+                            )
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+
+    let client = MaxClient::builder()
+        .store(logged_in_store())
+        .connector(connector)
+        .connect()
+        .await
+        .unwrap();
+
+    client
+        .messages()
+        .send(
+            SendMessageBuilder::new(200)
+                .cid(9001)
+                .forward(100, 55)
+                .text("fwd caption"),
+        )
+        .await
+        .unwrap();
+
+    let hist = client
+        .messages()
+        .history(200, 1_710_000_020_000, 10, 0)
+        .await
+        .unwrap();
+    let link = hist.messages[0].link.as_ref().unwrap();
+    assert_eq!(link.link_type, "FORWARD");
+    assert_eq!(link.chat_id, Some(100));
+    assert_eq!(link.message_id, Some(55));
+    let kinds: Vec<&str> = link
+        .message
+        .as_ref()
+        .unwrap()
+        .attaches
+        .iter()
+        .map(|a| a.attach_type.as_str())
+        .collect();
+    assert_eq!(kinds, vec!["PHOTO", "FILE"]);
+
+    client.shutdown().await;
+}
