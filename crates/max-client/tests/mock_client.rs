@@ -2692,3 +2692,89 @@ async fn m02_forward_between_chats_preserves_link_and_attachment_order() {
 
     client.shutdown().await;
 }
+
+#[tokio::test]
+async fn m05_silent_and_scheduled_ack_loss_do_not_duplicate_or_pollute_history() {
+    let send_count = Arc::new(AtomicUsize::new(0));
+    let sc = Arc::clone(&send_count);
+
+    let connector = MockConnector::new(move |_idx, stream| {
+        let sc = Arc::clone(&sc);
+        async move {
+            let (mut r, mut w) = split_server(stream);
+            perform_mock_handshake(&mut r, &mut w).await;
+
+            while let Ok(pkt) = r.recv_packet().await {
+                if pkt.opcode_enum() == Opcode::MsgSend {
+                    let req: MsgSendRequest = pkt.decode_msgpack().unwrap();
+                    let n = sc.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        // Silent message succeeds.
+                        assert_eq!(req.silent, Some(true));
+                        assert_eq!(req.notify, Some(false));
+                        let resp = MsgSendResponse {
+                            chat_id: 0,
+                            message: Some(Message {
+                                id: 801,
+                                time: 1_710_000_001_000,
+                                sender: 10,
+                                cid: Some(req.message.cid),
+                                text: "shh".to_owned(),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        };
+                        w.send_packet(
+                            &Packet::from_msgpack(
+                                PacketCmd::ResponseOk,
+                                pkt.seq,
+                                Opcode::MsgSend,
+                                &resp,
+                            )
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    } else {
+                        // Scheduled message loses ACK (client times out) -> must NOT retry blindly.
+                        assert_eq!(
+                            req.message.delayed_attributes.map(|d| d.time_to_fire),
+                            Some(1_900_000_000_000)
+                        );
+                    }
+                }
+            }
+        }
+    });
+
+    let client = MaxClient::builder()
+        .store(logged_in_store())
+        .connector(connector)
+        .request_timeout(Duration::from_millis(200))
+        .connect()
+        .await
+        .unwrap();
+
+    client
+        .messages()
+        .send(SendMessageBuilder::new(0).text("shh").silent(true))
+        .await
+        .unwrap();
+
+    let sched_err = client
+        .messages()
+        .send(
+            SendMessageBuilder::new(0)
+                .text("later")
+                .schedule_at(1_900_000_000_000, true),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(sched_err, ClientError::Timeout { .. }));
+    assert_eq!(send_count.load(Ordering::SeqCst), 2);
+    // Scheduled message must NOT appear in cached chat history.
+    let cached = client.cache().read().unwrap().messages.get(&0).cloned().unwrap_or_default();
+    assert!(!cached.iter().any(|m| m.msg.text == "later"));
+
+    client.shutdown().await;
+}

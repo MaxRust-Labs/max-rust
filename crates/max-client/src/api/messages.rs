@@ -113,6 +113,11 @@ impl SendMessageBuilder {
         self
     }
 
+    /// Schedule a message for delayed delivery (`time_to_fire_ms`).
+    ///
+    /// Protocol note (`M05`): scheduled sends are not queued in the regular outbox and are not
+    /// retried blindly on ambiguous failures (`Timeout`/`Disconnected`). A standalone confirmed
+    /// cancel-scheduled-message command is not currently modeled in `max-proto`.
     pub fn schedule_at(self, time_to_fire_ms: i64, notify_sender: bool) -> Self {
         self.delayed(DelayedAttributes {
             time_to_fire: time_to_fire_ms,
