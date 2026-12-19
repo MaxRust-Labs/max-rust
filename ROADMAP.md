@@ -4,7 +4,7 @@
 
 Standalone Rust SDK for MAX Mobile. MaxGram and MaxCLI use it directly. Official MAX, SDK and application versions change independently.
 
-**[v0.7.0](CHANGELOG.md)** · [0.2.0](docs/sdk-0.2.md) · [MaxGram](https://github.com/MaxRust-Labs/max-android/blob/main/ROADMAP.md)
+**[v0.8.0](CHANGELOG.md)** · [0.2.0](docs/sdk-0.2.md) · [MaxGram](https://github.com/MaxRust-Labs/max-android/blob/main/ROADMAP.md)
 
 A shared topic links related checks. The SDK milestone does not set a minimum dependency version. Test the pinned tag first. MaxGram releases independently. Keep the SDK tag and Cargo.lock unchanged for UI, navigation and local state changes. If Rust already supports the operation, extend the bridge in max-android and rebuild Kotlin bindings and .so from one revision. A new MaxRust tag is needed only for a confirmed SDK gap or defect with no suitable existing tag.
 
@@ -18,7 +18,7 @@ Steps below are planned increments leading to each minor. Tags identify releases
 | 0.4.1–0.4.5 | [0.5.0 · Message semantics](docs/roadmap/0.5.0.md) | [0.5.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.5.0.md) |
 | 0.5.1–0.5.5 | [0.6.0 · File transfers](docs/roadmap/0.6.0.md) | [0.6.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.6.0.md) |
 | 0.6.1–0.6.5 | [0.7.0 · Voice and interactive messages](docs/roadmap/0.7.0.md) | [0.7.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.7.0.md) |
-| 0.7.1–0.7.5 | [0.8.0 · Search and contacts](docs/roadmap/0.8.0.md) | [0.8.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.8.0.md) |
+| 0.7.1–0.7.6 | [0.8.0 · Search and contacts](docs/roadmap/0.8.0.md) | [0.8.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.8.0.md) |
 | 0.8.1–0.8.5 | [0.9.0 · Groups and channels](docs/roadmap/0.9.0.md) | [0.9.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.9.0.md) |
 | 0.9.1–0.9.5 | [0.10.0 · Connection lifecycle](docs/roadmap/0.10.0.md) | [0.10.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.10.0.md) |
 | 0.10.1–0.10.5 | [0.11.0 · Sessions and privacy](docs/roadmap/0.11.0.md) | [0.11.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.11.0.md) |

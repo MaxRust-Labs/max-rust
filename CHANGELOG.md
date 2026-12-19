@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.0
+
+- **S01** orders equally timed SQLite FTS hits by sequence, message ID, chat ID and local key. Empty local results cannot establish server history coverage.
+- **S02** retries unfinished contact lookup batches after errors or cancellation. Removal applies the returned contact without deleting the dialog.
+- **S03** prevents older positive presence timestamps from overriding newer ones across sync and notifications. Missing timestamps can clear online state.
+- **S04–S05** persist confirmed profile, block and unblock contact snapshots when SQLite is enabled. Responses without a contact require a fresh read. The server remains authoritative for blocked lists.
+- **S06** adds MessagePack compatibility tests and [documents unmodeled operations and avatar limitations](docs/roadmap/0.8.0.md). [B17](benchmarks/README.md) exercises synthetic search and contact workloads.
+- Public signatures, features, dependencies and schema v4 are unchanged. To roll back, restore the previous SDK revision and its lockfile. No database downgrade is needed.
+
 ## 0.7.0
 
 - **V01 (voice validation):** Added and exported `validate_voice_input`, rejecting empty audio bytes, non-positive `duration_ms`, and invalid waveform lengths (`0` or `> 128`) before any RPC/HTTP upload inside `MediaApi::send_voice`.

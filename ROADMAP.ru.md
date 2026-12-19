@@ -4,7 +4,7 @@
 
 Самостоятельная библиотека мобильного протокола MAX для Rust. MaxGram и MaxCLI используют её напрямую. Версия официального MAX, тег SDK и версии приложений меняются независимо.
 
-**[v0.7.0](CHANGELOG.md)** · [0.2.0](docs/sdk-0.2.md) · [MaxGram](https://github.com/MaxRust-Labs/max-android/blob/main/ROADMAP.ru.md)
+**[v0.8.0](CHANGELOG.md)** · [0.2.0](docs/sdk-0.2.md) · [MaxGram](https://github.com/MaxRust-Labs/max-android/blob/main/ROADMAP.ru.md)
 
 Общая тема помогает найти связанные проверки. Номер этапа SDK не задаёт минимальную версию зависимости. Сначала проверяем закреплённый тег. MaxGram выпускается независимо. Для изменений интерфейса, навигации и локального состояния оставляем тег SDK и Cargo.lock без изменений. Если метод уже есть в Rust, достаточно доработать мост в max-android и заново собрать Kotlin bindings и .so из одной ревизии. Новый тег MaxRust нужен только при подтверждённом пробеле или дефекте в самой библиотеке, если подходящего тега ещё нет.
 
@@ -18,7 +18,7 @@
 | 0.4.1–0.4.5 | [0.5.0 · Семантика сообщений](docs/roadmap/0.5.0.ru.md) | [0.5.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.5.0.ru.md) |
 | 0.5.1–0.5.5 | [0.6.0 · Передача файлов](docs/roadmap/0.6.0.ru.md) | [0.6.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.6.0.ru.md) |
 | 0.6.1–0.6.5 | [0.7.0 · Голосовые и интерактивные сообщения](docs/roadmap/0.7.0.ru.md) | [0.7.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.7.0.ru.md) |
-| 0.7.1–0.7.5 | [0.8.0 · Поиск и контакты](docs/roadmap/0.8.0.ru.md) | [0.8.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.8.0.ru.md) |
+| 0.7.1–0.7.6 | [0.8.0 · Поиск и контакты](docs/roadmap/0.8.0.ru.md) | [0.8.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.8.0.ru.md) |
 | 0.8.1–0.8.5 | [0.9.0 · Группы и каналы](docs/roadmap/0.9.0.ru.md) | [0.9.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.9.0.ru.md) |
 | 0.9.1–0.9.5 | [0.10.0 · Соединение и фон](docs/roadmap/0.10.0.ru.md) | [0.10.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.10.0.ru.md) |
 | 0.10.1–0.10.5 | [0.11.0 · Сессии и приватность](docs/roadmap/0.11.0.ru.md) | [0.11.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.11.0.ru.md) |

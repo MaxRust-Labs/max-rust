@@ -1,19 +1,20 @@
 # MaxRust · Agent Entry Point & Repository Map
 
-> **Local-only files:** `AGENTS.md` and `docs/plans/0.3.0-0.7.0/` are intentionally **untracked** and must NOT be committed or staged. The committed equivalent of these layer rules lives in [agent_docs/index.md](agent_docs/index.md).
+This file is tracked. Keep `docs/plans/` local and untracked. When available, use `docs/plans/0.7.0-0.11.0/` (README, agent rules, benchmarks and release tasks). On clean checkouts start with [agent_docs/index.md](agent_docs/index.md) and [the roadmap](ROADMAP.md).
 
-For release planning (0.3.0–0.7.0), start with the local plan:
-- [Plan overview](docs/plans/0.3.0-0.7.0/README.md)
-- [Agent rules & main protection](docs/plans/0.3.0-0.7.0/01-agent-rules.md) — `AG-01`…`AG-08`
-- [Benchmark catalog](docs/plans/0.3.0-0.7.0/02-benchmarks.md) — `BM-01`…`BM-05`, `B01`…`B16`
-- [Release task cards](docs/plans/0.3.0-0.7.0/03-release-tasks.md) — task IDs, dependencies, tests, acceptance criteria
+## Release version checklist (every REL-* task)
+
+1. Read the outgoing version from the base workspace manifest. Set the target in `Cargo.toml` and refresh only the workspace package entries in `Cargo.lock`. Verify all five packages with `cargo metadata --locked --no-deps --format-version 1`.
+2. Update the current SDK version in **both** `README.md` and `docs/README.md`, dependency examples, `ROADMAP.md`, `ROADMAP.ru.md`, both milestone pages under `docs/roadmap/`, and `CHANGELOG.md`. Pin an actual SDK revision until the tag exists. Verify that the pin has the target package version.
+3. Check both `docs/assets/banner-dark.svg` and `docs/assets/banner-light.svg`, badges, snippets, examples and other current-version references. Run `git grep -n -F "<old-version>" -- "*.md" "*.svg" "*.toml" "*.rs"` with the actual old version. Inspect each hit. Keep historical milestones, dependency versions, external app pins and MAX protocol/build constants intact.
+4. Parse both SVG files, run `python scripts/check_docs.py` and record the version audit in the release PR. Keep patch commits local until the single REL-* PR is ready. Do not publish tags as part of this workflow.
 
 ## Reading Order Before Any Edit
 
 1. Read this file (`AGENTS.md`).
 2. Look up the paths you plan to touch in [agent_docs/index.md](agent_docs/index.md) and read every matching layer guide in full.
 3. Read the matching workflow skill in `.agents/skills/<name>/SKILL.md` (e.g., `reproduce-bug` before fixing a bug, `protocol-change` before editing `max-proto`).
-4. Match the task to its ID in `docs/plans/0.3.0-0.7.0/03-release-tasks.md` and verify actual state against `git tag`, `git log -n 10`, and current tests — never assume a task is done or undone from docs alone.
+4. Match the task to its ID in `docs/plans/0.7.0-0.11.0/03-release-tasks.md` when available and verify actual state against `git tag`, `git log -n 10`, and current tests — never assume a task is done or undone from docs alone.
 5. Check `ROADMAP.ru.md` only for broader context; do not modify roadmap/changelog files unless executing a `REL-*` task.
 
 ## Workspace Architecture & Crate Ownership
