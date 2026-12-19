@@ -952,6 +952,57 @@ fn extract_photo_token(json: &serde_json::Value) -> Option<String> {
     None
 }
 
+#[cfg(feature = "media-encode")]
+struct TempDirGuard(std::path::PathBuf);
+
+#[cfg(feature = "media-encode")]
+impl TempDirGuard {
+    async fn create(prefix: &str) -> Result<Self, ClientError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let now_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "{prefix}_{}_{}_{}",
+            std::process::id(),
+            now_ns,
+            seq
+        ));
+        tokio::fs::create_dir_all(&path)
+            .await
+            .map_err(|e| ClientError::InvalidArgument(format!("create temp dir: {e}")))?;
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+#[cfg(feature = "media-encode")]
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        drop(std::fs::remove_dir_all(&self.0));
+    }
+}
+
+#[cfg(feature = "media-encode")]
+fn sanitize_ext(input_ext: &str, default_ext: &str) -> String {
+    let safe_ext: String = input_ext
+        .trim_start_matches('.')
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if safe_ext.is_empty() {
+        default_ext.to_owned()
+    } else {
+        safe_ext
+    }
+}
+
 /// Encode raw audio bytes (WAV, MP3, M4A, OGG, etc.) into Opus/Ogg voice message bytes
 /// plus computed `wave` and `duration_ms` using `ffmpeg`.
 #[cfg(feature = "media-encode")]
@@ -959,21 +1010,22 @@ pub async fn encode_voice_opus(
     input_bytes: &[u8],
     input_ext: &str,
 ) -> Result<EncodedVoice, ClientError> {
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "max_voice_{}_{}",
-        std::process::id(),
-        input_bytes.len()
-    ));
-    let _ = std::fs::create_dir_all(&tmp_dir);
-    let safe_ext = input_ext.trim_start_matches('.').chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>();
-    let ext = if safe_ext.is_empty() { "bin".to_owned() } else { safe_ext };
-    let in_path = tmp_dir.join(format!("input.{ext}"));
-    let pcm_path = tmp_dir.join("decoded.s16le");
-    let out_path = tmp_dir.join("output.ogg");
-    std::fs::write(&in_path, input_bytes)
+    if input_bytes.is_empty() {
+        return Err(ClientError::InvalidArgument(
+            "voice input bytes must not be empty".to_owned(),
+        ));
+    }
+    let tmp = TempDirGuard::create("max_voice").await?;
+    let ext = sanitize_ext(input_ext, "bin");
+    let in_path = tmp.path().join(format!("input.{ext}"));
+    let pcm_path = tmp.path().join("decoded.s16le");
+    let out_path = tmp.path().join("output.ogg");
+    tokio::fs::write(&in_path, input_bytes)
+        .await
         .map_err(|e| ClientError::InvalidArgument(format!("write temp input: {e}")))?;
 
     let opus_status = tokio::process::Command::new("ffmpeg")
+        .kill_on_drop(true)
         .args([
             "-y",
             "-i",
@@ -994,14 +1046,14 @@ pub async fn encode_voice_opus(
         .map_err(|e| ClientError::InvalidArgument(format!("failed to launch ffmpeg: {e}")))?;
 
     if !opus_status.status.success() {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err(ClientError::InvalidArgument(format!(
             "ffmpeg opus encode failed: {}",
             String::from_utf8_lossy(&opus_status.stderr)
         )));
     }
 
-    let _ = tokio::process::Command::new("ffmpeg")
+    let pcm_status = tokio::process::Command::new("ffmpeg")
+        .kill_on_drop(true)
         .args([
             "-y",
             "-i",
@@ -1016,12 +1068,22 @@ pub async fn encode_voice_opus(
             &pcm_path.to_string_lossy(),
         ])
         .output()
-        .await;
+        .await
+        .map_err(|e| ClientError::InvalidArgument(format!("failed to launch ffmpeg pcm: {e}")))?;
 
-    let ogg_bytes = std::fs::read(&out_path)
+    if !pcm_status.status.success() {
+        return Err(ClientError::InvalidArgument(format!(
+            "ffmpeg pcm decode failed: {}",
+            String::from_utf8_lossy(&pcm_status.stderr)
+        )));
+    }
+
+    let ogg_bytes = tokio::fs::read(&out_path)
+        .await
         .map_err(|e| ClientError::InvalidArgument(format!("read encoded opus: {e}")))?;
-    let pcm_raw = std::fs::read(&pcm_path).unwrap_or_default();
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let pcm_raw = tokio::fs::read(&pcm_path)
+        .await
+        .map_err(|e| ClientError::InvalidArgument(format!("read decoded pcm: {e}")))?;
 
     let samples: Vec<i16> = pcm_raw
         .as_chunks::<2>()
@@ -1030,10 +1092,15 @@ pub async fn encode_voice_opus(
         .map(|&c| i16::from_le_bytes(c))
         .collect();
     let duration_ms = ((samples.len() as i64) * 1000) / 8000;
+    if ogg_bytes.is_empty() || samples.is_empty() || duration_ms <= 0 {
+        return Err(ClientError::InvalidArgument(
+            "encoded voice audio is empty or zero duration".to_owned(),
+        ));
+    }
     let wave = compute_wave(&samples, 32);
     Ok(EncodedVoice {
         bytes: ogg_bytes,
-        duration_ms: duration_ms.max(100),
+        duration_ms,
         wave,
     })
 }
@@ -1045,24 +1112,25 @@ pub async fn encode_video_circle_mp4(
     input_bytes: &[u8],
     input_ext: &str,
 ) -> Result<EncodedVideoCircle, ClientError> {
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "max_vcircle_{}_{}",
-        std::process::id(),
-        input_bytes.len()
-    ));
-    let _ = std::fs::create_dir_all(&tmp_dir);
-    let safe_ext = input_ext.trim_start_matches('.').chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>();
-    let ext = if safe_ext.is_empty() { "mp4".to_owned() } else { safe_ext };
-    let in_path = tmp_dir.join(format!("input.{ext}"));
-    let out_path = tmp_dir.join("circle.mp4");
-    let thumb_path = tmp_dir.join("thumb.rgba");
-    let pcm_path = tmp_dir.join("audio.s16le");
+    if input_bytes.is_empty() {
+        return Err(ClientError::InvalidArgument(
+            "video circle input bytes must not be empty".to_owned(),
+        ));
+    }
+    let tmp = TempDirGuard::create("max_vcircle").await?;
+    let ext = sanitize_ext(input_ext, "mp4");
+    let in_path = tmp.path().join(format!("input.{ext}"));
+    let out_path = tmp.path().join("circle.mp4");
+    let thumb_path = tmp.path().join("thumb.rgba");
+    let pcm_path = tmp.path().join("audio.s16le");
 
-    std::fs::write(&in_path, input_bytes)
+    tokio::fs::write(&in_path, input_bytes)
+        .await
         .map_err(|e| ClientError::InvalidArgument(format!("write temp video: {e}")))?;
 
     let vf = "crop='min(iw,ih)':'min(iw,ih)',scale=384:384";
     let status = tokio::process::Command::new("ffmpeg")
+        .kill_on_drop(true)
         .args([
             "-y",
             "-i",
@@ -1090,14 +1158,14 @@ pub async fn encode_video_circle_mp4(
         .map_err(|e| ClientError::InvalidArgument(format!("failed to launch ffmpeg: {e}")))?;
 
     if !status.status.success() {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err(ClientError::InvalidArgument(format!(
             "ffmpeg video circle encode failed: {}",
             String::from_utf8_lossy(&status.stderr)
         )));
     }
 
-    let _ = tokio::process::Command::new("ffmpeg")
+    let thumb_status = tokio::process::Command::new("ffmpeg")
+        .kill_on_drop(true)
         .args([
             "-y",
             "-i",
@@ -1114,8 +1182,8 @@ pub async fn encode_video_circle_mp4(
         ])
         .output()
         .await;
-
-    let _ = tokio::process::Command::new("ffmpeg")
+    let pcm_status = tokio::process::Command::new("ffmpeg")
+        .kill_on_drop(true)
         .args([
             "-y",
             "-i",
@@ -1132,11 +1200,24 @@ pub async fn encode_video_circle_mp4(
         .output()
         .await;
 
-    let mp4_bytes = std::fs::read(&out_path)
+    let mp4_bytes = tokio::fs::read(&out_path)
+        .await
         .map_err(|e| ClientError::InvalidArgument(format!("read encoded mp4: {e}")))?;
-    let thumb_rgba = std::fs::read(&thumb_path).unwrap_or_default();
-    let pcm_raw = std::fs::read(&pcm_path).unwrap_or_default();
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+    if mp4_bytes.is_empty() {
+        return Err(ClientError::InvalidArgument(
+            "encoded video circle MP4 is empty".to_owned(),
+        ));
+    }
+    let thumb_rgba = if thumb_status.is_ok_and(|s| s.status.success()) {
+        tokio::fs::read(&thumb_path).await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let pcm_raw = if pcm_status.is_ok_and(|s| s.status.success()) {
+        tokio::fs::read(&pcm_path).await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     let samples: Vec<i16> = pcm_raw
         .as_chunks::<2>()
@@ -1309,5 +1390,27 @@ mod tests {
         let wave = compute_wave(&[0, 16000, -32000, 8000], 32);
         assert_eq!(wave.len(), 32);
         assert!(validate_voice_input(&[1, 2, 3], Some(&wave), Some(1_000)).is_ok());
+    }
+
+    #[cfg(feature = "media-encode")]
+    #[tokio::test]
+    async fn v02_v03_reject_empty_and_corrupt_inputs_without_leaving_temp_dirs() {
+        assert!(encode_voice_opus(&[], "wav").await.is_err());
+        assert!(encode_video_circle_mp4(&[], "mp4").await.is_err());
+        assert!(encode_voice_opus(b"not a valid audio file", "wav").await.is_err());
+        assert!(encode_video_circle_mp4(b"not a valid video file", "mp4").await.is_err());
+
+        // Check that no max_voice_<pid>_* or max_vcircle_<pid>_* temp dirs remain.
+        let pid_prefix_v = format!("max_voice_{}_", std::process::id());
+        let pid_prefix_c = format!("max_vcircle_{}_", std::process::id());
+        let leftovers: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.starts_with(&pid_prefix_v) || name.starts_with(&pid_prefix_c)
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp dirs: {leftovers:?}");
     }
 }
