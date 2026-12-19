@@ -1,0 +1,88 @@
+name: Risk Gate
+
+on:
+  pull_request_target:
+    branches: ["main"]
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+  pull-requests: read
+  statuses: write
+
+jobs:
+  risk-gate:
+    name: risk-gate
+    runs-on: ubuntu-latest
+    steps:
+      # Security invariant: NEVER execute code from the PR head.
+      # Checkout ONLY the trusted base branch (main) so rules and classifier
+      # cannot be tampered with inside the same PR.
+      - name: Checkout trusted base branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Fetch PR head commit objects (no checkout, no execution)
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: git fetch --no-tags origin "refs/pull/${{ github.event.pull_request.number }}/head"
+
+      - name: Classify PR risk from base-branch policy (ignores labels)
+        id: classify
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          python3 scripts/risk_classify.py \
+            --base "$BASE_SHA" \
+            --head "$HEAD_SHA" \
+            --rules .github/policy/risk-rules.json \
+            --output risk-result.json
+          RISK="$(python3 -c 'import json; print(json.load(open("risk-result.json"))["risk"])')"
+          echo "risk=$RISK" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Risk Gate (\`${BASE_SHA}\` -> \`${HEAD_SHA}\`)"
+            echo ""
+            echo "- **Risk level:** \`$RISK\`"
+            echo "- **PR labels:** ignored by policy"
+            echo '```json'
+            cat risk-result.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish commit status for risk-gate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REPO: ${{ github.repository }}
+          RISK: ${{ steps.classify.outputs.risk }}
+        run: |
+          if [ "$RISK" = "normal" ]; then
+            gh api "repos/${REPO}/statuses/${HEAD_SHA}" \
+              -f state=success \
+              -f context="risk-gate" \
+              -f description="Normal risk PR (eligible for CI + independent review)"
+          else
+            # Critical PRs remain blocked from autonomous merge until owner approves via CODEOWNERS.
+            gh api "repos/${REPO}/statuses/${HEAD_SHA}" \
+              -f state=success \
+              -f context="risk-gate" \
+              -f description="CRITICAL risk PR — personal owner approval (@stipic159) required"
+            echo "::warning::CRITICAL risk PR detected. Owner approval (@stipic159) is mandatory before merge."
+          fi
+
+      - name: Upload risk classification artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: risk-classification
+          path: risk-result.json
+          if-no-files-found: ignore

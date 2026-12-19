@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: ["main"]
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -14,12 +17,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        # Advisory until the one-time `cargo fmt --all` PR lands (v0.3.1 has pre-existing formatting drift).
+        continue-on-error: true
+        run: cargo fmt --all -- --check
 
       - name: Run workspace tests
         run: cargo test --workspace --locked
@@ -30,6 +40,9 @@ jobs:
       - name: Check examples
         run: cargo check --workspace --examples --locked
 
+      - name: Check build without SQLite (no-default-features)
+        run: cargo check --locked -p max-client --no-default-features
+
       - name: Install FFmpeg for media encoding tests
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
 
@@ -38,6 +51,87 @@ jobs:
 
       - name: Run clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run clippy with optional features
+        run: cargo clippy --locked -p max-client --features sqlite,media,media-encode,proxy,e2ee --all-targets -- -D warnings
+
+  governance:
+    name: governance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Check documentation links and crate owners
+        run: python3 scripts/check_docs.py
+
+      - name: Run governance script unit tests
+        run: python3 -m unittest discover -s scripts/tests -v
+
+      - name: Check architectural boundaries and baseline
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -n "$BASE_SHA" ] && [ "$BASE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            python3 scripts/check_boundaries.py --mode ci --base "$BASE_SHA"
+          else
+            python3 scripts/check_boundaries.py --mode local
+          fi
+
+  api-diff:
+    name: api-diff
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "api-diff-nightly"
+
+      - name: Install cargo-public-api
+        run: cargo install --locked cargo-public-api --version 0.45.0
+
+      - name: Diff public API against base commit
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$BASE_SHA" || true
+          echo "## Public API diff (\`${BASE_SHA}\` -> \`${{ github.event.pull_request.head.sha }}\`)" > api-diff.md
+          echo "" >> api-diff.md
+          for pkg in max-proto max-integrity max-core max-transport-native max-client; do
+            echo "### \`$pkg\`" >> api-diff.md
+            echo '```diff' >> api-diff.md
+            cargo public-api -p "$pkg" diff "${BASE_SHA}..HEAD" >> api-diff.md 2>&1 || echo "(diff failed or no changes for $pkg)" >> api-diff.md
+            echo '```' >> api-diff.md
+            echo "" >> api-diff.md
+          done
+          cat api-diff.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload API diff report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-diff-report
+          path: api-diff.md
+          if-no-files-found: ignore
 
   portability:
     name: SDK on ${{ matrix.os }}
@@ -48,6 +142,8 @@ jobs:
         os: [windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
@@ -57,6 +153,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
@@ -72,6 +170,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Check SDK feature combinations from outside the workspace
         shell: bash

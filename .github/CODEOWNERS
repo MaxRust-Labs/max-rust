@@ -1,0 +1,23 @@
+# Critical paths requiring owner approval (AG-07).
+# Non-critical code/test additions may pass with CI + independent review once role separation (AG-06) is active.
+
+/.github/                          @stipic159
+/AGENTS.md                         @stipic159
+/CLAUDE.md                         @stipic159
+/agent_docs/                       @stipic159
+/.agents/                          @stipic159
+/scripts/                          @stipic159
+/.githooks/                        @stipic159
+/Cargo.toml                        @stipic159
+/Cargo.lock                        @stipic159
+/crates/*/Cargo.toml               @stipic159
+/crates/max-proto/                 @stipic159
+/crates/max-integrity/             @stipic159
+/crates/max-client/src/lib.rs      @stipic159
+/crates/max-client/src/config.rs   @stipic159
+/crates/max-client/src/error.rs    @stipic159
+/crates/max-client/src/store/      @stipic159
+/benches/                          @stipic159
+/benchmarks/                       @stipic159
+/docs/governance/                  @stipic159
+/docs/plans/                       @stipic159
