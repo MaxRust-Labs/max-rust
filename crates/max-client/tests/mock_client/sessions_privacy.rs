@@ -2,8 +2,10 @@ use super::*;
 use max_proto::payload::*;
 use std::sync::Mutex;
 
+#[cfg(feature = "sqlite")]
 struct TempDbPath(std::path::PathBuf);
 
+#[cfg(feature = "sqlite")]
 impl TempDbPath {
     fn new(name: &str) -> Self {
         let nanos = std::time::SystemTime::now()
@@ -14,6 +16,7 @@ impl TempDbPath {
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl Drop for TempDbPath {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
