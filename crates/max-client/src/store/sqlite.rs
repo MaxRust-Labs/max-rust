@@ -993,6 +993,9 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Search only messages already indexed on this device. An empty result
+    /// does not establish that the server history is empty. In preservation
+    /// mode check `deleted_remotely_at` on each hit before displaying it.
     pub async fn search_messages_fts(
         &self,
         query: &str,
@@ -1012,7 +1015,7 @@ impl SqliteStore {
                  FROM messages_fts f
                  JOIN messages m ON m.local_key = f.local_key
                  WHERE messages_fts MATCH ? AND m.chat_id = ?
-                 ORDER BY m.time DESC
+                 ORDER BY m.time DESC, m.seq DESC, m.message_id DESC, m.chat_id DESC, m.local_key DESC
                  LIMIT ?",
             )
             .bind(&fts_query)
@@ -1028,7 +1031,7 @@ impl SqliteStore {
                  FROM messages_fts f
                  JOIN messages m ON m.local_key = f.local_key
                  WHERE messages_fts MATCH ?
-                 ORDER BY m.time DESC
+                 ORDER BY m.time DESC, m.seq DESC, m.message_id DESC, m.chat_id DESC, m.local_key DESC
                  LIMIT ?",
             )
             .bind(&fts_query)
