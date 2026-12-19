@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.11.0
+
+- **P01:** Verified `sessions().list()`, `terminate_others()` (current session remains alive; closed sessions do not reappear), and `approve_qr()` (expired QR returns explicit `ClientError::Api`).
+- **P02:** Verified no automatic `MSG_TYPING` or `CHAT_MARK` frames are emitted on incoming `NOTIF_MESSAGE`; explicit calls emit the corresponding RPCs. Documented in `ClientConfig` (no unapproved config flags added).
+- **P03:** Verified three edit versions in `message_edit_history`, preview, and `search_messages_fts` across standard deletion (removed from FTS/history/reopen) and preservation mode (`deleted_remotely_at` preserved and returned in FTS hits).
+- **P04:** Re-verified early security fix from `0.9.0` (`username` redacted in `Debug`, raw proxy URLs removed from `from_url` errors, raw `status_line` removed from HTTP CONNECT errors, canary tests covering `Display`, `Debug`, and captured `tracing` events).
+- **P05:** Fixed `flush_due_outbox` `Ok(resp)` branch to re-check `shutting_down` and `session_epoch != flush_epoch` before mutating SQLite/cache or broadcasting `Update::OutboxConfirmed`. Blocked flushing when `active_account == 0` (unknown logged-in user) while preserving compatibility with legacy `enqueue_outbox()` rows (`account_id = 0`) used by `sqlite_store_hydrates_cache_and_flushes_outbox_on_login`. `SessionsApi::logout()` now advances `session_epoch` only on successful RPC response.
+- **P06:** Verified `PROFILE_DELETE (199)` and `PROFILE_DELETE_TIME (200)` offline without inventing payloads or calling live accounts. Verified Windows SQLite handle release (`pool().close().await`) and separate-account DB isolation. Documented that WAL size alone does not prove physical erasure.
+- **B20:** Added standalone synthetic benchmark `benchmarks/harness/src/bin/b20.rs` covering BM-08 canary isolation on 100/1000 outbox items (with negative self-check) and 10k edit-history revisions.
+- Public signatures, Cargo features, dependencies, and SQLite schema v4 are unchanged. To roll back, restore the previous SDK revision and lockfile.
+
 ## 0.10.0
 
 - **L01:** Verified incoming event deduplication (no double unread increment on duplicate `NotifMessage` without explicit `unread`) and 6-second `TypingEntry` TTL pruning.
