@@ -2492,3 +2492,72 @@ async fn c07_pin_message_updates_cache_and_preserves_state_on_rejection() {
 
     client.shutdown().await;
 }
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn c08_mark_read_persists_to_sqlite_and_flushes_on_shutdown() {
+    use max_client::SqliteStore;
+    use max_proto::payload::ChatMarkResponse;
+
+    let sqlite = SqliteStore::open_in_memory().await.unwrap();
+    let rec = {
+        let mut r = SessionRecord::new_random(1_700_000_000_000);
+        r.login_token = Some("valid_test_token".to_owned());
+        r
+    };
+    sqlite.save_session_async(&rec).await.unwrap();
+    sqlite
+        .upsert_chat(&Chat {
+            id: 0,
+            chat_type: "DIALOG".to_owned(),
+            owner: Some(10),
+            new_messages: 4,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let connector = MockConnector::new(|_idx, stream| async move {
+        let (mut r, mut w) = split_server(stream);
+        perform_mock_handshake(&mut r, &mut w).await;
+
+        while let Ok(pkt) = r.recv_packet().await {
+            if pkt.opcode_enum() == Opcode::ChatMark {
+                let resp = ChatMarkResponse {
+                    mark: 1_710_000_005_000,
+                    unread: 0,
+                    success: Some(true),
+                };
+                w.send_packet(
+                    &Packet::from_msgpack(
+                        PacketCmd::ResponseOk,
+                        pkt.seq,
+                        Opcode::ChatMark,
+                        &resp,
+                    )
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            }
+        }
+    });
+
+    let client = MaxClient::builder()
+        .sqlite_store(sqlite.clone())
+        .connector(connector)
+        .connect()
+        .await
+        .unwrap();
+
+    client
+        .messages()
+        .mark_read(0, 1_710_000_005_000, Some(100))
+        .await
+        .unwrap();
+    client.shutdown().await;
+
+    let persisted = sqlite.get_chat(0).await.unwrap().unwrap();
+    assert_eq!(persisted.new_messages, 0);
+    assert_eq!(persisted.participants.get(&10), Some(&1_710_000_005_000));
+}
