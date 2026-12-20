@@ -54,19 +54,21 @@ Applications · [MaxCLI](https://github.com/MaxRust-Labs/max-cli) · [MaxGram / 
 
 ### Use the SDK
 
-[MaxRust 0.11.0](CHANGELOG.md) covers [sessions and privacy](docs/roadmap/0.11.0.md). The example pins the SDK revision so it also works before the release tag is published.
+[MaxRust 0.13.0](CHANGELOG.md) covers [calls, stories](docs/roadmap/0.12.0.md), and [SDK stabilization](docs/roadmap/0.13.0.md). The example pins the SDK revision so it also works before the release tag is published.
 
 ```toml
 [dependencies]
-max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.11.0", rev = "3967e691435ce2101094dbf12487d1ee7d327a73" }
+max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.13.0", rev = "84272c4bc56f185a831b0fa1405e7d292f843a15" }
 tokio = { version = "1", features = ["full"] }
 ```
 
 ```rust,no_run
 use max_client::{MaxClient, SendMessageBuilder, Update};
+use tokio::sync::broadcast::error::RecvError;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Requires an existing session file created via `--example login` (or `connect_for_auth()`).
     let client = MaxClient::builder()
         .json_store("max.session.json")
         .connect()
@@ -75,25 +77,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut updates = client.subscribe();
     let my_id = client.cache().read().unwrap().my_id;
 
-    while let Ok(update) = updates.recv().await {
-        if let Update::NewMessage(notif) = update {
-            let is_saved = notif.chat_id == 0
-                || notif
-                    .chat
-                    .as_ref()
-                    .map(|c| c.is_saved_messages(my_id))
-                    .unwrap_or(false);
+    loop {
+        let notif = match updates.recv().await {
+            Ok(Update::NewMessage(notif)) => notif,
+            Ok(Update::SessionExpired) => {
+                return Err("Session expired; sign in again".into());
+            }
+            Ok(_) => continue,
+            Err(RecvError::Lagged(skipped)) => {
+                eprintln!("Missed {skipped} updates; reconciling cache...");
+                if let Err(err) = client.reconcile_after_lag(None).await {
+                    eprintln!("Failed to reconcile after lag: {err}");
+                }
+                continue;
+            }
+            Err(RecvError::Closed) => break,
+        };
 
-            if is_saved && notif.message.text.trim() == "!ping" {
-                let _ = client.messages().react(notif.chat_id, notif.message.id, "👍").await;
-                let _ = client
-                    .messages()
-                    .send(
-                        SendMessageBuilder::new(notif.chat_id)
-                            .text("pong!")
-                            .reply_to(notif.message.id),
-                    )
-                    .await;
+        let is_saved = notif.chat_id == 0
+            || notif
+                .chat
+                .as_ref()
+                .map(|c| c.is_saved_messages(my_id))
+                .unwrap_or(false);
+
+        if is_saved && notif.message.text.trim() == "!ping" {
+            if let Err(err) = client
+                .messages()
+                .react(notif.chat_id, notif.message.id, "👍")
+                .await
+            {
+                eprintln!("Failed to react: {err}");
+            }
+            if let Err(err) = client
+                .messages()
+                .send(
+                    SendMessageBuilder::new(notif.chat_id)
+                        .text("pong!")
+                        .reply_to(notif.message.id),
+                )
+                .await
+            {
+                eprintln!("Failed to send reply: {err}");
             }
         }
     }
@@ -102,9 +127,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Runnable examples in [`crates/max-client/examples`](./crates/max-client/examples):
-- `cargo run -p max-client --example echo_bot -- max.session.json`
-- `cargo run -p max-client --example dump_chats_and_folders -- max.session.json`
+> **First run (creating `max.session.json`)**
+> `.connect()` expects an existing session file:
+> - **Using `max-client` as a dependency (no repo clone needed):** call `.connect_for_auth()` on first start inside your own `main.rs` (see the SMS/2FA snippet in [cookbook.md](./docs/cookbook.md#1-подключение-и-интерактивная-авторизация-в-коде)), or create the session file with [MaxCLI](https://github.com/MaxRust-Labs/max-cli).
+> - **Working from a cloned `max-rust` repo:** run `cargo run -p max-client --example login -- max.session.json`.
+
+Runnable examples (from a cloned `max-rust` repository) in [`crates/max-client/examples`](./crates/max-client/examples):
+- `cargo run -p max-client --example login -- max.session.json` — interactive SMS / 2FA sign-in
+- `cargo run -p max-client --example list_chats -- max.session.json` — print `my_id` and cached chat IDs
+- `cargo run -p max-client --example echo_bot -- max.session.json` — reacts `👍` and replies `pong!` to `!ping` in Saved Messages
+- `cargo run -p max-client --example commands_bot -- max.session.json` — `/ping` and `/help` bot (optional `MAX_CHAT_ID`)
+- `cargo run -p max-client --example concurrent_bot -- max.session.json` — concurrent handlers via `tokio::spawn` + `Semaphore`
+- `cargo run -p max-client --example dump_chats_and_folders -- max.session.json` — dump contacts, folders, and active sessions
 
 ---
 

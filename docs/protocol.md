@@ -3,6 +3,8 @@
 Документировано по декомпилированным Android-клиентам MAX:
 - **`26.43.0`** (`versionCode = 6941`, `MAX.apk`)
 - **`26.44.0`** (`versionCode = 6948`, `MAX (1).apk` -> `de-26.44.0`)
+- **`26.44.1`** (`versionCode = 6954`, встроенные хэши в `max-integrity` и [INTEGRITY_NOTES.md](./INTEGRITY_NOTES.md))
+- **`26.45.0`** (`versionCode = 6960`, текущая цель SDK; примеры в [max-26.45.md](./max-26.45.md))
 
 > [!NOTE]
 > Спецификация получена путём независимого технического анализа бинарного протокола и клиентских сборок. Проект `max-rust` **никак не связан и не аффилирован с VK, MAX** или ООО «Коммуникационная платформа».
@@ -67,6 +69,7 @@
 - Тело пакета — **MessagePack map** со строковыми ключами (пустой запрос может иметь `payload_len = 0`, например `PING`).
 - **Критично для массивов байт:** поля `byte[]` в Java (`mode`, `chatCacheFingerprint`, `chatsCountGroups`, `wave`, `thumbHash`) должны кодироваться как MessagePack **bin** (`0xC4`/`0xC5`/`0xC6`), а не как массив целых чисел (`array`). В `max-proto` это обеспечивается адаптером `opt_msgpack_bytes` ([auth.rs](../crates/max-proto/src/payload/auth.rs)).
 - Сервер периодически возвращает числа в строковом или смешанном представлении (например, `counters[i].reaction` и `yourReaction` как строки), поэтому все структуры ответов используют толерантные десериализаторы модуля `lenient` ([types.rs](../crates/max-proto/src/payload/types.rs)).
+- Смещения и длины элементов форматирования в `MessageElement` измеряются в **UTF-16 code units** (проверено в `0.5.0` / `M04` на суррогатных парах emoji, ZWJ-последовательностях и комбинирующих знаках).
 
 ---
 
@@ -170,6 +173,8 @@ $$\text{out}[64..96] = \text{SHA256}(\text{soMeta} \parallel \text{seed}_{8} \pa
 | **Истории (Stories)** | `STORIES_LIST (208)`, `STORIES_LIST_BY_OWNER_ID (209)`, `STORIES_GET_BY_OWNER_ID (210)`, `STORIES_GET_STATS (211)`, `STORIES_GET_DETAILED_STATS (212)`, `STORIES_REACT (213)`, `STORIES_MARK (214)`, `STORIES_SEND (215)`, `STORIES_EDIT (217)`, `STORIES_DELETE (218)`, `STORIES_HISTORY_GET_BY_OWNER_ID (219)`, `STORIES_GET_BY_STORY_ID (220)` |
 | **Звонки, видеочаты, геолокация** | `VIDEO_CHAT_START (76)`, `VIDEO_CHAT_START_ACTIVE (78)`, `VIDEO_CHAT_HISTORY (79)`, `VIDEO_CHAT_CREATE_JOIN_LINK (84)`, `GET_INBOUND_CALLS (103)`, `LOCATION_STOP (124)`, `LOCATION_SEND (125)`, `LOCATION_REQUEST (126)`, `CALL_HISTORY (163)`, `CALL_HISTORY_CLEAR (164)`, `VIDEO_CHAT_JOIN (166)`, `VIDEO_CHAT_HANGUP (167)`, `VIDEO_CHAT_MEMBERS (195)` |
 | **Серверные уведомления (`NOTIF_*`)** | `NOTIF_MESSAGE (128)`, `NOTIF_TYPING (129)`, `NOTIF_MARK (130)`, `NOTIF_CONTACT (131)`, `NOTIF_PRESENCE (132)`, `NOTIF_CONFIG (134)`, `NOTIF_CHAT (135)`, `NOTIF_ATTACH (136)`, `NOTIF_CALL_START (137)`, `NOTIF_CONTACT_SORT (139)`, `NOTIF_MSG_DELETE_RANGE (140)`, `NOTIF_MSG_DELETE (142)`, `NOTIF_CALLBACK_ANSWER (143)`, `NOTIF_LOCATION (147)`, `NOTIF_LOCATION_REQUEST (148)`, `NOTIF_ASSETS_UPDATE (150)`, `NOTIF_MSG_DELAYED (154)`, `NOTIF_MSG_REACTIONS_CHANGED (155)`, `NOTIF_MSG_YOU_REACTED (156)`, `NOTIF_PROFILE (159)`, `NOTIF_CALL_HISTORY (165)`, `NOTIF_STORIES_UPDATE (216)`, `NOTIF_CHAT_MESSAGE_PINNED (243)`, `NOTIF_FOLDERS (277)`, `NOTIF_BANNERS (292)`, `NOTIF_TRANSCRIPTION (293)` |
+
+> **Несмоделированные payload'ы (`0.4.0–0.11.0`):** опкоды присутствуют в `Opcode`, но без подтверждённого захвата намеренно не имеют выдуманных типизированных структур в `max-client` — настройки уведомлений (`CONFIG (22)`, `CHAT_PERSONAL_CONFIG (61)`, `NOTIF_CONFIG (134)`), удаление профиля (`PROFILE_DELETE (199)`, `PROFILE_DELETE_TIME (200)`) и операции закреплённых сообщений (`GET_PINNED_MESSAGE_STATES (240)`–`NOTIF_CHAT_MESSAGE_PINNED (243)`). Вызывать их при необходимости можно через `raw_rpc`.
 
 ---
 

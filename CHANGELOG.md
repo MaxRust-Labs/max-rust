@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.13.0
+
+- **0.12.0 (calls & stories, bundled in 0.13.0):**
+  - Added idempotent SQLite schema **v5** migration creating the `call_history` table (`conversation_id` primary key) and `idx_call_history_time` / `idx_edit_history_msg_id` indexes; added `CallLifecycleState` and `is_terminal_call_state` (exported from `max-client`) so terminal call states cannot be overwritten by non-terminal events.
+  - Added `mock_client::calls_stories` tests covering repeated call-history deduplication and duration persistence, single terminal signaling state on incoming/reject/simultaneous hangup, call media-engine cleanup on RPC error, and stories view/react/unreact/delete independently of calls.
+- **0.13.0 (SDK stabilization & benchmarks):**
+  - Added `mock_client::stabilization` tests covering `ResourceProfile` bounds (`128`/`512`/`2048`) without evicting pending outbox, `JsonFileStore` legacy load & corrupt-JSON safety, SQLite v1→v5 migration recovery preserving IDs and outbox, and accelerated soak deduplication / bounded memory.
+  - Replaced standalone `b17`–`b20` binaries with unified ordered benchmark suite `benchmarks/harness/src/bin/bench_suite.rs` (`B01`–`B30`) and updated `benchmarks/README.md` and `benchmarks/history/runs.jsonl`.
+  - Added runnable examples `login`, `list_chats`, `commands_bot`, and `concurrent_bot`, and updated `README.md`, `docs/README.md`, `docs/cookbook.md`, `docs/architecture.md`, and `docs/protocol.md`.
+  - Added roadmap milestone pages `0.14.0`–`0.34.0` (EN/RU) and updated `ROADMAP.md` / `ROADMAP.ru.md` and `docs/roadmap/1.0.0.{md,ru.md}`.
+- **Known limitations:** Live 72-hour soak testing and two-device WebRTC audio/video verification remain unverified manual checks. `mock_client --no-default-features` still requires gating `JsonFileStore` imports behind `json-store` (`Q01`, tracked in `0.14.0`). SQLite schema v5 is additive (`CREATE TABLE IF NOT EXISTS` / `CREATE INDEX IF NOT EXISTS`). To roll back, restore the previous SDK revision and lockfile.
+
 ## 0.11.0
 
 - **P01:** Verified `sessions().list()`, `terminate_others()` (current session remains alive; closed sessions do not reappear), and `approve_qr()` (expired QR returns explicit `ClientError::Api`).
