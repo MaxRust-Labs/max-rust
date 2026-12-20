@@ -4,7 +4,7 @@ use max_proto::payload::{
     Chat, LoginResponse, NotifAttach, NotifCallHistory, NotifCallStart, NotifCallbackAnswer,
     NotifFolders, NotifMark, NotifMessage, NotifMsgDelayed, NotifMsgDelete, NotifMsgDeleteRange,
     NotifMsgReactionsChanged, NotifMsgYouReacted, NotifPresence, NotifProfile, NotifStoriesUpdate,
-    NotifTranscription, NotifTyping, TamError,
+    NotifTranscription, NotifTyping, PinnedMessagesState, TamError,
 };
 use max_proto::Opcode;
 use serde::Serialize;
@@ -32,6 +32,10 @@ pub enum Update {
     MessagesDeleted(NotifMsgDelete),
     MessagesDeletedRange(Box<NotifMsgDeleteRange>),
     AttachUpdated(NotifAttach),
+    PinnedMessagesUpdated {
+        state: PinnedMessagesState,
+        needs_resync: bool,
+    },
     Typing(NotifTyping),
     ReadMark(NotifMark),
     ChatUpdated(Box<Chat>),

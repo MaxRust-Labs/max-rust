@@ -54,11 +54,11 @@ Applications · [MaxCLI](https://github.com/MaxRust-Labs/max-cli) · [MaxGram / 
 
 ### Use the SDK
 
-[MaxRust 0.14.0](CHANGELOG.md) covers [chats, media gallery, link checks, and deleted ranges](docs/roadmap/0.14.0.md). The example pins the SDK revision so it also works before the release tag is published.
+[MaxRust 0.15.0](CHANGELOG.md) covers [multiple pins and comment threads](docs/roadmap/0.15.0.md). The example pins the SDK revision so it also works before the release tag is published.
 
 ```toml
 [dependencies]
-max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.14.0", rev = "a4bbc8fa5833b64b21fba10e18de134939defdeb" }
+max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.15.0", rev = "e0ca79825836d6a6c752b7405d113b82d5e8a6b2" }
 tokio = { version = "1", features = ["full"] }
 ```
 

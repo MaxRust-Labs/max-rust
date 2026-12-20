@@ -173,6 +173,9 @@ enum DbWriteOp {
         preserve: bool,
         deleted_at_ms: i64,
     },
+    PinnedStateUpdated {
+        state: Box<max_proto::payload::PinnedMessagesState>,
+    },
     ReactionsChanged {
         notif: max_proto::payload::NotifMsgReactionsChanged,
     },
@@ -343,6 +346,13 @@ fn spawn_db_writer(
                                 deleted_at_ms,
                             )
                             .await,
+                    );
+                }
+                DbWriteOp::PinnedStateUpdated { state } => {
+                    report_storage_error(
+                        &shared,
+                        "upsert_pinned_state",
+                        sqlite.upsert_pinned_state(&state).await,
                     );
                 }
                 DbWriteOp::ReactionsChanged { notif } => {
@@ -1516,6 +1526,30 @@ async fn handle_session_event(
         }
         SessionEvent::AttachUpdated(notif) => {
             drop(rt.shared.updates_tx.send(Update::AttachUpdated(notif)));
+        }
+        SessionEvent::PinnedMessagesUpdated(env) => {
+            if let Some(state) = env.pinned_messages_state {
+                let needs_resync = rt
+                    .shared
+                    .cache
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .apply_pinned_state(&state);
+                #[cfg(feature = "sqlite")]
+                if let Some(db_tx) = &rt.db_tx {
+                    drop(
+                        db_tx
+                            .send(DbWriteOp::PinnedStateUpdated {
+                                state: Box::new(state.clone()),
+                            })
+                            .await,
+                    );
+                }
+                drop(rt.shared.updates_tx.send(Update::PinnedMessagesUpdated {
+                    state,
+                    needs_resync,
+                }));
+            }
         }
         SessionEvent::PresenceUpdate(notif) => {
             rt.shared.cache.write().unwrap().apply_presence(&notif);
