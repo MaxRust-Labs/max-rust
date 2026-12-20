@@ -343,6 +343,7 @@ pub mod webrtc_engine {
                 ice_candidates: Arc::clone(&ice_candidates),
             });
 
+            let udp_addrs: Vec<String> = udp_addrs.into_iter().map(str::to_owned).collect();
             let pc = PeerConnectionBuilder::new()
                 .with_configuration(config)
                 .with_handler(handler)
