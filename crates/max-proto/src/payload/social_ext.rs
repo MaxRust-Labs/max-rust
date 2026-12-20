@@ -1173,6 +1173,172 @@ pub struct NotifCallHistory {
     pub calls: Vec<CallHistoryEntry>,
 }
 
+// ---------------------------------------------------------------------------
+// 0.17.0 · Stories stats/settings/history & Asset sync/mutations
+// ---------------------------------------------------------------------------
+
+/// Request payload for `STORIES_GET_STATS (211)` (`t1h.java:228`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoriesGetStatsRequest {
+    #[serde(rename = "storyIds")]
+    pub story_ids: Vec<i64>,
+}
+
+/// Response payload for `STORIES_GET_STATS (211)`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct StoriesGetStatsResponse {
+    #[serde(default)]
+    pub stats: std::collections::BTreeMap<String, StoryStats>,
+}
+
+/// Request payload for `STORIES_GET_DETAILED_STATS (212)` (`t1h.java:277`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoriesGetDetailedStatsRequest {
+    #[serde(rename = "storyId")]
+    pub story_id: i64,
+    pub filter: i8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker: Option<i64>,
+}
+
+/// Response payload for `STORIES_GET_DETAILED_STATS (212)`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct StoriesGetDetailedStatsResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<StoryStats>,
+    #[serde(
+        default,
+        deserialize_with = "lenient::opt_i64_lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub marker: Option<i64>,
+}
+
+/// Request payload for `STORIES_EDIT (217)` (`t1h.java:247`).
+/// Distinguishes omitted `blacklist_ids` (`None`) from an explicit empty list (`Some(vec![])`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoriesEditRequest {
+    #[serde(rename = "storyId")]
+    pub story_id: i64,
+    pub settings: i32,
+    #[serde(
+        rename = "blacklistIds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub blacklist_ids: Option<Vec<i64>>,
+}
+
+/// Request payload for `STORIES_HISTORY_GET_BY_OWNER_ID (219)` (`t1h.java:175`).
+/// Does not include an unconfirmed `owner` field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoriesHistoryRequest {
+    pub count: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker: Option<i64>,
+}
+
+impl Default for StoriesHistoryRequest {
+    fn default() -> Self {
+        Self {
+            count: 30,
+            marker: None,
+        }
+    }
+}
+
+/// Request payload for `ASSETS_SYNC (30)` (`i2e.java:230`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetsSyncRequest {
+    #[serde(rename = "updatesSync")]
+    pub updates_sync: Vec<i64>,
+}
+
+/// Response payload for `ASSETS_SYNC (30)` (lenient map/value container).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct AssetsSyncResponse {
+    #[serde(default)]
+    pub sync: i64,
+    #[serde(default, deserialize_with = "lenient::vec_skip_invalid")]
+    pub ids: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assets: Option<rmpv::Value>,
+}
+
+/// Server push payload for `NOTIF_ASSETS_UPDATE (150)` (`yqd.java:37`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct NotifAssetsUpdate {
+    #[serde(rename = "id", default, deserialize_with = "lenient::i64_lenient")]
+    pub id: i64,
+    #[serde(default, deserialize_with = "lenient::vec_i64_lenient")]
+    pub ids: Vec<i64>,
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub asset_type: Option<String>,
+    #[serde(
+        rename = "updateType",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub update_type: Option<String>,
+    #[serde(default, deserialize_with = "lenient::i64_lenient")]
+    pub sync: i64,
+    #[serde(rename = "recentsList", default)]
+    pub recents_list: Vec<rmpv::Value>,
+    #[serde(rename = "recentEmojiList", default)]
+    pub recent_emoji_list: Vec<rmpv::Value>,
+}
+
+/// Request payload for `ASSETS_ADD (29)` (`i2e.java:170`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetsAddRequest {
+    #[serde(rename = "type")]
+    pub asset_type: String,
+    pub id: i64,
+}
+
+/// Request payload for `ASSETS_REMOVE (259)` (`i2e.java:205`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetsRemoveRequest {
+    #[serde(rename = "type")]
+    pub asset_type: String,
+    pub ids: Vec<i64>,
+}
+
+/// Request payload for `ASSETS_MOVE (260)` (`y60.java:35`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetsMoveRequest {
+    #[serde(rename = "type")]
+    pub asset_type: String,
+    pub id: i64,
+    #[serde(rename = "prevId", default, skip_serializing_if = "Option::is_none")]
+    pub prev_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<i32>,
+}
+
+/// Request payload for `ASSETS_LIST_MODIFY (261)` (`w60.java:32`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetsListModifyRequest {
+    #[serde(rename = "type")]
+    pub asset_type: String,
+    pub ids: Vec<i64>,
+    #[serde(
+        rename = "updateTime",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub update_time: Option<i64>,
+}
+
+/// Common boolean+sync response for asset mutation opcodes (`29`, `259`, `260`, `261`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AssetsModifyResponse {
+    #[serde(default)]
+    pub success: bool,
+    #[serde(default, deserialize_with = "lenient::i64_lenient")]
+    pub sync: i64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

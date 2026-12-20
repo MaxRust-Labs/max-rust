@@ -54,11 +54,11 @@ Applications · [MaxCLI](https://github.com/MaxRust-Labs/max-cli) · [MaxGram / 
 
 ### Use the SDK
 
-[MaxRust 0.16.0](CHANGELOG.md) covers [poll voters, link previews, reaction settings, and moderation](docs/roadmap/0.16.0.md). The example pins the SDK revision so it also works before the release tag is published.
+[MaxRust 0.17.0](CHANGELOG.md) covers [story stats/settings/history and sticker set synchronization](docs/roadmap/0.17.0.md). The example pins the SDK revision so it also works before the release tag is published.
 
 ```toml
 [dependencies]
-max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.16.0", rev = "1cfe7ad65c596985f7913784a2a51aa1c2d9d443" }
+max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.17.0", rev = "2cb16c0efde96c00b58d5ad01bf0a9b2f52cf834" }
 tokio = { version = "1", features = ["full"] }
 ```
 

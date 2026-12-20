@@ -1,9 +1,11 @@
 use max_proto::payload::{
     OwnerStoriesRequest, OwnerStoryRequest, Reaction, StoriesBatchRequest, StoriesBatchResponse,
-    StoriesByOwnersRequest, StoriesByOwnersResponse, StoriesDeleteRequest,
-    StoriesGetByStoryIdRequest, StoriesGetByStoryIdResponse, StoriesListByOwnerIdRequest,
-    StoriesListRequest, StoriesListResponse, StoriesMarkRequest, StoriesReactRequest,
-    StoriesSendRequest, StoriesSendResponse, StoryDraft, StoryOwner, StoryReaction,
+    StoriesByOwnersRequest, StoriesByOwnersResponse, StoriesDeleteRequest, StoriesEditRequest,
+    StoriesGetByStoryIdRequest, StoriesGetByStoryIdResponse, StoriesGetDetailedStatsRequest,
+    StoriesGetDetailedStatsResponse, StoriesGetStatsRequest, StoriesGetStatsResponse,
+    StoriesHistoryRequest, StoriesListByOwnerIdRequest, StoriesListRequest, StoriesListResponse,
+    StoriesMarkRequest, StoriesReactRequest, StoriesSendRequest, StoriesSendResponse, StoryDraft,
+    StoryOwner, StoryReaction,
 };
 use max_proto::Opcode;
 
@@ -171,5 +173,61 @@ impl<'a> StoriesApi<'a> {
     pub async fn delete(&self, story_id: i64) -> Result<(), ClientError> {
         let req = StoriesDeleteRequest { story_id };
         self.client.raw_rpc_unit(Opcode::StoriesDelete, &req).await
+    }
+
+    /// Fetch summary stats for one or more stories via `STORIES_GET_STATS (211)` (`t1h.java:228`).
+    pub async fn get_stats(
+        &self,
+        story_ids: Vec<i64>,
+    ) -> Result<StoriesGetStatsResponse, ClientError> {
+        let req = StoriesGetStatsRequest { story_ids };
+        self.client.raw_rpc(Opcode::StoriesGetStats, &req).await
+    }
+
+    /// Fetch detailed paginated stats via `STORIES_GET_DETAILED_STATS (212)` (`t1h.java:277`).
+    pub async fn get_detailed_stats(
+        &self,
+        story_id: i64,
+        filter: i8,
+        marker: Option<i64>,
+    ) -> Result<StoriesGetDetailedStatsResponse, ClientError> {
+        let req = StoriesGetDetailedStatsRequest {
+            story_id,
+            filter,
+            marker: marker.filter(|&m| m != 0),
+        };
+        self.client
+            .raw_rpc(Opcode::StoriesGetDetailedStats, &req)
+            .await
+    }
+
+    /// Fetch publishing history via `STORIES_HISTORY_GET_BY_OWNER_ID (219)` (`t1h.java:175`).
+    pub async fn history(
+        &self,
+        count: i32,
+        marker: Option<i64>,
+    ) -> Result<StoriesListResponse, ClientError> {
+        let req = StoriesHistoryRequest {
+            count: if count > 0 { count } else { 30 },
+            marker: marker.filter(|&m| m != 0),
+        };
+        self.client
+            .raw_rpc(Opcode::StoriesHistoryGetByOwnerId, &req)
+            .await
+    }
+
+    /// Edit confirmed story settings and optional blacklist via `STORIES_EDIT (217)` (`t1h.java:247`).
+    pub async fn edit_settings(
+        &self,
+        story_id: i64,
+        settings: i32,
+        blacklist_ids: Option<Vec<i64>>,
+    ) -> Result<(), ClientError> {
+        let req = StoriesEditRequest {
+            story_id,
+            settings,
+            blacklist_ids,
+        };
+        self.client.raw_rpc_unit(Opcode::StoriesEdit, &req).await
     }
 }

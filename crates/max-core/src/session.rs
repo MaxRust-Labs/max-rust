@@ -7,11 +7,12 @@ use max_proto::payload::{
     AuthResponse, Chat, ChatHistoryRequest, ChatHistoryResponse, ChatMarkRequest, ChatMarkResponse,
     Contact, ContactInfoRequest, ContactInfoResponse, LoginRequest, LoginResponse,
     MsgDeleteRequest, MsgDeleteResponse, MsgEditRequest, MsgEditResponse, MsgSendRequest,
-    MsgSendResponse, MsgTypingRequest, NotifAttach, NotifCallHistory, NotifCallStart,
-    NotifCallbackAnswer, NotifChat, NotifFolders, NotifMark, NotifMessage, NotifMsgDelayed,
-    NotifMsgDelete, NotifMsgDeleteRange, NotifMsgReactionsChanged, NotifMsgYouReacted,
-    NotifPresence, NotifProfile, NotifStoriesUpdate, NotifTranscription, NotifTyping, PingRequest,
-    PinnedMessagesStateEnvelope, SessionInitRequest, SessionInitResponse, TamError,
+    MsgSendResponse, MsgTypingRequest, NotifAssetsUpdate, NotifAttach, NotifCallHistory,
+    NotifCallStart, NotifCallbackAnswer, NotifChat, NotifFolders, NotifMark, NotifMessage,
+    NotifMsgDelayed, NotifMsgDelete, NotifMsgDeleteRange, NotifMsgReactionsChanged,
+    NotifMsgYouReacted, NotifPresence, NotifProfile, NotifStoriesUpdate, NotifTranscription,
+    NotifTyping, PingRequest, PinnedMessagesStateEnvelope, SessionInitRequest, SessionInitResponse,
+    TamError,
 };
 use max_proto::{Opcode, Packet, PacketCmd};
 
@@ -80,6 +81,7 @@ pub enum SessionEvent {
     IncomingMessagesDeletedRange(Box<NotifMsgDeleteRange>),
     AttachUpdated(NotifAttach),
     PinnedMessagesUpdated(PinnedMessagesStateEnvelope),
+    AssetsUpdated(Box<NotifAssetsUpdate>),
     PresenceUpdate(NotifPresence),
     ReactionsChanged(NotifMsgReactionsChanged),
     YouReacted(NotifMsgYouReacted),
@@ -698,6 +700,12 @@ impl MobileSession {
                 Ok(vec![SessionAction::Event(
                     SessionEvent::PinnedMessagesUpdated(notif),
                 )])
+            }
+            Opcode::NotifAssetsUpdate => {
+                let notif: NotifAssetsUpdate = packet.decode_msgpack()?;
+                Ok(vec![SessionAction::Event(SessionEvent::AssetsUpdated(
+                    Box::new(notif),
+                ))])
             }
             Opcode::NotifPresence => {
                 let notif: NotifPresence = packet.decode_msgpack()?;
