@@ -213,7 +213,7 @@ async fn sqlite_migration_v1_to_latest_preserves_ids_outbox_and_recovers() {
                 .into_iter()
                 .map(|r| r.get::<i64, _>("version"))
                 .collect();
-        assert_eq!(versions, vec![1, 2, 3, 4, 5]);
+        assert_eq!(versions, vec![1, 2, 3, 4, 5, 6]);
 
         let msgs = store
             .list_messages_before_cursor(10, None, 10)

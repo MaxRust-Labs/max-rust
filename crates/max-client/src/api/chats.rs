@@ -1,10 +1,11 @@
 use max_proto::payload::{
-    ChatClearRequest, ChatDeleteRequest, ChatInfoRequest, ChatInfoResponse, ChatJoinRequest,
-    ChatJoinResponse, ChatLeaveRequest, ChatLinkCreateRequest, ChatLinkCreateResponse,
-    ChatLinkDeleteRequest, ChatLinksListRequest, ChatLinksListResponse, ChatMembersRequest,
-    ChatMembersResponse, ChatMembersUpdateRequest, ChatMembersUpdateResponse, ChatSearchRequest,
-    ChatSearchResponse, ChatUpdateRequest, ChatUpdateResponse, LinkInfoRequest, LinkInfoResponse,
-    PublicSearchRequest, PublicSearchResponse,
+    ChatCheckLinkRequest, ChatCheckLinkType, ChatClearRequest, ChatDeleteRequest, ChatInfoRequest,
+    ChatInfoResponse, ChatJoinRequest, ChatJoinResponse, ChatLeaveRequest, ChatLinkCreateRequest,
+    ChatLinkCreateResponse, ChatLinkDeleteRequest, ChatLinksListRequest, ChatLinksListResponse,
+    ChatMediaRequest, ChatMediaResponse, ChatMembersRequest, ChatMembersResponse,
+    ChatMembersUpdateRequest, ChatMembersUpdateResponse, ChatSearchRequest, ChatSearchResponse,
+    ChatUpdateRequest, ChatUpdateResponse, ChatsListRequest, ChatsListResponse, LinkInfoRequest,
+    LinkInfoResponse, PublicSearchRequest, PublicSearchResponse,
 };
 use max_proto::Opcode;
 
@@ -379,5 +380,86 @@ impl<'a> ChatsApi<'a> {
     ) -> Result<LinkInfoResponse, ClientError> {
         let req = LinkInfoRequest { link: link.into() };
         self.client.raw_rpc(Opcode::LinkInfo, &req).await
+    }
+
+    /// Fetch a single page of chats via `CHATS_LIST (53)`.
+    ///
+    /// Pass `marker = 0` for the first page. Stop iterating when `response.marker == 0`,
+    /// `response.chats.is_empty()`, or a marker repeats.
+    pub async fn list_page(
+        &self,
+        marker: i64,
+        count: i32,
+    ) -> Result<ChatsListResponse, ClientError> {
+        let req = ChatsListRequest { marker, count };
+        let resp: ChatsListResponse = self.client.raw_rpc(Opcode::ChatsList, &req).await?;
+        if !resp.chats.is_empty() {
+            let mut cache = self
+                .client
+                .shared
+                .cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            for chat in &resp.chats {
+                cache.upsert_chat(chat.clone());
+            }
+        }
+        #[cfg(feature = "sqlite")]
+        if let Some(sqlite) = self.client.shared.sqlite.clone() {
+            for chat in &resp.chats {
+                sqlite.upsert_chat(chat).await?;
+            }
+        }
+        Ok(resp)
+    }
+
+    /// Walk `CHATS_LIST (53)` pages with deduplication by chat ID and loop protection on
+    /// repeated or zero markers.
+    pub async fn list_all_deduped(
+        &self,
+        page_size: i32,
+    ) -> Result<Vec<max_proto::payload::Chat>, ClientError> {
+        let mut seen_markers = std::collections::HashSet::new();
+        let mut seen_chats = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        let mut marker = 0i64;
+        loop {
+            let resp = self.list_page(marker, page_size).await?;
+            if resp.chats.is_empty() {
+                break;
+            }
+            for chat in resp.chats {
+                if seen_chats.insert(chat.id) {
+                    out.push(chat);
+                }
+            }
+            if resp.marker == 0 || resp.marker == marker || !seen_markers.insert(resp.marker) {
+                break;
+            }
+            marker = resp.marker;
+        }
+        Ok(out)
+    }
+
+    /// Fetch media gallery items around `message_id` via `CHAT_MEDIA (51)`.
+    /// Does not mutate cached chat message history.
+    pub async fn get_media(
+        &self,
+        req: &ChatMediaRequest,
+    ) -> Result<ChatMediaResponse, ClientError> {
+        self.client.raw_rpc(Opcode::ChatMedia, req).await
+    }
+
+    /// Validate a chat, channel, or user link via `CHAT_CHECK_LINK (56)` without joining.
+    pub async fn check_link(
+        &self,
+        link: impl Into<String>,
+        link_type: ChatCheckLinkType,
+    ) -> Result<(), ClientError> {
+        let req = ChatCheckLinkRequest {
+            link: link.into(),
+            link_type,
+        };
+        self.client.raw_rpc_unit(Opcode::ChatCheckLink, &req).await
     }
 }

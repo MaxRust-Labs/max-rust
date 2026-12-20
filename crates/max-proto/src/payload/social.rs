@@ -968,6 +968,71 @@ pub struct AudioPlayResponse {
     pub url: Option<String>,
 }
 
+/// Request payload for `CHATS_LIST (53)` (`rl4.java:63`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatsListRequest {
+    pub marker: i64,
+    pub count: i32,
+}
+
+/// Response payload for `CHATS_LIST (53)` (`am4.java:7`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ChatsListResponse {
+    #[serde(default, deserialize_with = "lenient::i64_lenient")]
+    pub marker: i64,
+    #[serde(default, deserialize_with = "lenient::vec_skip_invalid")]
+    pub chats: Vec<Chat>,
+}
+
+/// Request payload for `CHAT_MEDIA (51)` (`hr3.java:435`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMediaRequest {
+    #[serde(rename = "chatId")]
+    pub chat_id: i64,
+    #[serde(rename = "postId", default, skip_serializing_if = "Option::is_none")]
+    pub post_id: Option<i64>,
+    #[serde(rename = "messageId", default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<i64>,
+    #[serde(rename = "attachTypes", default, skip_serializing_if = "Vec::is_empty")]
+    pub attach_types: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backward: Option<i32>,
+}
+
+/// Response payload for `CHAT_MEDIA (51)` (`jz3.java:7`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ChatMediaResponse {
+    #[serde(default, deserialize_with = "lenient::vec_skip_invalid")]
+    pub messages: Vec<Message>,
+    #[serde(default, deserialize_with = "lenient::i32_lenient")]
+    pub pos: i32,
+    #[serde(default, deserialize_with = "lenient::i32_lenient")]
+    pub total: i32,
+    #[serde(default, deserialize_with = "lenient::i64_lenient")]
+    pub forward: i64,
+    #[serde(default, deserialize_with = "lenient::i64_lenient")]
+    pub backward: i64,
+}
+
+/// Target link type for `CHAT_CHECK_LINK (56)` (`lza.java:6`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum ChatCheckLinkType {
+    Chat,
+    Channel,
+    User,
+}
+
+/// Request payload for `CHAT_CHECK_LINK (56)` (`wu4.java:39`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatCheckLinkRequest {
+    pub link: String,
+    #[serde(rename = "linkType")]
+    pub link_type: ChatCheckLinkType,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1170,5 +1235,80 @@ mod tests {
         );
         let pres_resp: ContactPresenceResponse = pkt.decode_msgpack().unwrap();
         assert_eq!(pres_resp.presence.get(&20).unwrap().status, Some(1));
+    }
+
+    #[test]
+    fn rel_140_chats_list_media_and_check_link_roundtrip() {
+        let list_req = ChatsListRequest {
+            marker: 1_700_000,
+            count: 50,
+        };
+        let pkt = Packet::from_msgpack(PacketCmd::RequestOrNotif, 10, Opcode::ChatsList, &list_req)
+            .unwrap();
+        assert_eq!(pkt.decode_msgpack::<ChatsListRequest>().unwrap(), list_req);
+
+        let list_resp = ChatsListResponse {
+            marker: 0,
+            chats: vec![Chat {
+                id: 1,
+                chat_type: "CHAT".into(),
+                ..Default::default()
+            }],
+        };
+        let pkt =
+            Packet::from_msgpack(PacketCmd::ResponseOk, 10, Opcode::ChatsList, &list_resp).unwrap();
+        assert_eq!(
+            pkt.decode_msgpack::<ChatsListResponse>().unwrap(),
+            list_resp
+        );
+
+        let media_req = ChatMediaRequest {
+            chat_id: 77,
+            post_id: Some(9),
+            message_id: Some(500),
+            attach_types: vec!["PHOTO".into(), "VIDEO".into()],
+            forward: Some(10),
+            backward: Some(10),
+        };
+        let pkt =
+            Packet::from_msgpack(PacketCmd::RequestOrNotif, 11, Opcode::ChatMedia, &media_req)
+                .unwrap();
+        assert_eq!(pkt.decode_msgpack::<ChatMediaRequest>().unwrap(), media_req);
+
+        let media_resp = ChatMediaResponse {
+            messages: vec![],
+            pos: 2,
+            total: 5,
+            forward: 100,
+            backward: 200,
+        };
+        let pkt = Packet::from_msgpack(PacketCmd::ResponseOk, 11, Opcode::ChatMedia, &media_resp)
+            .unwrap();
+        assert_eq!(
+            pkt.decode_msgpack::<ChatMediaResponse>().unwrap(),
+            media_resp
+        );
+
+        let check_req = ChatCheckLinkRequest {
+            link: "my_channel".into(),
+            link_type: ChatCheckLinkType::Channel,
+        };
+        let pkt = Packet::from_msgpack(
+            PacketCmd::RequestOrNotif,
+            12,
+            Opcode::ChatCheckLink,
+            &check_req,
+        )
+        .unwrap();
+        let val = pkt.decode_value().unwrap();
+        assert!(val
+            .as_map()
+            .unwrap()
+            .iter()
+            .any(|(k, v)| k.as_str() == Some("linkType") && v.as_str() == Some("CHANNEL")));
+        assert_eq!(
+            pkt.decode_msgpack::<ChatCheckLinkRequest>().unwrap(),
+            check_req
+        );
     }
 }

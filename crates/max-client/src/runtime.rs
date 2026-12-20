@@ -165,6 +165,14 @@ enum DbWriteOp {
         preserve: bool,
         deleted_at_ms: i64,
     },
+    MessagesDeletedRange {
+        chat_id: i64,
+        post_id: i64,
+        start_time: i64,
+        end_time: i64,
+        preserve: bool,
+        deleted_at_ms: i64,
+    },
     ReactionsChanged {
         notif: max_proto::payload::NotifMsgReactionsChanged,
     },
@@ -313,6 +321,29 @@ fn spawn_db_writer(
                             sqlite.delete_messages(chat_id, &ids).await,
                         );
                     }
+                }
+                DbWriteOp::MessagesDeletedRange {
+                    chat_id,
+                    post_id,
+                    start_time,
+                    end_time,
+                    preserve,
+                    deleted_at_ms,
+                } => {
+                    report_storage_error(
+                        &shared,
+                        "delete_message_range",
+                        sqlite
+                            .delete_message_range(
+                                chat_id,
+                                post_id,
+                                start_time,
+                                end_time,
+                                preserve,
+                                deleted_at_ms,
+                            )
+                            .await,
+                    );
                 }
                 DbWriteOp::ReactionsChanged { notif } => {
                     report_storage_error(
@@ -1451,6 +1482,40 @@ async fn handle_session_event(
                     .await;
             }
             let _ = rt.shared.updates_tx.send(Update::MessagesDeleted(notif));
+        }
+        SessionEvent::IncomingMessagesDeletedRange(notif) => {
+            let now_ms = SystemClock.now_millis();
+            {
+                let mut cache = rt.shared.cache.write().unwrap_or_else(|e| e.into_inner());
+                if rt.config.preserve_deleted_messages {
+                    cache.apply_notif_delete_range_preserving(&notif, now_ms);
+                } else {
+                    cache.apply_notif_delete_range(&notif);
+                }
+            }
+            #[cfg(feature = "sqlite")]
+            if let (Some(db_tx), Some(chat_id)) = (&rt.db_tx, notif.chat_id()) {
+                drop(
+                    db_tx
+                        .send(DbWriteOp::MessagesDeletedRange {
+                            chat_id,
+                            post_id: notif.post_id,
+                            start_time: notif.start_time,
+                            end_time: notif.end_time,
+                            preserve: rt.config.preserve_deleted_messages,
+                            deleted_at_ms: now_ms,
+                        })
+                        .await,
+                );
+            }
+            drop(
+                rt.shared
+                    .updates_tx
+                    .send(Update::MessagesDeletedRange(notif)),
+            );
+        }
+        SessionEvent::AttachUpdated(notif) => {
+            drop(rt.shared.updates_tx.send(Update::AttachUpdated(notif)));
         }
         SessionEvent::PresenceUpdate(notif) => {
             rt.shared.cache.write().unwrap().apply_presence(&notif);

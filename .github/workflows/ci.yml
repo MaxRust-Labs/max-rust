@@ -43,6 +43,12 @@ jobs:
       - name: Check build without SQLite (no-default-features)
         run: cargo check --locked -p max-client --no-default-features
 
+      - name: Test mock_client feature matrix (Q01)
+        run: |
+          cargo test --locked -p max-client --test mock_client --no-default-features
+          cargo test --locked -p max-client --test mock_client --no-default-features --features sqlite
+          cargo test --locked -p max-client --test mock_client
+
       - name: Install FFmpeg for media encoding tests
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
 

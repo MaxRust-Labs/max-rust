@@ -716,6 +716,52 @@ pub struct NotifCallbackAnswer {
     pub url: Option<String>,
 }
 
+/// Server push payload for `NOTIF_MSG_DELETE_RANGE (140)` (`dtd.java:18`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct NotifMsgDeleteRange {
+    #[serde(
+        rename = "startTime",
+        default,
+        deserialize_with = "lenient::i64_lenient"
+    )]
+    pub start_time: i64,
+    #[serde(rename = "endTime", default, deserialize_with = "lenient::i64_lenient")]
+    pub end_time: i64,
+    #[serde(rename = "postId", default, deserialize_with = "lenient::i64_lenient")]
+    pub post_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<Chat>,
+}
+
+impl NotifMsgDeleteRange {
+    pub fn chat_id(&self) -> Option<i64> {
+        self.chat.as_ref().map(|c| c.id)
+    }
+
+    pub fn is_comment_thread(&self) -> bool {
+        self.post_id != 0
+    }
+}
+
+/// Server push payload for `NOTIF_ATTACH (136)` (`zqd.java:36`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct NotifAttach {
+    #[serde(rename = "audioId", default, deserialize_with = "lenient::i64_lenient")]
+    pub audio_id: i64,
+    #[serde(rename = "videoId", default, deserialize_with = "lenient::i64_lenient")]
+    pub video_id: i64,
+    #[serde(rename = "fileId", default, deserialize_with = "lenient::i64_lenient")]
+    pub file_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl NotifAttach {
+    pub fn is_error(&self) -> bool {
+        self.error.as_deref().is_some_and(|e| !e.is_empty())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -876,6 +922,82 @@ mod tests {
         let pkt = Packet::from_msgpack(PacketCmd::RequestOrNotif, 13, Opcode::MsgSendCallback, &cb)
             .unwrap();
         assert_eq!(pkt.decode_msgpack::<MsgSendCallbackRequest>().unwrap(), cb);
+    }
+
+    #[test]
+    fn rel_140_notif_delete_range_and_notif_attach_decode_leniently() {
+        let raw_range = rmpv::Value::Map(vec![
+            (
+                rmpv::Value::String("startTime".into()),
+                rmpv::Value::Integer(1_000i64.into()),
+            ),
+            (
+                rmpv::Value::String("endTime".into()),
+                rmpv::Value::Integer(2_000i64.into()),
+            ),
+            (
+                rmpv::Value::String("postId".into()),
+                rmpv::Value::Integer(0i64.into()),
+            ),
+            (
+                rmpv::Value::String("chat".into()),
+                rmpv::Value::Map(vec![
+                    (
+                        rmpv::Value::String("id".into()),
+                        rmpv::Value::Integer(77i64.into()),
+                    ),
+                    (
+                        rmpv::Value::String("type".into()),
+                        rmpv::Value::String("CHAT".into()),
+                    ),
+                ]),
+            ),
+            (
+                rmpv::Value::String("unknownExtra".into()),
+                rmpv::Value::Boolean(true),
+            ),
+        ]);
+        let bytes = rmp_serde::to_vec_named(&raw_range).unwrap();
+        let decoded: NotifMsgDeleteRange = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(decoded.start_time, 1_000);
+        assert_eq!(decoded.end_time, 2_000);
+        assert_eq!(decoded.post_id, 0);
+        assert_eq!(decoded.chat_id(), Some(77));
+        assert!(!decoded.is_comment_thread());
+
+        let attach_ok = NotifAttach {
+            audio_id: 11,
+            video_id: 0,
+            file_id: 0,
+            error: None,
+        };
+        let pkt = Packet::from_msgpack(
+            PacketCmd::RequestOrNotif,
+            14,
+            Opcode::NotifAttach,
+            &attach_ok,
+        )
+        .unwrap();
+        let decoded_attach: NotifAttach = pkt.decode_msgpack().unwrap();
+        assert_eq!(decoded_attach, attach_ok);
+        assert!(!decoded_attach.is_error());
+
+        let attach_err = NotifAttach {
+            audio_id: 0,
+            video_id: 22,
+            file_id: 0,
+            error: Some("transcode.failed".into()),
+        };
+        let pkt = Packet::from_msgpack(
+            PacketCmd::RequestOrNotif,
+            15,
+            Opcode::NotifAttach,
+            &attach_err,
+        )
+        .unwrap();
+        let decoded_err: NotifAttach = pkt.decode_msgpack().unwrap();
+        assert_eq!(decoded_err, attach_err);
+        assert!(decoded_err.is_error());
     }
 
     #[test]

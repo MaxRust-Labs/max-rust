@@ -475,6 +475,27 @@ impl SqliteStore {
             .await
             .map_err(map_sqlx_err)?;
 
+        // Idempotent v6 migration: persistent deleted message ranges for NOTIF_MSG_DELETE_RANGE (140).
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS deleted_message_ranges (
+                chat_id INTEGER NOT NULL,
+                post_id INTEGER NOT NULL DEFAULT 0,
+                start_time INTEGER NOT NULL,
+                end_time INTEGER NOT NULL,
+                deleted_at INTEGER NOT NULL,
+                preserve INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (chat_id, post_id, start_time, end_time)
+            )",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        sqlx::query("INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (6, ?)")
+            .bind(now)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+
         Ok(())
     }
 
@@ -831,6 +852,23 @@ impl SqliteStore {
                 tx.commit().await.map_err(map_sqlx_err)?;
                 return Ok(());
             }
+            let in_deleted_range = sqlx::query(
+                "SELECT 1 FROM deleted_message_ranges
+                 WHERE chat_id = ? AND post_id = 0 AND preserve = 0
+                   AND ? >= start_time AND ? <= end_time
+                 LIMIT 1",
+            )
+            .bind(chat_id)
+            .bind(final_msg.time)
+            .bind(final_msg.time)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?
+            .is_some();
+            if in_deleted_range {
+                tx.commit().await.map_err(map_sqlx_err)?;
+                return Ok(());
+            }
 
             if let Some(cid) = final_msg.cid {
                 let pending_key = format!("cid:{chat_id}:{cid}");
@@ -1025,6 +1063,141 @@ impl SqliteStore {
         .await
         .map_err(map_sqlx_err)?;
 
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    pub async fn delete_message_range(
+        &self,
+        chat_id: i64,
+        post_id: i64,
+        start_time: i64,
+        end_time: i64,
+        preserve: bool,
+        deleted_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        if end_time < start_time || end_time == 0 {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        sqlx::query(
+            "INSERT OR REPLACE INTO deleted_message_ranges
+                (chat_id, post_id, start_time, end_time, deleted_at, preserve)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(chat_id)
+        .bind(post_id)
+        .bind(start_time)
+        .bind(end_time)
+        .bind(deleted_at_ms)
+        .bind(if preserve { 1i64 } else { 0i64 })
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        if post_id == 0 {
+            if preserve {
+                sqlx::query(
+                    "UPDATE messages
+                     SET deleted_remotely_at = COALESCE(deleted_remotely_at, ?)
+                     WHERE chat_id = ? AND time >= ? AND time <= ?",
+                )
+                .bind(deleted_at_ms)
+                .bind(chat_id)
+                .bind(start_time)
+                .bind(end_time)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+            } else {
+                let rows = sqlx::query(
+                    "SELECT message_id FROM messages
+                     WHERE chat_id = ? AND time >= ? AND time <= ? AND message_id != 0",
+                )
+                .bind(chat_id)
+                .bind(start_time)
+                .bind(end_time)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+                let mut removed_ids = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let mid: i64 = row.try_get("message_id").map_err(map_sqlx_err)?;
+                    removed_ids.push(mid);
+                    sqlx::query(
+                        "INSERT OR REPLACE INTO deleted_messages (chat_id, message_id, deleted_at)
+                         VALUES (?, ?, ?)",
+                    )
+                    .bind(chat_id)
+                    .bind(mid)
+                    .bind(deleted_at_ms)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_sqlx_err)?;
+                }
+                sqlx::query("DELETE FROM messages WHERE chat_id = ? AND time >= ? AND time <= ?")
+                    .bind(chat_id)
+                    .bind(start_time)
+                    .bind(end_time)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_sqlx_err)?;
+
+                if let Some(chat_row) =
+                    sqlx::query("SELECT payload_json FROM chats WHERE chat_id = ?")
+                        .bind(chat_id)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(map_sqlx_err)?
+                {
+                    let raw: String = chat_row.try_get("payload_json").map_err(map_sqlx_err)?;
+                    let mut chat: Chat =
+                        serde_json::from_str(&raw).map_err(|e| StoreError::Serde(e.to_string()))?;
+                    let deleted_last = chat.last_message.as_ref().is_some_and(|m| {
+                        (m.time >= start_time && m.time <= end_time) || removed_ids.contains(&m.id)
+                    });
+                    let deleted_pinned = chat.pinned_message.as_ref().is_some_and(|m| {
+                        (m.time >= start_time && m.time <= end_time) || removed_ids.contains(&m.id)
+                    });
+                    if deleted_last {
+                        let next_row = sqlx::query(
+                            "SELECT payload_json FROM messages
+                             WHERE chat_id = ?
+                             ORDER BY time DESC, seq DESC, message_id DESC
+                             LIMIT 1",
+                        )
+                        .bind(chat_id)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(map_sqlx_err)?;
+                        chat.last_message = match next_row {
+                            Some(r) => {
+                                let mraw: String =
+                                    r.try_get("payload_json").map_err(map_sqlx_err)?;
+                                Some(
+                                    serde_json::from_str(&mraw)
+                                        .map_err(|e| StoreError::Serde(e.to_string()))?,
+                                )
+                            }
+                            None => None,
+                        };
+                    }
+                    if deleted_pinned {
+                        chat.pinned_message = None;
+                    }
+                    if deleted_last || deleted_pinned {
+                        let updated_json = serde_json::to_string(&chat)
+                            .map_err(|e| StoreError::Serde(e.to_string()))?;
+                        sqlx::query("UPDATE chats SET payload_json = ? WHERE chat_id = ?")
+                            .bind(updated_json)
+                            .bind(chat_id)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(map_sqlx_err)?;
+                    }
+                }
+            }
+        }
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(())
     }
@@ -1982,17 +2155,32 @@ impl SqliteStore {
             cache.deleted_tombstones.entry(cid).or_default().insert(mid);
         }
 
+        let range_rows = sqlx::query(
+            "SELECT chat_id, start_time, end_time FROM deleted_message_ranges
+             WHERE post_id = 0 AND preserve = 0",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        for row in range_rows {
+            let cid: i64 = row.try_get("chat_id").map_err(map_sqlx_err)?;
+            let start: i64 = row.try_get("start_time").map_err(map_sqlx_err)?;
+            let end: i64 = row.try_get("end_time").map_err(map_sqlx_err)?;
+            cache.record_deleted_range(cid, start, end);
+        }
+
         let tombstoned_chats: Vec<i64> = cache
             .chats
             .iter()
             .filter_map(|(&chat_id, chat)| {
-                let last_id = chat.last_message.as_ref()?.id;
-                (last_id != 0
+                let last = chat.last_message.as_ref()?;
+                let by_id = last.id != 0
                     && cache
                         .deleted_tombstones
                         .get(&chat_id)
-                        .is_some_and(|s| s.contains(&last_id)))
-                .then_some(chat_id)
+                        .is_some_and(|s| s.contains(&last.id));
+                let by_range = cache.is_in_deleted_range(chat_id, last.time);
+                (by_id || by_range).then_some(chat_id)
             })
             .collect();
         for chat_id in tombstoned_chats {
