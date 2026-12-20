@@ -43,7 +43,7 @@
 
 ```toml
 [dependencies]
-max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.13.0", rev = "84272c4bc56f185a831b0fa1405e7d292f843a15" } # по умолчанию включена фича `json-store`
+max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.13.0", rev = "b50a420ab17ff9dd771005f7bee9c0af71439149" } # по умолчанию включена фича `json-store`
 tokio = { version = "1", features = ["full"] }
 ```
 
