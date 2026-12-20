@@ -2,9 +2,10 @@ use std::time::Duration;
 
 use max_proto::payload::{
     Chat, LoginResponse, NotifAssetsUpdate, NotifAttach, NotifCallHistory, NotifCallStart,
-    NotifCallbackAnswer, NotifFolders, NotifMark, NotifMessage, NotifMsgDelayed, NotifMsgDelete,
-    NotifMsgDeleteRange, NotifMsgReactionsChanged, NotifMsgYouReacted, NotifPresence, NotifProfile,
-    NotifStoriesUpdate, NotifTranscription, NotifTyping, PinnedMessagesState, TamError,
+    NotifCallbackAnswer, NotifContact, NotifFolders, NotifMark, NotifMessage, NotifMsgDelayed,
+    NotifMsgDelete, NotifMsgDeleteRange, NotifMsgReactionsChanged, NotifMsgYouReacted,
+    NotifPresence, NotifProfile, NotifStoriesUpdate, NotifTranscription, NotifTyping,
+    PinnedMessagesState, TamError,
 };
 use max_proto::Opcode;
 use serde::Serialize;
@@ -37,6 +38,8 @@ pub enum Update {
         needs_resync: bool,
     },
     AssetsUpdated(Box<NotifAssetsUpdate>),
+    ContactUpdated(Box<NotifContact>),
+    ContactSortUpdated,
     Typing(NotifTyping),
     ReadMark(NotifMark),
     ChatUpdated(Box<Chat>),

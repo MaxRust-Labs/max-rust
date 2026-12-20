@@ -2,7 +2,7 @@ use max_proto::payload::{
     Contact, ContactInfoByPhoneRequest, ContactInfoByPhoneResponse, ContactInfoRequest,
     ContactInfoResponse, ContactListRequest, ContactListResponse, ContactPresenceRequest,
     ContactPresenceResponse, ContactUpdateRequest, ContactUpdateResponse, ContactsSyncRequest,
-    ContactsSyncResponse,
+    ContactsSyncResponse, SyncAddressBookRequest, SyncAddressBookResponse,
 };
 use max_proto::Opcode;
 
@@ -218,6 +218,29 @@ impl<'a> ContactsApi<'a> {
             .write()
             .unwrap()
             .apply_presence_map(resp.presence.clone());
+        Ok(resp)
+    }
+
+    /// Synchronize contacts explicitly via `SYNC (21)` (`t1h.java:303`).
+    /// Never sets `reset_contacts: true` unless explicitly requested by the caller.
+    pub async fn sync_address_book(
+        &self,
+        contact_list: std::collections::BTreeMap<String, Vec<String>>,
+        reset_contacts: bool,
+    ) -> Result<SyncAddressBookResponse, ClientError> {
+        let req = SyncAddressBookRequest {
+            contact_list,
+            reset_contacts: reset_contacts.then_some(true),
+        };
+        let resp: SyncAddressBookResponse = self.client.raw_rpc(Opcode::Sync, &req).await?;
+        if !resp.contacts.is_empty() {
+            self.client
+                .shared
+                .cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .apply_contacts(resp.contacts.clone());
+        }
         Ok(resp)
     }
 }

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.18.0
+
+- **CONTACT01 (`131`/`139`):** Added `NotifContact` (`gsd.java:13`), `SessionEvent::ContactUpdated`, `SessionEvent::ContactSortUpdated`, `Update::ContactUpdated`, and `Update::ContactSortUpdated`.
+- **CONTACT02 (`21`):** Added `SyncAddressBookRequest`/`Response` (`t1h.java:303`) and `ContactsApi::sync_address_book` (never sets `reset_contacts: true` by default).
+- **PREF01 (`61`/`196`):** Added `ChatPersonalConfigRequest` (`g74.java:55`), `ChatHideRequest` (`ru3.java:102`), `ChatsApi::set_personal_config`, and `ChatsApi::hide` (does not delete chat history).
+- **SUG01 (`300`):** Added `ChatSuggestRequest`/`Response` (`hr3.java:319`) and `ChatsApi::suggest`.
+- **BOT01 (`144`/`145`):** Added `BotCommand`, `ChatBotCommandsRequest`/`Response` (`o1k.java:464`), `BotInfoRequest`/`Response` (`lc1.java:66`), `ChatsApi::bot_commands` (never triggers callbacks), and `ChatsApi::bot_info`.
+- **Compatibility & rollback:** SQLite schema stays at v7. Roll back by restoring `release/0.17.0` and lockfile.
+
 ## 0.17.0
 
 - **ST01 (`211`/`212`):** Added `StoriesGetStatsRequest`/`Response`, `StoriesGetDetailedStatsRequest`/`Response` (`t1h.java:228`, `t1h.java:277`), `StoriesApi::get_stats`, and `StoriesApi::get_detailed_stats`.

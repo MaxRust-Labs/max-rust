@@ -1437,6 +1437,120 @@ pub struct ComplainRequest {
     pub details: Option<String>,
 }
 
+// ---------------------------------------------------------------------------
+// 0.18.0 · Contacts sync/notifs, personal config, chat suggest & bots
+// ---------------------------------------------------------------------------
+
+/// Server push payload for `NOTIF_CONTACT (131)` (`gsd.java:13`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct NotifContact {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contact: Option<Contact>,
+}
+
+/// Request payload for `SYNC (21)` (`t1h.java:303`).
+/// Never sets `resetContacts: true` by default.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SyncAddressBookRequest {
+    #[serde(rename = "contactList", default)]
+    pub contact_list: BTreeMap<String, Vec<String>>,
+    #[serde(
+        rename = "resetContacts",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reset_contacts: Option<bool>,
+}
+
+/// Response payload for `SYNC (21)` (lenient container).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SyncAddressBookResponse {
+    #[serde(default, deserialize_with = "lenient::vec_skip_invalid")]
+    pub contacts: Vec<Contact>,
+    #[serde(
+        rename = "contactsSync",
+        default,
+        deserialize_with = "lenient::i64_lenient"
+    )]
+    pub contacts_sync: i64,
+}
+
+/// Request payload for `CHAT_PERSONAL_CONFIG (61)` (`g74.java:55`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatPersonalConfigRequest {
+    #[serde(rename = "chatId")]
+    pub chat_id: i64,
+    #[serde(rename = "hideNonContactBar")]
+    pub hide_non_contact_bar: bool,
+}
+
+/// Request payload for `CHAT_HIDE (196)` (`ru3.java:102`).
+/// Does not delete chat message history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatHideRequest {
+    #[serde(rename = "chatId")]
+    pub chat_id: i64,
+}
+
+/// Request payload for `CHAT_SUGGEST (300)` (`hr3.java:319`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ChatSuggestRequest {
+    #[serde(rename = "chatId", default, skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<i64>,
+    #[serde(rename = "folderId", default, skip_serializing_if = "Option::is_none")]
+    pub folder_id: Option<String>,
+    #[serde(rename = "userChatIds", default, skip_serializing_if = "Vec::is_empty")]
+    pub user_chat_ids: Vec<i64>,
+}
+
+/// Lenient response payload for `CHAT_SUGGEST (300)`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ChatSuggestResponse {
+    #[serde(default, deserialize_with = "lenient::vec_skip_invalid")]
+    pub chats: Vec<Chat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw: Option<rmpv::Value>,
+}
+
+/// Request payload for `CHAT_BOT_COMMANDS (144)` (`o1k.java:464`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatBotCommandsRequest {
+    #[serde(rename = "chatId")]
+    pub chat_id: i64,
+}
+
+/// Bot command menu entry (lenient).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BotCommand {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Response payload for `CHAT_BOT_COMMANDS (144)`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ChatBotCommandsResponse {
+    #[serde(default, deserialize_with = "lenient::vec_skip_invalid")]
+    pub commands: Vec<BotCommand>,
+}
+
+/// Request payload for `BOT_INFO (145)` (`lc1.java:66`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotInfoRequest {
+    #[serde(rename = "botId")]
+    pub bot_id: i64,
+}
+
+/// Response payload for `BOT_INFO (145)` (lenient container).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct BotInfoResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commands: Option<Vec<BotCommand>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
