@@ -4,9 +4,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "json-store")]
+use max_client::JsonFileStore;
 use max_client::{
-    BoxedTransport, ClientError, JsonFileStore, MaxClient, MemoryStore, SendMessageBuilder,
-    SessionRecord, SessionStore, TransportConnector, Update,
+    BoxedTransport, ClientError, MaxClient, MemoryStore, SendMessageBuilder, SessionRecord,
+    SessionStore, TransportConnector, Update,
 };
 use max_proto::payload::{
     Chat, Contact, Folder, FoldersGetResponse, LoginResponse, Message, MsgSendRequest,
@@ -464,6 +466,7 @@ async fn send_retries_once_on_not_ready_and_fail_login_token_emits_session_expir
     client.shutdown().await;
 }
 
+#[cfg(feature = "json-store")]
 #[test]
 fn json_file_store_writes_atomically_without_tmp_leftovers() {
     let dir = std::env::temp_dir().join(format!("max_client_test_{}", std::process::id()));
@@ -3606,3 +3609,6 @@ mod calls_stories;
 
 #[path = "mock_client/stabilization.rs"]
 mod stabilization;
+
+#[path = "mock_client/rel_140.rs"]
+mod rel_140;

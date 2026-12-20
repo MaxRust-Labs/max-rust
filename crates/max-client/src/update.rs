@@ -1,10 +1,10 @@
 use std::time::Duration;
 
 use max_proto::payload::{
-    Chat, LoginResponse, NotifCallHistory, NotifCallStart, NotifCallbackAnswer, NotifFolders,
-    NotifMark, NotifMessage, NotifMsgDelayed, NotifMsgDelete, NotifMsgReactionsChanged,
-    NotifMsgYouReacted, NotifPresence, NotifProfile, NotifStoriesUpdate, NotifTranscription,
-    NotifTyping, TamError,
+    Chat, LoginResponse, NotifAttach, NotifCallHistory, NotifCallStart, NotifCallbackAnswer,
+    NotifFolders, NotifMark, NotifMessage, NotifMsgDelayed, NotifMsgDelete, NotifMsgDeleteRange,
+    NotifMsgReactionsChanged, NotifMsgYouReacted, NotifPresence, NotifProfile, NotifStoriesUpdate,
+    NotifTranscription, NotifTyping, TamError,
 };
 use max_proto::Opcode;
 use serde::Serialize;
@@ -30,6 +30,8 @@ pub enum Update {
         message: Box<max_proto::payload::Message>,
     },
     MessagesDeleted(NotifMsgDelete),
+    MessagesDeletedRange(Box<NotifMsgDeleteRange>),
+    AttachUpdated(NotifAttach),
     Typing(NotifTyping),
     ReadMark(NotifMark),
     ChatUpdated(Box<Chat>),

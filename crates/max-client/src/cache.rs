@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 use max_proto::payload::{
     CallHistoryEntry, Chat, Contact, Folder, LoginResponse, Message, MessageLink,
     MessageReactionInfo, NotifFolders, NotifMark, NotifMessage, NotifMsgDelete,
-    NotifMsgReactionsChanged, NotifMsgYouReacted, NotifPresence, NotifProfile, NotifTyping,
-    Presence,
+    NotifMsgDeleteRange, NotifMsgReactionsChanged, NotifMsgYouReacted, NotifPresence, NotifProfile,
+    NotifTyping, Presence,
 };
 use serde::Serialize;
 
@@ -142,6 +142,8 @@ pub struct ClientCache {
     pub typing: HashMap<i64, Vec<TypingEntry>>,
     #[serde(skip)]
     pub deleted_tombstones: HashMap<i64, HashSet<i64>>,
+    #[serde(skip)]
+    pub deleted_ranges: HashMap<i64, Vec<(i64, i64)>>,
     #[serde(skip)]
     pub(crate) left_chats: HashSet<i64>,
     #[serde(skip)]
@@ -604,6 +606,105 @@ impl ClientCache {
         }
     }
 
+    pub fn record_deleted_range(&mut self, chat_id: i64, start_time: i64, end_time: i64) {
+        if end_time < start_time || end_time == 0 {
+            return;
+        }
+        let ranges = self.deleted_ranges.entry(chat_id).or_default();
+        if !ranges.contains(&(start_time, end_time)) {
+            ranges.push((start_time, end_time));
+        }
+    }
+
+    pub fn is_in_deleted_range(&self, chat_id: i64, time: i64) -> bool {
+        self.deleted_ranges.get(&chat_id).is_some_and(|ranges| {
+            ranges
+                .iter()
+                .any(|&(start, end)| time >= start && time <= end)
+        })
+    }
+
+    /// Apply `NOTIF_MSG_DELETE_RANGE (140)` in standard delete mode.
+    ///
+    /// Comment-thread events (`post_id != 0`) are ignored here so they cannot mutate
+    /// main-chat history or previews.
+    pub fn apply_notif_delete_range(&mut self, notif: &NotifMsgDeleteRange) {
+        let Some(chat_snapshot) = notif.chat.as_ref() else {
+            return;
+        };
+        if notif.is_comment_thread() || notif.end_time < notif.start_time || notif.end_time == 0 {
+            return;
+        }
+        let chat_id = chat_snapshot.id;
+        let start = notif.start_time;
+        let end = notif.end_time;
+        self.record_deleted_range(chat_id, start, end);
+
+        let removed_ids: Vec<i64> = if let Some(list) = self.messages.get_mut(&chat_id) {
+            let mut ids = Vec::new();
+            for cm in list.iter() {
+                if cm.msg.time >= start && cm.msg.time <= end && cm.msg.id != 0 {
+                    ids.push(cm.msg.id);
+                }
+            }
+            list.retain(|cm| !(cm.msg.time >= start && cm.msg.time <= end));
+            ids
+        } else {
+            Vec::new()
+        };
+        if !removed_ids.is_empty() {
+            let tombstones = self.deleted_tombstones.entry(chat_id).or_default();
+            tombstones.extend(removed_ids.iter().copied());
+        }
+
+        // Update chat snapshot metadata without resurrecting deleted messages.
+        self.upsert_chat(chat_snapshot.clone());
+
+        let new_last = self.latest_non_tombstoned_message(chat_id);
+        let id_set: HashSet<i64> = removed_ids.into_iter().collect();
+        if let Some(chat) = self.chats.get_mut(&chat_id) {
+            let last_removed = chat
+                .last_message
+                .as_ref()
+                .is_some_and(|m| (m.time >= start && m.time <= end) || id_set.contains(&m.id));
+            if last_removed {
+                chat.last_message = new_last;
+            }
+            let pinned_removed = chat
+                .pinned_message
+                .as_ref()
+                .is_some_and(|m| (m.time >= start && m.time <= end) || id_set.contains(&m.id));
+            if pinned_removed {
+                chat.pinned_message = None;
+            }
+        }
+    }
+
+    /// Apply `NOTIF_MSG_DELETE_RANGE (140)` in anti-delete mode (`preserve_deleted_messages = true`).
+    pub fn apply_notif_delete_range_preserving(
+        &mut self,
+        notif: &NotifMsgDeleteRange,
+        deleted_at_ms: i64,
+    ) {
+        let Some(chat_snapshot) = notif.chat.as_ref() else {
+            return;
+        };
+        if notif.is_comment_thread() || notif.end_time < notif.start_time || notif.end_time == 0 {
+            return;
+        }
+        let chat_id = chat_snapshot.id;
+        let start = notif.start_time;
+        let end = notif.end_time;
+        if let Some(list) = self.messages.get_mut(&chat_id) {
+            for cm in list.iter_mut() {
+                if cm.msg.time >= start && cm.msg.time <= end {
+                    cm.deleted_remotely_at.get_or_insert(deleted_at_ms);
+                }
+            }
+        }
+        self.upsert_chat(chat_snapshot.clone());
+    }
+
     /// Insert an optimistic outgoing message immediately when the user initiates send.
     pub fn add_optimistic_message(
         &mut self,
@@ -760,18 +861,16 @@ impl ClientCache {
                 incoming.participants_count = existing.participants_count;
             }
         }
-        if incoming
-            .last_message
-            .as_ref()
-            .is_some_and(|m| m.id != 0 && self.is_tombstoned(chat_id, m.id))
-        {
+        if incoming.last_message.as_ref().is_some_and(|m| {
+            (m.id != 0 && self.is_tombstoned(chat_id, m.id))
+                || self.is_in_deleted_range(chat_id, m.time)
+        }) {
             incoming.last_message = self.latest_non_tombstoned_message(chat_id);
         }
-        if incoming
-            .pinned_message
-            .as_ref()
-            .is_some_and(|m| m.id != 0 && self.is_tombstoned(chat_id, m.id))
-        {
+        if incoming.pinned_message.as_ref().is_some_and(|m| {
+            (m.id != 0 && self.is_tombstoned(chat_id, m.id))
+                || self.is_in_deleted_range(chat_id, m.time)
+        }) {
             incoming.pinned_message = None;
         }
         self.chats.insert(chat_id, incoming);
@@ -834,7 +933,10 @@ impl ClientCache {
         self.messages.get(&chat_id).and_then(|list| {
             list.iter()
                 .rev()
-                .find(|m| !self.is_tombstoned(chat_id, m.msg.id))
+                .find(|m| {
+                    !self.is_tombstoned(chat_id, m.msg.id)
+                        && !self.is_in_deleted_range(chat_id, m.msg.time)
+                })
                 .map(|m| m.msg.clone())
         })
     }
@@ -849,10 +951,8 @@ impl ClientCache {
         mut entry: CachedMessage,
     ) -> MessageUpsertOutcome {
         if entry.msg.id != 0
-            && self
-                .deleted_tombstones
-                .get(&chat_id)
-                .is_some_and(|set| set.contains(&entry.msg.id))
+            && (self.is_tombstoned(chat_id, entry.msg.id)
+                || self.is_in_deleted_range(chat_id, entry.msg.time))
         {
             return MessageUpsertOutcome::IgnoredTombstone;
         }

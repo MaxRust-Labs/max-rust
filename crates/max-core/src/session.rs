@@ -7,11 +7,11 @@ use max_proto::payload::{
     AuthResponse, Chat, ChatHistoryRequest, ChatHistoryResponse, ChatMarkRequest, ChatMarkResponse,
     Contact, ContactInfoRequest, ContactInfoResponse, LoginRequest, LoginResponse,
     MsgDeleteRequest, MsgDeleteResponse, MsgEditRequest, MsgEditResponse, MsgSendRequest,
-    MsgSendResponse, MsgTypingRequest, NotifCallHistory, NotifCallStart, NotifCallbackAnswer,
-    NotifChat, NotifFolders, NotifMark, NotifMessage, NotifMsgDelayed, NotifMsgDelete,
-    NotifMsgReactionsChanged, NotifMsgYouReacted, NotifPresence, NotifProfile, NotifStoriesUpdate,
-    NotifTranscription, NotifTyping, PingRequest, SessionInitRequest, SessionInitResponse,
-    TamError,
+    MsgSendResponse, MsgTypingRequest, NotifAttach, NotifCallHistory, NotifCallStart,
+    NotifCallbackAnswer, NotifChat, NotifFolders, NotifMark, NotifMessage, NotifMsgDelayed,
+    NotifMsgDelete, NotifMsgDeleteRange, NotifMsgReactionsChanged, NotifMsgYouReacted,
+    NotifPresence, NotifProfile, NotifStoriesUpdate, NotifTranscription, NotifTyping, PingRequest,
+    SessionInitRequest, SessionInitResponse, TamError,
 };
 use max_proto::{Opcode, Packet, PacketCmd};
 
@@ -77,6 +77,8 @@ pub enum SessionEvent {
     ReadMarkUpdate(NotifMark),
     ChatUpdated(Box<Chat>),
     IncomingMessagesDeleted(NotifMsgDelete),
+    IncomingMessagesDeletedRange(Box<NotifMsgDeleteRange>),
+    AttachUpdated(NotifAttach),
     PresenceUpdate(NotifPresence),
     ReactionsChanged(NotifMsgReactionsChanged),
     YouReacted(NotifMsgYouReacted),
@@ -677,6 +679,18 @@ impl MobileSession {
                 Ok(vec![SessionAction::Event(
                     SessionEvent::IncomingMessagesDeleted(notif),
                 )])
+            }
+            Opcode::NotifMsgDeleteRange => {
+                let notif: NotifMsgDeleteRange = packet.decode_msgpack()?;
+                Ok(vec![SessionAction::Event(
+                    SessionEvent::IncomingMessagesDeletedRange(Box::new(notif)),
+                )])
+            }
+            Opcode::NotifAttach => {
+                let notif: NotifAttach = packet.decode_msgpack()?;
+                Ok(vec![SessionAction::Event(SessionEvent::AttachUpdated(
+                    notif,
+                ))])
             }
             Opcode::NotifPresence => {
                 let notif: NotifPresence = packet.decode_msgpack()?;

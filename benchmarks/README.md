@@ -7,6 +7,8 @@ Synthetic benchmark suite for MaxRust.
 
 ## Run `bench_suite` (`B01`–`B30`)
 
+> **BM-09 series separation:** Legacy standalone binaries `b17`–`b20` (removed in `0.13.0`) measured different scenarios than `bench_suite` IDs `B17`–`B20` (SQLite open, v1→v5/v6 migration, outbox cycle, equal-timestamp pagination). Never merge legacy `b17`–`b20` runs with `bench_suite` `B17`–`B20` in one time series.
+
 ```powershell
 # List all 30 benchmarks in order
 cargo run --release --manifest-path benchmarks/harness/Cargo.toml --bin bench_suite -- --list

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.14.0
+
+- **Q01 (`mock_client` feature matrix & CI):** Gated `JsonFileStore` import and `json_file_store_writes_atomically_without_tmp_leftovers` behind `#[cfg(feature = "json-store")]` in `crates/max-client/tests/mock_client.rs`, and added the 3-mode matrix (`--no-default-features`, `--no-default-features --features sqlite`, default) to `.github/workflows/ci.yml`.
+- **EV01 (`NOTIF_MSG_DELETE_RANGE = 140`):** Added `NotifMsgDeleteRange` (`max-proto`, `dtd.java:18`), `SessionEvent::IncomingMessagesDeletedRange`, `Update::MessagesDeletedRange`, `ClientCache::deleted_ranges` anti-resurrection and both standard/preserve handlers (ignoring `post_id != 0` comment threads so main-chat previews are isolated), and additive SQLite schema **v6** (`deleted_message_ranges` table with FTS5 sync and reopen recovery).
+- **CHAT01 (`CHATS_LIST = 53`):** Added `ChatsListRequest` / `ChatsListResponse` (`rl4.java:63`, `am4.java:7`) and `ChatsApi::list_page` / `list_all_deduped` with chat-ID deduplication and loop termination on `marker == 0` or repeated markers.
+- **MEDIA01 (`CHAT_MEDIA = 51`):** Added `ChatMediaRequest` / `ChatMediaResponse` (`hr3.java:435`, `jz3.java:7`) and `ChatsApi::get_media` without mutating cached chat history.
+- **EV02 (`NOTIF_ATTACH = 136`):** Added `NotifAttach` (`zqd.java:36`), `SessionEvent::AttachUpdated`, and `Update::AttachUpdated`.
+- **CHAT02 (`CHAT_CHECK_LINK = 56`):** Added `ChatCheckLinkType` / `ChatCheckLinkRequest` (`wu4.java:39`, `lza.java:6`) and `ChatsApi::check_link` without joining.
+- **BM-09:** Documented separation between legacy standalone `b17`–`b20` binaries and unified `bench_suite` (`B17`–`B20`) in `benchmarks/README.md`.
+- **Compatibility & rollback:** SQLite schema v6 is additive (`CREATE TABLE IF NOT EXISTS`). To roll back, restore the previous SDK revision and lockfile.
+
 ## 0.13.0
 
 - **0.12.0 (calls & stories, bundled in 0.13.0):**
