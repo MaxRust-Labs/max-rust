@@ -4,12 +4,13 @@ use max_proto::payload::{
     ChatLinkCreateRequest, ChatLinkCreateResponse, ChatLinkDeleteRequest, ChatLinksListRequest,
     ChatLinksListResponse, ChatMediaRequest, ChatMediaResponse, ChatMembersRequest,
     ChatMembersResponse, ChatMembersUpdateRequest, ChatMembersUpdateResponse,
-    ChatPinSetVisibilityRequest, ChatSearchRequest, ChatSearchResponse, ChatSubscribeRequest,
-    ChatUpdateRequest, ChatUpdateResponse, ChatsListRequest, ChatsListResponse,
-    GetCommentsUpdatesRequest, GetCommentsUpdatesResponse, GetPinnedMessageStatesRequest,
-    GetPinnedMessageStatesResponse, LinkInfoRequest, LinkInfoResponse, PinnedAction,
-    PinnedMessageUpdateV2Request, PinnedMessagesGetRequest, PinnedMessagesGetResponse,
-    PinnedMessagesStateEnvelope, PublicSearchRequest, PublicSearchResponse,
+    ChatPinSetVisibilityRequest, ChatReactionsSettingsSetRequest, ChatReactionsSettingsSetResponse,
+    ChatSearchRequest, ChatSearchResponse, ChatSubscribeRequest, ChatUpdateRequest,
+    ChatUpdateResponse, ChatsListRequest, ChatsListResponse, GetCommentsUpdatesRequest,
+    GetCommentsUpdatesResponse, GetPinnedMessageStatesRequest, GetPinnedMessageStatesResponse,
+    LinkInfoRequest, LinkInfoResponse, PinnedAction, PinnedMessageUpdateV2Request,
+    PinnedMessagesGetRequest, PinnedMessagesGetResponse, PinnedMessagesStateEnvelope,
+    PublicSearchRequest, PublicSearchResponse,
 };
 use max_proto::Opcode;
 
@@ -546,6 +547,16 @@ impl<'a> ChatsApi<'a> {
         let req = ChatPinSetVisibilityRequest { chat_id, show };
         self.client
             .raw_rpc_unit(Opcode::ChatPinSetVisibility, &req)
+            .await
+    }
+
+    /// Update chat reaction settings via `CHAT_REACTIONS_SETTINGS_SET (257)` (`dg4.java:169`).
+    pub async fn set_reactions_settings(
+        &self,
+        req: &ChatReactionsSettingsSetRequest,
+    ) -> Result<ChatReactionsSettingsSetResponse, ClientError> {
+        self.client
+            .raw_rpc(Opcode::ChatReactionsSettingsSet, req)
             .await
     }
 
