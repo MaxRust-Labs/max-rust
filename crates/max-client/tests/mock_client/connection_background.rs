@@ -13,7 +13,9 @@ impl TempDbPath {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        Self(std::env::temp_dir().join(format!("max_rust_{name}_{}_{nanos}.db", std::process::id())))
+        Self(
+            std::env::temp_dir().join(format!("max_rust_{name}_{}_{nanos}.db", std::process::id())),
+        )
     }
 }
 
@@ -70,9 +72,13 @@ fn l01_incoming_events_dedup_silent_and_typing_ttl() {
         },
         t0,
     );
-    assert!(cache.typing_label(77, t0 + Duration::from_secs(5)).is_some());
+    assert!(cache
+        .typing_label(77, t0 + Duration::from_secs(5))
+        .is_some());
     cache.prune_expired(t0 + Duration::from_secs(7));
-    assert!(cache.typing_label(77, t0 + Duration::from_secs(7)).is_none());
+    assert!(cache
+        .typing_label(77, t0 + Duration::from_secs(7))
+        .is_none());
 }
 
 #[cfg(feature = "sqlite")]

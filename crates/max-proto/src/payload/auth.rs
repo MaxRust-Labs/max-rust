@@ -170,7 +170,14 @@ pub struct AuthRequestResponse {
 impl fmt::Debug for AuthRequestResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AuthRequestResponse")
-            .field("token", &if self.token.is_empty() { "" } else { "[REDACTED]" })
+            .field(
+                "token",
+                &if self.token.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
             .field("code_length", &self.code_length)
             .field("alt_action_duration", &self.alt_action_duration)
             .field("request_max_duration", &self.request_max_duration)
@@ -225,7 +232,14 @@ pub struct TokenAttr {
 impl fmt::Debug for TokenAttr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TokenAttr")
-            .field("token", &if self.token.is_empty() { "" } else { "[REDACTED]" })
+            .field(
+                "token",
+                &if self.token.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
             .field("token_ttl", &self.token_ttl)
             .finish()
     }
@@ -335,7 +349,14 @@ pub struct AuthCreateTrackResponse {
 impl fmt::Debug for AuthCreateTrackResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AuthCreateTrackResponse")
-            .field("track_id", &if self.track_id.is_empty() { "" } else { "[REDACTED]" })
+            .field(
+                "track_id",
+                &if self.track_id.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
             .finish()
     }
 }
@@ -480,7 +501,11 @@ pub struct AuthConfirmRequest {
     pub last_name: Option<String>,
     #[serde(rename = "photoId", default, skip_serializing_if = "Option::is_none")]
     pub photo_id: Option<i64>,
-    #[serde(rename = "avatarType", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "avatarType",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub avatar_type: Option<String>,
 }
 
@@ -528,7 +553,14 @@ pub struct AuthConfirmResponse {
 impl fmt::Debug for AuthConfirmResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AuthConfirmResponse")
-            .field("token", &if self.token.is_empty() { "" } else { "[REDACTED]" })
+            .field(
+                "token",
+                &if self.token.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
             .field("token_type", &self.token_type)
             .field("profile", &self.profile)
             .finish()
@@ -646,12 +678,14 @@ mod tests {
             request_type: AuthRequestType::StartAuth,
             mode: None,
         };
-        let pkt = Packet::from_msgpack(PacketCmd::RequestOrNotif, 2, Opcode::AuthRequest, &req).unwrap();
+        let pkt =
+            Packet::from_msgpack(PacketCmd::RequestOrNotif, 2, Opcode::AuthRequest, &req).unwrap();
         let decoded: AuthRequest = pkt.decode_msgpack().unwrap();
         assert_eq!(decoded, req);
 
         let login = LoginRequest::fresh("secret_token_123", true);
-        let pkt = Packet::from_msgpack(PacketCmd::RequestOrNotif, 3, Opcode::Login, &login).unwrap();
+        let pkt =
+            Packet::from_msgpack(PacketCmd::RequestOrNotif, 3, Opcode::Login, &login).unwrap();
         let decoded: LoginRequest = pkt.decode_msgpack().unwrap();
         assert_eq!(decoded, login);
     }
@@ -665,7 +699,8 @@ mod tests {
             request_type: AuthRequestType::StartAuth,
             mode: Some(blob.clone()),
         };
-        let pkt = Packet::from_msgpack(PacketCmd::RequestOrNotif, 4, Opcode::AuthRequest, &req).unwrap();
+        let pkt =
+            Packet::from_msgpack(PacketCmd::RequestOrNotif, 4, Opcode::AuthRequest, &req).unwrap();
         // Verify raw MsgPack contains key "mode" followed by bin8 header 0xC4 0x60 + 96 bytes
         let mut expected_fragment = vec![0xA4, b'm', b'o', b'd', b'e', 0xC4, 0x60];
         expected_fragment.extend_from_slice(&blob);
@@ -680,7 +715,8 @@ mod tests {
 
         let mut login = LoginRequest::fresh("tok", true);
         login.chat_cache_fingerprint = Some(blob.clone());
-        let pkt = Packet::from_msgpack(PacketCmd::RequestOrNotif, 5, Opcode::Login, &login).unwrap();
+        let pkt =
+            Packet::from_msgpack(PacketCmd::RequestOrNotif, 5, Opcode::Login, &login).unwrap();
         let val = pkt.decode_value().unwrap();
         let map = val.as_map().unwrap();
         let fp = map
@@ -688,7 +724,11 @@ mod tests {
             .find(|(k, _)| k.as_str() == Some("chatCacheFingerprint"))
             .map(|(_, v)| v)
             .expect("missing chatCacheFingerprint key");
-        assert_eq!(fp.as_slice(), Some(blob.as_slice()), "expected MsgPack Binary value");
+        assert_eq!(
+            fp.as_slice(),
+            Some(blob.as_slice()),
+            "expected MsgPack Binary value"
+        );
         let decoded: LoginRequest = pkt.decode_msgpack().unwrap();
         assert_eq!(decoded, login);
     }
@@ -777,13 +817,22 @@ mod tests {
         assert!(!check_dbg.contains("verify_secret_tok"));
         assert!(!check_dbg.contains("123456"));
 
-        let set_2fa = AuthSetTwoFaRequest::set_password("track_2fa_secret", "new_pass_777", Some("hint".into()));
+        let set_2fa = AuthSetTwoFaRequest::set_password(
+            "track_2fa_secret",
+            "new_pass_777",
+            Some("hint".into()),
+        );
         let set_dbg = format!("{set_2fa:?}");
         assert!(!set_dbg.contains("track_2fa_secret"));
         assert!(!set_dbg.contains("new_pass_777"));
 
-        let pkt = Packet::from_msgpack(PacketCmd::RequestOrNotif, 9, Opcode::AuthSetTwoFa, &set_2fa).unwrap();
-        assert_eq!(pkt.decode_msgpack::<AuthSetTwoFaRequest>().unwrap(), set_2fa);
+        let pkt =
+            Packet::from_msgpack(PacketCmd::RequestOrNotif, 9, Opcode::AuthSetTwoFa, &set_2fa)
+                .unwrap();
+        assert_eq!(
+            pkt.decode_msgpack::<AuthSetTwoFaRequest>().unwrap(),
+            set_2fa
+        );
 
         let details = AuthTwoFaDetailsResponse {
             password: Some(AuthTwoFaPasswordInfo {
@@ -792,7 +841,16 @@ mod tests {
                 email: Some("u***@example.com".into()),
             }),
         };
-        let pkt = Packet::from_msgpack(PacketCmd::ResponseOk, 10, Opcode::AuthTwoFaDetails, &details).unwrap();
-        assert_eq!(pkt.decode_msgpack::<AuthTwoFaDetailsResponse>().unwrap(), details);
+        let pkt = Packet::from_msgpack(
+            PacketCmd::ResponseOk,
+            10,
+            Opcode::AuthTwoFaDetails,
+            &details,
+        )
+        .unwrap();
+        assert_eq!(
+            pkt.decode_msgpack::<AuthTwoFaDetailsResponse>().unwrap(),
+            details
+        );
     }
 }

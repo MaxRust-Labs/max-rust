@@ -14,9 +14,9 @@ use max_proto::{Opcode, Packet};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{debug, info, warn};
 
+use crate::cache::ClientCache;
 #[cfg(feature = "sqlite")]
 use crate::cache::{CachedMessage, SendStatus};
-use crate::cache::ClientCache;
 use crate::config::ClientConfig;
 use crate::error::ClientError;
 #[cfg(feature = "sqlite")]
@@ -185,6 +185,9 @@ enum DbWriteOp {
     },
     FoldersUpdated {
         notif: max_proto::payload::NotifFolders,
+    },
+    CallHistoryUpdated {
+        calls: Vec<max_proto::payload::CallHistoryEntry>,
     },
 }
 
@@ -358,6 +361,13 @@ fn spawn_db_writer(
                         sqlite
                             .save_folders(notif.folder_sync, &notif.folders, &notif.folders_order)
                             .await,
+                    );
+                }
+                DbWriteOp::CallHistoryUpdated { calls } => {
+                    report_storage_error(
+                        &shared,
+                        "upsert_call_history",
+                        sqlite.upsert_call_history(&calls).await,
                     );
                 }
             }
@@ -1500,9 +1510,31 @@ async fn handle_session_event(
             let _ = rt.shared.updates_tx.send(Update::StoriesUpdated(notif));
         }
         SessionEvent::CallStart(notif) => {
+            if let Ok(mut cache) = rt.shared.cache.write() {
+                cache.apply_call_signal(
+                    &notif.conversation_id,
+                    crate::cache::CallLifecycleState::Ringing,
+                );
+            }
             let _ = rt.shared.updates_tx.send(Update::IncomingCall(notif));
         }
         SessionEvent::CallHistoryUpdated(notif) => {
+            if let Ok(mut cache) = rt.shared.cache.write() {
+                for entry in &notif.calls {
+                    cache.apply_call_history_entry(entry.clone());
+                }
+            }
+            #[cfg(feature = "sqlite")]
+            if let Some(db_tx) = &rt.db_tx {
+                if let Err(err) = db_tx
+                    .send(DbWriteOp::CallHistoryUpdated {
+                        calls: notif.calls.clone(),
+                    })
+                    .await
+                {
+                    warn!(error = %err, "failed to enqueue call history sqlite write");
+                }
+            }
             let _ = rt.shared.updates_tx.send(Update::CallHistoryUpdated(notif));
         }
         SessionEvent::CallbackAnswer(notif) => {

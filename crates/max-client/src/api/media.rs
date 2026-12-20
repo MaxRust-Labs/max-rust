@@ -424,7 +424,8 @@ impl<'a> MediaApi<'a> {
         let photo_token = extract_photo_token(&json).ok_or_else(|| {
             ClientError::Http(format!("PHOTO_UPLOAD response missing photo token: {json}"))
         })?;
-        let mut builder = SendMessageBuilder::new(chat_id).attach(OutgoingAttach::photo(photo_token));
+        let mut builder =
+            SendMessageBuilder::new(chat_id).attach(OutgoingAttach::photo(photo_token));
         if let Some(text) = caption {
             builder = builder.text(text);
         }
@@ -501,8 +502,12 @@ impl<'a> MediaApi<'a> {
     ) -> Result<MsgSendResponse, ClientError> {
         validate_voice_input(&audio_bytes, wave.as_deref(), duration_ms)?;
         let (audio_id, token) = self.upload_file_bytes(filename, audio_bytes).await?;
-        let builder = SendMessageBuilder::new(chat_id)
-            .attach(OutgoingAttach::audio(Some(audio_id), token, wave, duration_ms));
+        let builder = SendMessageBuilder::new(chat_id).attach(OutgoingAttach::audio(
+            Some(audio_id),
+            token,
+            wave,
+            duration_ms,
+        ));
         self.client.messages().send(builder).await
     }
 
@@ -619,8 +624,7 @@ impl<'a> MediaApi<'a> {
                 Ok(n) => return Ok((quality, n)),
                 Err(err) => {
                     let (status, client_err) = *err;
-                    if can_refresh
-                        && status.is_some_and(|s| matches!(s.as_u16(), 403 | 404 | 410))
+                    if can_refresh && status.is_some_and(|s| matches!(s.as_u16(), 403 | 404 | 410))
                     {
                         can_refresh = false;
                         continue;
@@ -1275,7 +1279,11 @@ mod tests {
         wav.extend_from_slice(b"data");
         wav.extend_from_slice(&data_size.to_le_bytes());
         for i in 0..num_samples {
-            let s = if (i / 10) % 2 == 0 { 12000i16 } else { -12000i16 };
+            let s = if (i / 10) % 2 == 0 {
+                12000i16
+            } else {
+                -12000i16
+            };
             wav.extend_from_slice(&s.to_le_bytes());
         }
 
@@ -1348,8 +1356,14 @@ mod tests {
     #[test]
     fn f03_select_video_url_prefers_requested_and_falls_back_cleanly() {
         let mut urls = std::collections::BTreeMap::new();
-        urls.insert("MP4_360".to_owned(), "https://cdn.example/360.mp4".to_owned());
-        urls.insert("MP4_720".to_owned(), "https://cdn.example/720.mp4".to_owned());
+        urls.insert(
+            "MP4_360".to_owned(),
+            "https://cdn.example/360.mp4".to_owned(),
+        );
+        urls.insert(
+            "MP4_720".to_owned(),
+            "https://cdn.example/720.mp4".to_owned(),
+        );
         urls.insert("BAD".to_owned(), "ftp://invalid".to_owned());
         let resp = VideoPlayResponse {
             urls,
@@ -1397,8 +1411,12 @@ mod tests {
     async fn v02_v03_reject_empty_and_corrupt_inputs_without_leaving_temp_dirs() {
         assert!(encode_voice_opus(&[], "wav").await.is_err());
         assert!(encode_video_circle_mp4(&[], "mp4").await.is_err());
-        assert!(encode_voice_opus(b"not a valid audio file", "wav").await.is_err());
-        assert!(encode_video_circle_mp4(b"not a valid video file", "mp4").await.is_err());
+        assert!(encode_voice_opus(b"not a valid audio file", "wav")
+            .await
+            .is_err());
+        assert!(encode_video_circle_mp4(b"not a valid video file", "mp4")
+            .await
+            .is_err());
 
         // Verify TempDirGuard deterministically removes its directory on drop without racing sibling tests.
         let guard_path = {
@@ -1408,6 +1426,10 @@ mod tests {
             tokio::fs::write(p.join("part.bin"), b"tmp").await.unwrap();
             p
         };
-        assert!(!guard_path.exists(), "TempDirGuard leaked {}", guard_path.display());
+        assert!(
+            !guard_path.exists(),
+            "TempDirGuard leaked {}",
+            guard_path.display()
+        );
     }
 }

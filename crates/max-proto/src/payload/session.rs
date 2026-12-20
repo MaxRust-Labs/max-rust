@@ -191,7 +191,8 @@ mod tests {
             client_session_id: 123456789,
             mt_instance_id: None,
         };
-        let pkt = Packet::from_msgpack(PacketCmd::RequestOrNotif, 1, Opcode::SessionInit, &req).unwrap();
+        let pkt =
+            Packet::from_msgpack(PacketCmd::RequestOrNotif, 1, Opcode::SessionInit, &req).unwrap();
         let wire = pkt.encode().unwrap();
         let decoded_pkt = Packet::decode(&wire).unwrap();
         let decoded_req: SessionInitRequest = decoded_pkt.decode_msgpack().unwrap();

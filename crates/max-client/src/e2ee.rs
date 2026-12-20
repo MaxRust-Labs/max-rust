@@ -110,7 +110,11 @@ impl E2eeManager {
         self.peer_keys.read().unwrap().get(&peer_id).copied()
     }
 
-    fn derive_cipher(&self, peer_pub_bytes: [u8; 32], chat_id: i64) -> Result<ChaCha20Poly1305, ClientError> {
+    fn derive_cipher(
+        &self,
+        peer_pub_bytes: [u8; 32],
+        chat_id: i64,
+    ) -> Result<ChaCha20Poly1305, ClientError> {
         let peer_pub = PublicKey::from(peer_pub_bytes);
         let shared = self.secret.diffie_hellman(&peer_pub);
         let hk = Hkdf::<Sha256>::new(Some(&chat_id.to_be_bytes()), shared.as_bytes());

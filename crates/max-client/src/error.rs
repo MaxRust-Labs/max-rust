@@ -74,7 +74,10 @@ impl ClientError {
                 !err.is_retryable()
                     && !err.is_session_expired()
                     && !err.is_proto_state()
-                    && !matches!(err.kind(), ApiErrorKind::RateLimited | ApiErrorKind::NotReady)
+                    && !matches!(
+                        err.kind(),
+                        ApiErrorKind::RateLimited | ApiErrorKind::NotReady
+                    )
             }
             _ => false,
         }

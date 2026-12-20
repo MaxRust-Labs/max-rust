@@ -10,7 +10,8 @@ use max_proto::payload::{
     MsgSendResponse, MsgTypingRequest, NotifCallHistory, NotifCallStart, NotifCallbackAnswer,
     NotifChat, NotifFolders, NotifMark, NotifMessage, NotifMsgDelayed, NotifMsgDelete,
     NotifMsgReactionsChanged, NotifMsgYouReacted, NotifPresence, NotifProfile, NotifStoriesUpdate,
-    NotifTranscription, NotifTyping, PingRequest, SessionInitRequest, SessionInitResponse, TamError,
+    NotifTranscription, NotifTyping, PingRequest, SessionInitRequest, SessionInitResponse,
+    TamError,
 };
 use max_proto::{Opcode, Packet, PacketCmd};
 
@@ -39,7 +40,9 @@ pub enum SessionAction {
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
     Initialized(SessionInitResponse),
-    Pong { seq: u16 },
+    Pong {
+        seq: u16,
+    },
     AuthCodeRequested(AuthRequestResponse),
     AuthVerified(AuthResponse),
     AuthPasswordVerified(AuthLoginCheckPasswordResponse),
@@ -241,7 +244,9 @@ impl MobileSession {
         body: &T,
     ) -> Result<(u16, Packet), CoreError> {
         if self.state == SessionState::Disconnected {
-            return Err(CoreError::InvalidState("cannot send RPC while disconnected"));
+            return Err(CoreError::InvalidState(
+                "cannot send RPC while disconnected",
+            ));
         }
         let seq = self.alloc_seq();
         let pkt = Packet::from_msgpack(PacketCmd::RequestOrNotif, seq, opcode, body)?;
@@ -256,7 +261,9 @@ impl MobileSession {
         payload: Vec<u8>,
     ) -> Result<(u16, Packet), CoreError> {
         if self.state == SessionState::Disconnected {
-            return Err(CoreError::InvalidState("cannot send RPC while disconnected"));
+            return Err(CoreError::InvalidState(
+                "cannot send RPC while disconnected",
+            ));
         }
         let seq = self.alloc_seq();
         let pkt = Packet::new(PacketCmd::RequestOrNotif, seq, opcode, payload);
@@ -291,9 +298,14 @@ impl MobileSession {
     }
 
     /// Queue a `PING (1)` keepalive frame.
-    pub fn request_ping(&mut self, interactive: Option<bool>) -> Result<Vec<SessionAction>, CoreError> {
+    pub fn request_ping(
+        &mut self,
+        interactive: Option<bool>,
+    ) -> Result<Vec<SessionAction>, CoreError> {
         if self.state == SessionState::Disconnected {
-            return Err(CoreError::InvalidState("cannot send PING while disconnected"));
+            return Err(CoreError::InvalidState(
+                "cannot send PING while disconnected",
+            ));
         }
         let seq = self.alloc_seq();
         let pkt = if interactive.is_some() {
@@ -351,7 +363,10 @@ impl MobileSession {
     }
 
     /// Submit SMS verification code (`AUTH (18)`) using the persisted checkpoint's `verify_token`.
-    pub fn submit_auth_code(&mut self, verify_code: String) -> Result<Vec<SessionAction>, CoreError> {
+    pub fn submit_auth_code(
+        &mut self,
+        verify_code: String,
+    ) -> Result<Vec<SessionAction>, CoreError> {
         if self.state != SessionState::Ready {
             return Err(CoreError::InvalidState(
                 "SESSION_INIT must complete before AUTH",
@@ -438,7 +453,9 @@ impl MobileSession {
             .record
             .login_token
             .clone()
-            .ok_or(CoreError::MissingCredential("no login_token in session record"))?;
+            .ok_or(CoreError::MissingCredential(
+                "no login_token in session record",
+            ))?;
 
         let mut req = LoginRequest::fresh(token, interactive);
         req.last_login = self.record.last_login_ms;
@@ -609,16 +626,14 @@ impl MobileSession {
                 };
                 self.handle_response_ok(pending, seq, packet)
             }
-            PacketCmd::Unknown(other) => Ok(vec![SessionAction::Event(
-                SessionEvent::ProtocolWarning(format!(
-                    "unrecognized cmd={other} for seq={seq}, opcode={opcode}"
-                )),
-            )]),
-            other => Ok(vec![SessionAction::Event(
-                SessionEvent::ProtocolWarning(format!(
-                    "unhandled cmd={other:?} for seq={seq}, opcode={opcode}"
-                )),
-            )]),
+            PacketCmd::Unknown(other) => {
+                Ok(vec![SessionAction::Event(SessionEvent::ProtocolWarning(
+                    format!("unrecognized cmd={other} for seq={seq}, opcode={opcode}"),
+                ))])
+            }
+            other => Ok(vec![SessionAction::Event(SessionEvent::ProtocolWarning(
+                format!("unhandled cmd={other:?} for seq={seq}, opcode={opcode}"),
+            ))]),
         }
     }
 
@@ -632,12 +647,8 @@ impl MobileSession {
             Opcode::NotifMessage => {
                 let notif: NotifMessage = packet.decode_msgpack()?;
                 let ack = notif.to_ack();
-                let ack_pkt = Packet::from_msgpack(
-                    PacketCmd::ResponseOk,
-                    seq,
-                    Opcode::NotifMessage,
-                    &ack,
-                )?;
+                let ack_pkt =
+                    Packet::from_msgpack(PacketCmd::ResponseOk, seq, Opcode::NotifMessage, &ack)?;
                 Ok(vec![
                     SessionAction::SendPacket(ack_pkt),
                     SessionAction::Event(SessionEvent::IncomingMessage(Box::new(notif))),
@@ -645,7 +656,9 @@ impl MobileSession {
             }
             Opcode::NotifTyping => {
                 let notif: NotifTyping = packet.decode_msgpack()?;
-                Ok(vec![SessionAction::Event(SessionEvent::TypingUpdate(notif))])
+                Ok(vec![SessionAction::Event(SessionEvent::TypingUpdate(
+                    notif,
+                ))])
             }
             Opcode::NotifMark => {
                 let notif: NotifMark = packet.decode_msgpack()?;
@@ -863,10 +876,12 @@ impl MobileSession {
             InFlightKind::Simple(Opcode::MsgTyping) => Ok(Vec::new()),
             InFlightKind::ChatHistory { chat_id } => {
                 let response: ChatHistoryResponse = packet.decode_msgpack()?;
-                Ok(vec![SessionAction::Event(SessionEvent::ChatHistoryLoaded {
-                    chat_id,
-                    response: Box::new(response),
-                })])
+                Ok(vec![SessionAction::Event(
+                    SessionEvent::ChatHistoryLoaded {
+                        chat_id,
+                        response: Box::new(response),
+                    },
+                )])
             }
             InFlightKind::MsgSend { chat_id, cid } => {
                 let response: MsgSendResponse = packet.decode_msgpack()?;
@@ -896,13 +911,11 @@ impl MobileSession {
                     response,
                 })])
             }
-            InFlightKind::RawRpc(op) => {
-                Ok(vec![SessionAction::Event(SessionEvent::RpcResponse {
-                    seq,
-                    opcode: op,
-                    result: Ok(packet),
-                })])
-            }
+            InFlightKind::RawRpc(op) => Ok(vec![SessionAction::Event(SessionEvent::RpcResponse {
+                seq,
+                opcode: op,
+                result: Ok(packet),
+            })]),
             InFlightKind::Simple(other) => {
                 let payload = packet.decode_value()?;
                 Ok(vec![SessionAction::Event(SessionEvent::Notification {
@@ -1112,7 +1125,11 @@ mod tests {
             Some(expected_attest.as_slice())
         );
         session2
-            .on_packet(Packet::empty(PacketCmd::ResponseOk, login_pkt.seq, Opcode::Login))
+            .on_packet(Packet::empty(
+                PacketCmd::ResponseOk,
+                login_pkt.seq,
+                Opcode::Login,
+            ))
             .unwrap();
         assert_eq!(session2.state(), SessionState::LoggedIn);
     }
@@ -1188,13 +1205,9 @@ mod tests {
             },
             ..Default::default()
         };
-        let incoming = Packet::from_msgpack(
-            PacketCmd::RequestOrNotif,
-            321,
-            Opcode::NotifMessage,
-            &notif,
-        )
-        .unwrap();
+        let incoming =
+            Packet::from_msgpack(PacketCmd::RequestOrNotif, 321, Opcode::NotifMessage, &notif)
+                .unwrap();
 
         let actions = session.on_packet(incoming).unwrap();
         assert_eq!(actions.len(), 2);
@@ -1426,7 +1439,9 @@ mod tests {
             )
             .unwrap();
 
-        let actions = session2.submit_auth_password("super_secret".to_owned()).unwrap();
+        let actions = session2
+            .submit_auth_password("super_secret".to_owned())
+            .unwrap();
         let pwd_pkt = match &actions[0] {
             SessionAction::SendPacket(p) => p.clone(),
             _ => panic!("expected SendPacket"),
@@ -1484,7 +1499,11 @@ mod tests {
 
         // Out-of-order responses
         let actions_nf = session
-            .on_packet(Packet::empty(PacketCmd::NotFound, seq_nf, Opcode::MsgReaction))
+            .on_packet(Packet::empty(
+                PacketCmd::NotFound,
+                seq_nf,
+                Opcode::MsgReaction,
+            ))
             .unwrap();
         assert!(matches!(
             actions_nf.as_slice(),
@@ -1583,13 +1602,8 @@ mod tests {
         };
         let actions = session
             .on_packet(
-                Packet::from_msgpack(
-                    PacketCmd::RequestOrNotif,
-                    0,
-                    Opcode::NotifFolders,
-                    &folders,
-                )
-                .unwrap(),
+                Packet::from_msgpack(PacketCmd::RequestOrNotif, 0, Opcode::NotifFolders, &folders)
+                    .unwrap(),
             )
             .unwrap();
         assert!(matches!(
@@ -1620,8 +1634,13 @@ mod tests {
         };
         let actions = session
             .on_packet(
-                Packet::from_msgpack(PacketCmd::RequestOrNotif, 0, Opcode::NotifMsgDelayed, &delayed)
-                    .unwrap(),
+                Packet::from_msgpack(
+                    PacketCmd::RequestOrNotif,
+                    0,
+                    Opcode::NotifMsgDelayed,
+                    &delayed,
+                )
+                .unwrap(),
             )
             .unwrap();
         assert!(matches!(

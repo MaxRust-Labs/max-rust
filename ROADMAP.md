@@ -4,7 +4,7 @@
 
 Standalone Rust SDK for MAX Mobile. MaxGram and MaxCLI use it directly. Official MAX, SDK and application versions change independently.
 
-**[v0.11.0](CHANGELOG.md)** · [0.2.0](docs/sdk-0.2.md) · [MaxGram](https://github.com/MaxRust-Labs/max-android/blob/main/ROADMAP.md)
+**[v0.13.0](CHANGELOG.md)** · [0.2.0](docs/sdk-0.2.md) · [MaxGram](https://github.com/MaxRust-Labs/max-android/blob/main/ROADMAP.md)
 
 A shared topic links related checks. The SDK milestone does not set a minimum dependency version. Test the pinned tag first. MaxGram releases independently. Keep the SDK tag and Cargo.lock unchanged for UI, navigation and local state changes. If Rust already supports the operation, extend the bridge in max-android and rebuild Kotlin bindings and .so from one revision. A new MaxRust tag is needed only for a confirmed SDK gap or defect with no suitable existing tag.
 
@@ -24,7 +24,28 @@ Steps below are planned increments leading to each minor. Tags identify releases
 | 0.10.1–0.10.5 | [0.11.0 · Sessions and privacy](docs/roadmap/0.11.0.md) | [0.11.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.11.0.md) |
 | 0.11.1–0.11.6 | [0.12.0 · Calls and stories](docs/roadmap/0.12.0.md) | [0.12.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.12.0.md) |
 | 0.12.1–0.12.5 | [0.13.0 · SDK stabilization](docs/roadmap/0.13.0.md) | [0.13.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/0.13.0.md) |
-| 0.13.1–0.13.6 | [1.0.0 · Stable public API](docs/roadmap/1.0.0.md) | [1.0.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/1.0.0.md) |
+| 0.13.1–0.13.5 | [0.14.0 · Chats, gallery and deleted ranges](docs/roadmap/0.14.0.md) | — |
+| 0.14.1–0.14.4 | [0.15.0 · Pins and comment threads](docs/roadmap/0.15.0.md) | — |
+| 0.15.1–0.15.4 | [0.16.0 · Polls, link previews and moderation](docs/roadmap/0.16.0.md) | — |
+| 0.16.1–0.16.3 | [0.17.0 · Stories and stickers](docs/roadmap/0.17.0.md) | — |
+| 0.17.1–0.17.4 | [0.18.0 · Contacts, recommendations and bots](docs/roadmap/0.18.0.md) | — |
+| 0.18.1–0.18.3 | [0.19.0 · Call history sync and media streams](docs/roadmap/0.19.0.md) | — |
+| 0.19.1–0.19.4 | [0.20.0 · Recovery and compatibility](docs/roadmap/0.20.0.md) | — |
+| 0.20.1–0.20.5 | [0.21.0 · Mentions](docs/roadmap/0.21.0.md) | — |
+| 0.21.1–0.21.4 | [0.22.0 · Common chats](docs/roadmap/0.22.0.md) | — |
+| 0.22.1–0.22.5 | [0.23.0 · Message statistics](docs/roadmap/0.23.0.md) | — |
+| 0.23.1–0.23.6 | [0.24.0 · Photo URL refresh](docs/roadmap/0.24.0.md) | — |
+| 0.24.1–0.24.5 | [0.25.0 · Organizations](docs/roadmap/0.25.0.md) | — |
+| 0.25.1–0.25.5 | [0.26.0 · Live stream metadata](docs/roadmap/0.26.0.md) | — |
+| 0.26.1–0.26.3 | [0.27.0 · Banners](docs/roadmap/0.27.0.md) | — |
+| 0.27.1–0.27.4 | [0.28.0 · Account settings](docs/roadmap/0.28.0.md) | — |
+| 0.28.1–0.28.3 | [0.29.0 · Geolocation read and events](docs/roadmap/0.29.0.md) | — |
+| 0.29.1–0.29.4 | [0.30.0 · Geolocation send and stop](docs/roadmap/0.30.0.md) | — |
+| 0.30.1–0.30.6 | [0.31.0 · Mini-apps](docs/roadmap/0.31.0.md) | — |
+| 0.31.1–0.31.5 | [0.32.0 · 2FA and account security](docs/roadmap/0.32.0.md) | — |
+| 0.32.1–0.32.5 | [0.33.0 · Proxy bypass and WebSocket transport](docs/roadmap/0.33.0.md) | — |
+| 0.33.1–0.33.5 | [0.34.0 · Reference audit (rumax & Max+)](docs/roadmap/0.34.0.md) | — |
+| 0.34.1–0.34.6 | [1.0.0 · Stable public API](docs/roadmap/1.0.0.md) | [1.0.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/1.0.0.md) |
 
 ## Change policy
 

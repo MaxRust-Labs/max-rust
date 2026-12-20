@@ -15,27 +15,26 @@ pub use auth::{
 };
 pub use error::{ApiErrorKind, TamError};
 pub use messaging::{
-    ChatHistoryRequest, ChatHistoryResponse, ChatMarkRequest, ChatMarkResponse,
-    ContactInfoRequest, ContactInfoResponse, LinkInfoRequest, LinkInfoResponse, LoginResponse,
-    MsgDeleteRequest, MsgDeleteResponse, MsgEditRequest, MsgEditResponse, MsgGetRequest,
-    MsgGetResponse, MsgSendCallbackRequest, MsgSendCallbackResponse, MsgSendRequest,
-    MsgSendResponse, MsgTypingRequest, NotifCallbackAnswer, NotifChat, NotifMark, NotifMessage,
-    NotifMessageAck, NotifMsgDelayed, NotifMsgDelete, NotifTyping, OutgoingMessage,
-    OutgoingMessageLink,
+    ChatHistoryRequest, ChatHistoryResponse, ChatMarkRequest, ChatMarkResponse, ContactInfoRequest,
+    ContactInfoResponse, LinkInfoRequest, LinkInfoResponse, LoginResponse, MsgDeleteRequest,
+    MsgDeleteResponse, MsgEditRequest, MsgEditResponse, MsgGetRequest, MsgGetResponse,
+    MsgSendCallbackRequest, MsgSendCallbackResponse, MsgSendRequest, MsgSendResponse,
+    MsgTypingRequest, NotifCallbackAnswer, NotifChat, NotifMark, NotifMessage, NotifMessageAck,
+    NotifMsgDelayed, NotifMsgDelete, NotifTyping, OutgoingMessage, OutgoingMessageLink,
 };
 pub use session::{
     DevicePreset, PingRequest, SessionInitRequest, SessionInitResponse, UserAgent,
     LEGACY_MOBILE_VERSIONS, MAX_APP_VERSION, MAX_BUILD_NUMBER,
 };
 pub use social::{
-    AudioPlayRequest, AudioPlayResponse, AuthQrApproveRequest, ChatClearRequest,
-    ChatDeleteRequest, ChatInfoRequest, ChatInfoResponse, ChatJoinRequest, ChatJoinResponse,
-    ChatLeaveRequest, ChatMembersRequest, ChatMembersResponse, ChatMembersUpdateRequest,
-    ChatMembersUpdateResponse, ChatSearchRequest, ChatSearchResponse, ChatUpdateRequest,
-    ChatUpdateResponse, ContactInfoByPhoneRequest, ContactInfoByPhoneResponse, ContactListRequest,
-    ContactListResponse, ContactPresenceRequest, ContactPresenceResponse, ContactUpdateRequest,
-    ContactUpdateResponse, ContactsSyncRequest, ContactsSyncResponse, DetailedReactionEntry,
-    EmptyRequest, FileDownloadRequest, FileDownloadResponse, FileUploadInfo, FileUploadRequest,
+    AudioPlayRequest, AudioPlayResponse, AuthQrApproveRequest, ChatClearRequest, ChatDeleteRequest,
+    ChatInfoRequest, ChatInfoResponse, ChatJoinRequest, ChatJoinResponse, ChatLeaveRequest,
+    ChatMembersRequest, ChatMembersResponse, ChatMembersUpdateRequest, ChatMembersUpdateResponse,
+    ChatSearchRequest, ChatSearchResponse, ChatUpdateRequest, ChatUpdateResponse,
+    ContactInfoByPhoneRequest, ContactInfoByPhoneResponse, ContactListRequest, ContactListResponse,
+    ContactPresenceRequest, ContactPresenceResponse, ContactUpdateRequest, ContactUpdateResponse,
+    ContactsSyncRequest, ContactsSyncResponse, DetailedReactionEntry, EmptyRequest,
+    FileDownloadRequest, FileDownloadResponse, FileUploadInfo, FileUploadRequest,
     FileUploadResponse, FoldersGetByIdRequest, FoldersGetRequest, FoldersGetResponse,
     GetPollUpdatesRequest, GetPollUpdatesResponse, MemberTarget, MsgCancelReactionRequest,
     MsgGetDetailedReactionsRequest, MsgGetDetailedReactionsResponse, MsgGetReactionsRequest,

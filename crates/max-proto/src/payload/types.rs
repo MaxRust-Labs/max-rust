@@ -469,7 +469,9 @@ pub(crate) mod lenient {
         deserializer.deserialize_any(AttachesVisitor)
     }
 
-    pub fn opt_reaction_lenient<'de, D>(deserializer: D) -> Result<Option<super::Reaction>, D::Error>
+    pub fn opt_reaction_lenient<'de, D>(
+        deserializer: D,
+    ) -> Result<Option<super::Reaction>, D::Error>
     where
         D: Deserializer<'de>,
     {
@@ -728,11 +730,19 @@ pub struct MessageAttach {
     pub last_name: Option<String>,
     #[serde(rename = "photoUrl", default, skip_serializing_if = "Option::is_none")]
     pub photo_url: Option<String>,
-    #[serde(rename = "previewUrl", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "previewUrl",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub preview_url: Option<String>,
     #[serde(rename = "mp4Url", default, skip_serializing_if = "Option::is_none")]
     pub mp4_url: Option<String>,
-    #[serde(rename = "photoToken", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "photoToken",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub photo_token: Option<String>,
     #[serde(rename = "gif", default, skip_serializing_if = "is_false")]
     pub is_gif: bool,
@@ -904,7 +914,10 @@ impl OutgoingAttach {
             } => {
                 let mut entries = vec![
                     (s("_type"), s("VIDEO")),
-                    (s("videoType"), rmpv::Value::Integer((*video_type as i64).into())),
+                    (
+                        s("videoType"),
+                        rmpv::Value::Integer((*video_type as i64).into()),
+                    ),
                 ];
                 if let Some(id) = video_id {
                     entries.push((s("videoId"), rmpv::Value::Integer((*id).into())));
@@ -1114,8 +1127,14 @@ impl MessageAttach {
             }
             "CONTACT" => {
                 let full_name = [
-                    self.first_name.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-                    self.last_name.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                    self.first_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                    self.last_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
                 ]
                 .into_iter()
                 .flatten()

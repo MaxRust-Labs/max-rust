@@ -1,7 +1,7 @@
 # Практические рецепты `max-client`
 
 > [!NOTE]
-> `max-rust` — независимый неофициальный проект. Мы **никак не связаны и не аффилированы с VK, MAX** или ООО «Коммуникационная платформа». Подробнее — в [README.md](./README.md).
+> `max-rust` (`0.13.0`) — независимый неофициальный проект. Мы **никак не связаны и не аффилированы с VK, MAX** или ООО «Коммуникационная платформа». Подробнее — в [README.md](./README.md). Примеры новых возможностей MAX `26.45.0` (истории по владельцу, `SearchLimits`, `get_reactions`, `UploadRetryPolicy`) также собраны в [max-26.45.md](./max-26.45.md).
 
 ---
 
@@ -20,7 +20,7 @@
 
 ## 1. Подключение и интерактивная авторизация в коде
 
-Если у вас уже есть сохранённый токен в `max.session.json` (или SQLite), достаточно вызвать `.connect()` — клиент сам выполнит `SESSION_INIT (6)` и `LOGIN (19)`. Если токена ещё нет, используйте `.connect_for_auth()`, который остановится после `SESSION_INIT (6)` и позволит провести SMS/2FA-авторизацию:
+Если у вас уже есть сохранённый токен в `max.session.json` (или SQLite), достаточно вызвать `.connect()` — клиент сам выполнит `SESSION_INIT (6)` и `LOGIN (19)`. Если токена ещё нет, используйте `.connect_for_auth()`, который остановится после `SESSION_INIT (6)` и позволит провести SMS/2FA-авторизацию (готовый интерактивный пример: [`crates/max-client/examples/login.rs`](../crates/max-client/examples/login.rs)):
 
 ```rust,no_run
 use max_client::{AuthOutcome, MaxClient};
@@ -72,22 +72,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ```rust,no_run
 use std::time::Duration;
-use max_client::{DevicePreset, MaxClient};
+use max_client::{DevicePreset, MaxClient, ResourceProfile};
 
 # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
 let client = MaxClient::builder()
     // Реалистичный профиль устройства (Pixel8, SamsungS24, Xiaomi14, OnePlus12)
     .device_preset(DevicePreset::SamsungS24)
+    // Профиль памяти и очередей (Compact=128, Standard=512, Desktop=2048)
+    .resource_profile(ResourceProfile::Standard)
     // Хранилище SQLite вместо JSON (требует фичу `sqlite`):
-    // хранит сессию, историю, чаты, контакты, outbox и E2EE-ключи
+    // схема v4 — сессия, история, FTS5, история правок, tombstones, outbox и E2EE-ключи
     .sqlite_path("max.db")
+    // Опционально: сохранять удалённые собеседником сообщения с пометкой deleted_remotely_at
+    .preserve_deleted_messages(true)
     // Прокси SOCKS5 или HTTP CONNECT (требует фичу `proxy`)
     .proxy_url("socks5://127.0.0.1:1080")?
     // Запасной эндпоинт на случай недоступности основного api2.oneme.ru:443
     .fallback_endpoint("api-tg.oneme.ru", 443)
     // Опционально: посчитать хэши аттестации напрямую из локального APK
-    // (без этого используются встроенные константы для 26.44.0)
-    // .apk_integrity("MAX (1).apk")
+    // (без этого используются встроенные константы для 26.43.0–26.45.0, по умолчанию 26.45.0)
+    // .apk_integrity("MAX 26.45.0.apk")
     .request_timeout(Duration::from_secs(20))
     .keepalive_interval(Duration::from_secs(25))
     .auto_reconnect(true)
@@ -96,6 +100,8 @@ let client = MaxClient::builder()
 # Ok(())
 # }
 ```
+
+> Приватность (`P02`): клиент не отправляет автоматически `MSG_TYPING` или `CHAT_MARK` при входящих `NOTIF_MESSAGE` — вызывайте `messages().typing(...)` и `messages().mark_read(...)` явно. Для тонкой настройки клиента также доступны `user_agent(...)`, `device_id(...)`, `mt_instance_id(...)`, `connect_timeout(...)`, `reconnect_backoff(...)`, `max_reconnect_attempts(...)` и `connector(...)`. Подробнее о лимитах — в [sdk-0.2.md](./sdk-0.2.md).
 
 ---
 
@@ -201,11 +207,53 @@ client
 # }
 ```
 
+### Потоковая передача, альбомы и повтор загрузки (`0.6.0+`)
+
+Для больших файлов используйте streaming API (`upload_{file,photo,video}_from_path`, `download_url_to_writer`, `download_url_to_writer_with_controls` с отменой и монотонным прогрессом `TransferProgress`, `download_video_to_writer` с однократным обновлением протухшего URL), а для альбомов с докачкой — `AlbumDraft` + `upload_and_send_album`:
+
+```rust,no_run
+use std::path::Path;
+use max_client::{AlbumDraft, AlbumPhotoItem, MaxClient, TransferLimits, VideoDownloadTarget};
+
+# async fn streaming_demo(client: &MaxClient, chat_id: i64, video_id: i64) -> Result<(), Box<dyn std::error::Error>> {
+let limits = TransferLimits::default();
+
+// Загрузка файла с диска без буферизации целиком в RAM
+let (_file_id, _token) = client
+    .media()
+    .upload_file_from_path(Path::new("archive.zip"), None, limits)
+    .await?;
+
+// Скачивание видео с выбором предпочтительного качества и refresh URL при 403/404/410
+let mut out = tokio::fs::File::create("video.mp4").await?;
+let target = VideoDownloadTarget {
+    video_id,
+    chat_id: Some(chat_id),
+    preferred_quality: Some("MP4_720".into()),
+    ..Default::default()
+};
+let (_quality, _bytes) = client.media().download_video_to_writer(target, &mut out, limits).await?;
+
+// Альбом: при частичной ошибке повторный вызов не перезагружает уже успешные фото
+let mut draft = AlbumDraft {
+    cid: None,
+    items: vec![
+        AlbumPhotoItem { filename: "1.jpg".into(), bytes: vec![1], uploaded_token: None },
+        AlbumPhotoItem { filename: "2.jpg".into(), bytes: vec![2], uploaded_token: None },
+    ],
+};
+client.media().upload_and_send_album(chat_id, &mut draft, Some("Альбом".into())).await?;
+# Ok(())
+# }
+```
+
+> Настройка `UploadRetryPolicy` для `upload-retry-with-new-url` описана в [max-26.45.md](./max-26.45.md). Валидация голосовых перед отправкой выполняется автоматически через `validate_voice_input`.
+
 ---
 
 ## 5. События в реальном времени, кэш и контакты
 
-`MaxClient` сам поддерживает актуальный `ClientCache` (чаты, контакты, сообщения, статусы присутствия, папки, индикаторы набора текста) и рассылает события через `client.subscribe()`:
+`MaxClient` сам поддерживает актуальный `ClientCache` (чаты, контакты, сообщения, статусы присутствия, папки, индикаторы набора текста) и рассылает события через `client.subscribe()`. Готовые примеры: [`commands_bot.rs`](../crates/max-client/examples/commands_bot.rs) и [`concurrent_bot.rs`](../crates/max-client/examples/concurrent_bot.rs) (параллельная обработка через `tokio::spawn` и `Semaphore`):
 
 ```rust,no_run
 use max_client::{MaxClient, Update};
@@ -222,17 +270,31 @@ if let Some(contact) = client.contacts().find_by_phone("+79990001122").await? {
 }
 
 let mut rx = client.subscribe();
-while let Ok(ev) = rx.recv().await {
-    match ev {
-        Update::ConnectionState(state) => println!("Сеть: {state:?}"),
-        Update::NewMessage(msg) => println!("[{}] {}", msg.chat_id, msg.message.text),
-        Update::ReactionsChanged(r) => println!("Реакции в {} на {}", r.chat_id, r.message_id),
-        Update::IncomingCall(call) => println!("Входящий звонок: {call:?}"),
-        Update::SessionExpired => {
+loop {
+    match rx.recv().await {
+        Ok(Update::ConnectionState(state)) => println!("Сеть: {state:?}"),
+        Ok(Update::NewMessage(msg)) => println!("[{}] {}", msg.chat_id, msg.message.text),
+        Ok(Update::ReactionsChanged(r)) => println!("Реакции в {} на {}", r.chat_id, r.message_id),
+        Ok(Update::IncomingCall(call)) => println!("Входящий звонок: {call:?}"),
+        Ok(Update::OutboxConfirmed { chat_id, cid, message }) => {
+            println!("Доставлено из outbox [{chat_id}] cid={cid} id={}", message.id);
+        }
+        Ok(Update::OutboxFailed { chat_id, cid, reason, permanent }) => {
+            eprintln!("Ошибка outbox [{chat_id}] cid={cid} permanent={permanent}: {reason}");
+        }
+        Ok(Update::StorageError { operation, error }) => {
+            eprintln!("Ошибка SQLite ({operation}): {error}");
+        }
+        Ok(Update::SessionExpired) => {
             eprintln!("Токен отозван или истёк — нужна повторная авторизация");
             break;
         }
-        _ => {}
+        Ok(_) => {}
+        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+            eprintln!("Пропущено {skipped} событий — ресинхронизируем состояние");
+            let _ = client.reconcile_after_lag(None).await;
+        }
+        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
     }
 }
 # Ok(())
@@ -310,6 +372,8 @@ match client.raw_rpc::<CustomReq, CustomResp>(Opcode::ChatPersonalConfig, &Custo
     Err(err) => {
         if err.is_session_expired() {
             eprintln!("Сессия недействительна!");
+        } else if err.is_permanent_send_failure() {
+            eprintln!("Постоянная ошибка отправки ({err}) — не повторять автоматически");
         } else if err.is_retryable() {
             eprintln!("Временная ошибка ({:?}), можно повторить", err.api_kind());
         } else {

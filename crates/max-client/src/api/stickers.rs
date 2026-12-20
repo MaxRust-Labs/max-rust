@@ -166,9 +166,8 @@ pub fn decode_lottie_bytes(bytes: &[u8]) -> Result<LottieAsset, ClientError> {
             .to_owned()
     };
 
-    let parsed: serde_json::Value = serde_json::from_str(&raw_json).map_err(|e| {
-        ClientError::InvalidArgument(format!("invalid JSON in rlottie asset: {e}"))
-    })?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw_json)
+        .map_err(|e| ClientError::InvalidArgument(format!("invalid JSON in rlottie asset: {e}")))?;
     if !parsed.is_object() {
         return Err(ClientError::InvalidArgument(
             "rlottie asset root must be a JSON object".to_owned(),
@@ -240,7 +239,10 @@ mod tests {
 
         // Healthy sticker in the same batch remains readable.
         let items = [b"" as &[u8], b"{bad", valid_json.as_bytes()];
-        let decoded: Vec<_> = items.iter().filter_map(|b| decode_lottie_bytes(b).ok()).collect();
+        let decoded: Vec<_> = items
+            .iter()
+            .filter_map(|b| decode_lottie_bytes(b).ok())
+            .collect();
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].version.as_deref(), Some("5.7.4"));
     }

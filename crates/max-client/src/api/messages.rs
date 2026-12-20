@@ -306,14 +306,19 @@ impl<'a> MessagesApi<'a> {
                             m.cid = Some(cid);
                         }
                     }
-                    self.client.shared.cache.write().unwrap().apply_message_sent(
-                        builder.chat_id,
-                        resp.chat_id,
-                        cid,
-                        resp.chat.clone(),
-                        resp.message.clone(),
-                        resp.mark,
-                    );
+                    self.client
+                        .shared
+                        .cache
+                        .write()
+                        .unwrap()
+                        .apply_message_sent(
+                            builder.chat_id,
+                            resp.chat_id,
+                            cid,
+                            resp.chat.clone(),
+                            resp.message.clone(),
+                            resp.mark,
+                        );
                     #[cfg(feature = "sqlite")]
                     if let Some(sqlite) = self.client.shared.sqlite.clone() {
                         if let Some(row_id) = outbox_row_id {
@@ -459,7 +464,11 @@ impl<'a> MessagesApi<'a> {
                 .update_message_send_status_by_cid(chat_id, cid, &SendStatus::Pending)
                 .await
                 .map_err(|err| {
-                    map_storage_error(&self.client.shared, "update_message_send_status_by_cid", err)
+                    map_storage_error(
+                        &self.client.shared,
+                        "update_message_send_status_by_cid",
+                        err,
+                    )
                 })?;
             if matches!(
                 *self.client.shared.connection_state.read().unwrap(),

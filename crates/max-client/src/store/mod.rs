@@ -13,7 +13,9 @@ pub use max_core::{MemoryStore, SessionRecord, SessionStore, StoreError};
 pub mod sqlite;
 
 #[cfg(feature = "sqlite")]
-pub use sqlite::{FtsSearchHit, MessageCursor, MessageEditEntry, OutboxItem, OutboxStatus, SqliteStore};
+pub use sqlite::{
+    FtsSearchHit, MessageCursor, MessageEditEntry, OutboxItem, OutboxStatus, SqliteStore,
+};
 
 #[cfg(feature = "json-store")]
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -51,8 +53,8 @@ impl SessionStore for JsonFileStore {
         if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|e| StoreError::Io(e.to_string()))?;
         }
-        let data = serde_json::to_string_pretty(record)
-            .map_err(|e| StoreError::Serde(e.to_string()))?;
+        let data =
+            serde_json::to_string_pretty(record).map_err(|e| StoreError::Serde(e.to_string()))?;
 
         let pid = std::process::id();
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -61,7 +63,9 @@ impl SessionStore for JsonFileStore {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("session.json");
-        let tmp_path = self.path.with_file_name(format!("{file_name}.tmp.{pid}.{seq}"));
+        let tmp_path = self
+            .path
+            .with_file_name(format!("{file_name}.tmp.{pid}.{seq}"));
 
         let write_res = (|| -> Result<(), StoreError> {
             let mut file = File::create(&tmp_path).map_err(|e| StoreError::Io(e.to_string()))?;
@@ -74,8 +78,7 @@ impl SessionStore for JsonFileStore {
             }
             file.write_all(data.as_bytes())
                 .map_err(|e| StoreError::Io(e.to_string()))?;
-            file.sync_all()
-                .map_err(|e| StoreError::Io(e.to_string()))?;
+            file.sync_all().map_err(|e| StoreError::Io(e.to_string()))?;
             drop(file);
             fs::rename(&tmp_path, &self.path).map_err(|e| StoreError::Io(e.to_string()))?;
             Ok(())

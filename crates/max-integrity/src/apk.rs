@@ -64,7 +64,9 @@ pub fn extract_apk_signing_certs<R: Read + Seek>(
     ) as u64;
 
     if cd_offset < 24 || cd_offset > file_len {
-        return Err(IntegrityError::InvalidApk("invalid Central Directory offset"));
+        return Err(IntegrityError::InvalidApk(
+            "invalid Central Directory offset",
+        ));
     }
 
     // Read trailing size_of_block (u64) + 16-byte magic right before Central Directory.
@@ -190,7 +192,9 @@ fn read_len_prefixed_u32<'a>(buf: &'a [u8], pos: &mut usize) -> Result<&'a [u8],
     let len = u32::from_le_bytes(buf[*pos..*pos + 4].try_into().unwrap()) as usize;
     *pos += 4;
     if pos.saturating_add(len) > buf.len() {
-        return Err(IntegrityError::InvalidApk("length-prefixed slice exceeds bounds"));
+        return Err(IntegrityError::InvalidApk(
+            "length-prefixed slice exceeds bounds",
+        ));
     }
     let slice = &buf[*pos..*pos + len];
     *pos += len;

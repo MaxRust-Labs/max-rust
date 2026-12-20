@@ -2,9 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use max_proto::payload::{
-    Chat, Contact, Folder, LoginResponse, Message, MessageLink, MessageReactionInfo, NotifFolders,
-    NotifMark, NotifMessage, NotifMsgDelete, NotifMsgReactionsChanged, NotifMsgYouReacted,
-    NotifPresence, NotifProfile, NotifTyping, Presence,
+    CallHistoryEntry, Chat, Contact, Folder, LoginResponse, Message, MessageLink,
+    MessageReactionInfo, NotifFolders, NotifMark, NotifMessage, NotifMsgDelete,
+    NotifMsgReactionsChanged, NotifMsgYouReacted, NotifPresence, NotifProfile, NotifTyping,
+    Presence,
 };
 use serde::Serialize;
 
@@ -54,6 +55,40 @@ impl CachedMessage {
     pub fn is_outgoing(&self, my_id: i64) -> bool {
         my_id != 0 && self.msg.sender == my_id
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum CallLifecycleState {
+    Ringing,
+    Active,
+    Ended { reason: Option<String> },
+}
+
+impl CallLifecycleState {
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Ended { .. })
+    }
+}
+
+/// Returns true when a server call history/signaling state represents a terminal outcome.
+pub fn is_terminal_call_state(state: Option<&str>) -> bool {
+    let Some(raw) = state else {
+        return false;
+    };
+    matches!(
+        raw.trim().to_ascii_uppercase().as_str(),
+        "ENDED"
+            | "FINISHED"
+            | "REJECTED"
+            | "DECLINED"
+            | "MISSED"
+            | "CANCELLED"
+            | "CANCELED"
+            | "FAILED"
+            | "BUSY"
+            | "HANGUP"
+            | "NO_ANSWER"
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -111,6 +146,10 @@ pub struct ClientCache {
     pub(crate) left_chats: HashSet<i64>,
     #[serde(skip)]
     pub transcriptions: HashMap<(i64, i64, i64), TranscriptionEntry>,
+    #[serde(skip)]
+    pub call_history: HashMap<String, CallHistoryEntry>,
+    #[serde(skip)]
+    pub call_states: HashMap<String, CallLifecycleState>,
     pub last_cid: i64,
 }
 
@@ -523,9 +562,7 @@ impl ClientCache {
         let key = (chat_id, message_id, media_id);
         let incoming_status = status.and_then(TranscriptionStatus::from_i32);
         if let Some(existing) = self.transcriptions.get(&key) {
-            let existing_is_success = existing
-                .status
-                .and_then(TranscriptionStatus::from_i32)
+            let existing_is_success = existing.status.and_then(TranscriptionStatus::from_i32)
                 == Some(TranscriptionStatus::Success)
                 && existing.text.is_some();
             if existing_is_success && incoming_status != Some(TranscriptionStatus::Success) {
@@ -880,12 +917,14 @@ impl ClientCache {
             return MessageUpsertOutcome::IgnoredTombstone;
         }
         let mut carried_entry = if origin_chat_id != target_chat_id {
-            self.messages.get_mut(&origin_chat_id).and_then(|origin_list| {
-                origin_list
-                    .iter()
-                    .position(|m| m.msg.cid == Some(cid))
-                    .map(|idx| origin_list.remove(idx))
-            })
+            self.messages
+                .get_mut(&origin_chat_id)
+                .and_then(|origin_list| {
+                    origin_list
+                        .iter()
+                        .position(|m| m.msg.cid == Some(cid))
+                        .map(|idx| origin_list.remove(idx))
+                })
         } else {
             None
         };
@@ -908,7 +947,10 @@ impl ClientCache {
                 MessageUpsertOutcome::UpdatedExisting
             }
         } else if let Some(carried) = carried_entry {
-            list.push(merge_cached_message(&carried, CachedMessage::sent(confirmed)));
+            list.push(merge_cached_message(
+                &carried,
+                CachedMessage::sent(confirmed),
+            ));
             MessageUpsertOutcome::ReconciledPending
         } else {
             list.push(CachedMessage::sent(confirmed));
@@ -1225,6 +1267,138 @@ impl ClientCache {
             None
         }
     }
+
+    /// Idempotently record a call history entry keyed by `conversation_id`.
+    /// Never rolls back a known positive duration or overwrites a terminal state with a non-terminal one.
+    /// Returns `true` when the cached record changed.
+    pub fn apply_call_history_entry(&mut self, entry: CallHistoryEntry) -> bool {
+        if entry.conversation_id.trim().is_empty() {
+            return false;
+        }
+        let conv_id = entry.conversation_id.clone();
+        let changed = match self.call_history.get_mut(&conv_id) {
+            Some(existing) => {
+                let merged_chat = entry.chat_id.or(existing.chat_id);
+                let merged_caller = entry.caller_id.or(existing.caller_id);
+                let merged_video = existing.is_video || entry.is_video;
+                let merged_time = match (existing.time > 0, entry.time > 0) {
+                    (true, true) => existing.time.min(entry.time),
+                    (false, true) => entry.time,
+                    _ => existing.time,
+                };
+                let merged_duration = existing.duration.max(entry.duration);
+                let existing_terminal = is_terminal_call_state(existing.state.as_deref());
+                let entry_terminal = is_terminal_call_state(entry.state.as_deref());
+                let merged_state = if existing_terminal && !entry_terminal {
+                    existing.state.clone()
+                } else {
+                    entry.state.clone().or_else(|| existing.state.clone())
+                };
+                let updated = CallHistoryEntry {
+                    conversation_id: existing.conversation_id.clone(),
+                    chat_id: merged_chat,
+                    caller_id: merged_caller,
+                    is_video: merged_video,
+                    time: merged_time,
+                    duration: merged_duration,
+                    state: merged_state,
+                };
+                if *existing == updated {
+                    false
+                } else {
+                    *existing = updated;
+                    true
+                }
+            }
+            None => {
+                self.call_history.insert(conv_id.clone(), entry);
+                true
+            }
+        };
+
+        if let Some(stored) = self.call_history.get(&conv_id) {
+            if is_terminal_call_state(stored.state.as_deref()) {
+                let reason = stored.state.clone();
+                self.apply_call_signal(&conv_id, CallLifecycleState::Ended { reason });
+            }
+        }
+
+        if let Some(limit) = self.message_limit {
+            while self.call_history.len() > limit {
+                let oldest = self
+                    .call_history
+                    .iter()
+                    .min_by_key(|(id, e)| (e.time, id.as_str()))
+                    .map(|(id, _)| id.clone());
+                if let Some(oldest_id) = oldest {
+                    self.call_history.remove(&oldest_id);
+                } else {
+                    break;
+                }
+            }
+        }
+
+        changed
+    }
+
+    /// Record a call signaling lifecycle transition.
+    /// Once a `conversation_id` reaches a terminal `Ended` state, it is never overwritten.
+    /// Returns `true` when the state changed.
+    pub fn apply_call_signal(
+        &mut self,
+        conversation_id: &str,
+        new_state: CallLifecycleState,
+    ) -> bool {
+        if conversation_id.trim().is_empty() {
+            return false;
+        }
+        if let Some(current) = self.call_states.get(conversation_id) {
+            if current.is_terminal() {
+                return false;
+            }
+            if *current == new_state {
+                return false;
+            }
+            if matches!(current, CallLifecycleState::Active)
+                && matches!(new_state, CallLifecycleState::Ringing)
+            {
+                return false;
+            }
+        }
+        self.call_states
+            .insert(conversation_id.to_owned(), new_state);
+        if let Some(limit) = self.message_limit {
+            while self.call_states.len() > limit {
+                if let Some(key) = self
+                    .call_states
+                    .iter()
+                    .find(|(_, s)| s.is_terminal())
+                    .map(|(k, _)| k.clone())
+                {
+                    self.call_states.remove(&key);
+                } else {
+                    break;
+                }
+            }
+        }
+        true
+    }
+
+    /// Return cached call lifecycle state for a conversation ID.
+    pub fn call_state(&self, conversation_id: &str) -> Option<&CallLifecycleState> {
+        self.call_states.get(conversation_id)
+    }
+
+    /// Return cached call history sorted newest-first by `(time DESC, conversation_id ASC)`.
+    pub fn call_history_sorted(&self) -> Vec<CallHistoryEntry> {
+        let mut items: Vec<CallHistoryEntry> = self.call_history.values().cloned().collect();
+        items.sort_by(|a, b| {
+            b.time
+                .cmp(&a.time)
+                .then_with(|| a.conversation_id.cmp(&b.conversation_id))
+        });
+        items
+    }
 }
 
 fn merge_cached_message(old: &CachedMessage, mut incoming: CachedMessage) -> CachedMessage {
@@ -1267,9 +1441,8 @@ fn merge_cached_message(old: &CachedMessage, mut incoming: CachedMessage) -> Cac
         return kept;
     }
 
-    let text_changed = old.msg.text != incoming.msg.text
-        && !old.msg.text.is_empty()
-        && !incoming.msg.is_removed();
+    let text_changed =
+        old.msg.text != incoming.msg.text && !old.msg.text.is_empty() && !incoming.msg.is_removed();
     incoming.deleted_remotely_at = deleted_remotely_at;
     incoming.decrypted_text = decrypted_text;
     incoming.edit_count = if text_changed {
@@ -1283,7 +1456,9 @@ fn merge_cached_message(old: &CachedMessage, mut incoming: CachedMessage) -> Cac
     if incoming.msg.cid.is_none() {
         incoming.msg.cid = old.msg.cid;
     }
-    if incoming.msg.attaches.is_empty() && !old.msg.attaches.is_empty() && !incoming.msg.is_removed()
+    if incoming.msg.attaches.is_empty()
+        && !old.msg.attaches.is_empty()
+        && !incoming.msg.is_removed()
     {
         incoming.msg.attaches = old.msg.attaches.clone();
     }
@@ -1471,7 +1646,10 @@ fn c02_deleted_message_does_not_resurrect_in_history_or_preview() {
         ..Default::default()
     });
     assert_eq!(
-        cache.chats[&77].last_message.as_ref().map(|m| (m.id, m.sender, m.time)),
+        cache.chats[&77]
+            .last_message
+            .as_ref()
+            .map(|m| (m.id, m.sender, m.time)),
         Some((41, 20, 1_041))
     );
 
@@ -1483,7 +1661,10 @@ fn c02_deleted_message_does_not_resurrect_in_history_or_preview() {
     });
     assert_eq!(cache.messages[&77].len(), 1);
     assert_eq!(cache.messages[&77][0].msg.id, 41);
-    assert_eq!(cache.chats[&77].last_message.as_ref().map(|m| m.id), Some(41));
+    assert_eq!(
+        cache.chats[&77].last_message.as_ref().map(|m| m.id),
+        Some(41)
+    );
     assert_eq!(cache.chats[&77].new_messages, 0);
 
     // Replaying #42 via Chat snapshot must NOT resurrect preview
@@ -1494,7 +1675,10 @@ fn c02_deleted_message_does_not_resurrect_in_history_or_preview() {
         last_event_time: 1_042,
         ..Default::default()
     });
-    assert_eq!(cache.chats[&77].last_message.as_ref().map(|m| m.id), Some(41));
+    assert_eq!(
+        cache.chats[&77].last_message.as_ref().map(|m| m.id),
+        Some(41)
+    );
 
     // Delete #41 too -> preview becomes None
     cache.apply_notif_delete(&NotifMsgDelete {
@@ -1646,11 +1830,7 @@ fn c06_folders_ignore_empty_same_sync_and_dedup_order() {
                 ..Default::default()
             },
         ],
-        folders_order: vec![
-            "news".to_owned(),
-            "work".to_owned(),
-            "news".to_owned(),
-        ],
+        folders_order: vec!["news".to_owned(), "work".to_owned(), "news".to_owned()],
     });
     assert_eq!(cache.folder_sync, 10);
     assert_eq!(cache.folders.len(), 2);
@@ -1788,7 +1968,10 @@ mod semantic_tests {
         assert_eq!(cache.messages[&7][0].msg.text, "v2");
         assert_eq!(cache.messages[&7][0].msg.sender, 20);
         assert_eq!(
-            cache.chats[&7].last_message.as_ref().map(|m| m.text.as_str()),
+            cache.chats[&7]
+                .last_message
+                .as_ref()
+                .map(|m| m.text.as_str()),
             Some("v2")
         );
     }

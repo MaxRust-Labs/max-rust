@@ -14,13 +14,13 @@ pub use api::calls::{CallMediaEngine, CallsApi};
 pub use api::chats::{ChatsApi, SearchLimits};
 pub use api::contacts::ContactsApi;
 pub use api::folders::FoldersApi;
+pub use api::media::{
+    compute_thumbhash_preview, compute_wave, select_video_url, validate_voice_input, MediaApi,
+};
 #[cfg(feature = "media")]
 pub use api::media::{
     AlbumDraft, AlbumPhotoItem, TransferLimits, TransferProgress, UploadRetryPolicy,
     VideoDownloadTarget,
-};
-pub use api::media::{
-    compute_thumbhash_preview, compute_wave, select_video_url, validate_voice_input, MediaApi,
 };
 pub use api::messages::{MessagesApi, SendMessageBuilder};
 pub use api::polls::PollsApi;
@@ -29,7 +29,8 @@ pub use api::stickers::{decode_lottie_bytes, StickersApi};
 pub use api::stories::StoriesApi;
 pub use api::MaxClient;
 pub use cache::{
-    CachedMessage, ClientCache, ClientCacheSnapshot, SendStatus, TranscriptionEntry, TypingEntry,
+    is_terminal_call_state, CachedMessage, CallLifecycleState, ClientCache, ClientCacheSnapshot,
+    SendStatus, TranscriptionEntry, TypingEntry,
 };
 pub use config::{ClientConfig, MaxClientBuilder, ResourceProfile};
 pub use error::ClientError;
@@ -37,22 +38,22 @@ pub use store::{MemoryStore, SessionRecord, SessionStore, StoreError};
 pub use transport::{BoxedTransport, NativeTlsConnector, TransportConnector};
 pub use update::{ConnectionState, Update};
 
+#[cfg(feature = "webrtc")]
+pub use api::calls::webrtc_engine::WebRtcCallSession;
+#[cfg(feature = "media-encode")]
+pub use api::media::{
+    encode_video_circle_mp4, encode_voice_opus, EncodedVideoCircle, EncodedVoice,
+};
+#[cfg(feature = "e2ee")]
+pub use e2ee::{E2eeEnvelope, E2eeManager};
+#[cfg(feature = "proxy")]
+pub use max_transport_native::ProxyConfig;
 #[cfg(feature = "json-store")]
 pub use store::JsonFileStore;
 #[cfg(feature = "sqlite")]
 pub use store::{
     FtsSearchHit, MessageCursor, MessageEditEntry, OutboxItem, OutboxStatus, SqliteStore,
 };
-#[cfg(feature = "proxy")]
-pub use max_transport_native::ProxyConfig;
-#[cfg(feature = "media-encode")]
-pub use api::media::{
-    encode_video_circle_mp4, encode_voice_opus, EncodedVideoCircle, EncodedVoice,
-};
-#[cfg(feature = "webrtc")]
-pub use api::calls::webrtc_engine::WebRtcCallSession;
-#[cfg(feature = "e2ee")]
-pub use e2ee::{E2eeEnvelope, E2eeManager};
 
 pub use max_core::{self, AuthCheckpoint, IntegrityBaseline};
 pub use max_proto::{

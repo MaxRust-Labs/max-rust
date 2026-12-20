@@ -10,8 +10,8 @@ use max_client::{
 };
 use max_proto::payload::{
     Chat, Contact, Folder, FoldersGetResponse, LoginResponse, Message, MsgSendRequest,
-    MsgSendResponse, NotifMessage, Profile, SessionInitResponse, SessionInfo,
-    SessionsInfoResponse, TamError,
+    MsgSendResponse, NotifMessage, Profile, SessionInfo, SessionInitResponse, SessionsInfoResponse,
+    TamError,
 };
 use max_proto::{Opcode, Packet, PacketCmd};
 use max_transport_native::{GenericPacketReader, GenericPacketWriter, TransportError};
@@ -315,13 +315,8 @@ async fn incoming_notif_message_sends_ack_and_broadcasts_update() {
                 ..Default::default()
             };
             w.send_packet(
-                &Packet::from_msgpack(
-                    PacketCmd::RequestOrNotif,
-                    42,
-                    Opcode::NotifMessage,
-                    &notif,
-                )
-                .unwrap(),
+                &Packet::from_msgpack(PacketCmd::RequestOrNotif, 42, Opcode::NotifMessage, &notif)
+                    .unwrap(),
             )
             .await
             .unwrap();
@@ -498,14 +493,14 @@ fn json_file_store_writes_atomically_without_tmp_leftovers() {
 
 #[tokio::test]
 async fn v11_crud_stickers_stories_calls_and_notifs_work_over_mock_server() {
+    use max_proto::payload::OutgoingAttach;
     use max_proto::payload::{
         ChatLink, ChatLinkCreateRequest, ChatLinkCreateResponse, ChatLinksListResponse,
         FoldersUpdateRequest, FoldersUpdateResponse, LinkInfoResponse, MsgGetResponse,
         MsgSendCallbackResponse, NotifCallStart, NotifStoriesUpdate, StickerInfo,
-        StickerSuggestResponse, StoriesGetByStoryIdResponse, StoriesListResponse, StoriesSendRequest,
-        StoriesSendResponse, Story, VideoChatStartResponse,
+        StickerSuggestResponse, StoriesGetByStoryIdResponse, StoriesListResponse,
+        StoriesSendRequest, StoriesSendResponse, Story, VideoChatStartResponse,
     };
-    use max_proto::payload::OutgoingAttach;
 
     let ready_push = Arc::new(tokio::sync::Notify::new());
     let ready_srv = Arc::clone(&ready_push);
@@ -967,11 +962,9 @@ async fn calls_api_start_with_webrtc_engine_sends_sdp_offer() {
         assert_eq!(req.opcode_enum(), Opcode::VideoChatStart);
         let decoded: VideoChatStartRequest = req.decode_msgpack().unwrap();
         let params = decoded.internal_params.unwrap();
-        let has_sdp = params
-            .as_map()
-            .unwrap()
-            .iter()
-            .any(|(k, v)| k.as_str() == Some("sdpOffer") && v.as_str().unwrap_or("").contains("v=0"));
+        let has_sdp = params.as_map().unwrap().iter().any(|(k, v)| {
+            k.as_str() == Some("sdpOffer") && v.as_str().unwrap_or("").contains("v=0")
+        });
         assert!(has_sdp);
 
         w.send_packet(
@@ -1117,9 +1110,13 @@ async fn max_26_44_0_scheduled_contact_twofa_and_transcription_flows() {
         assert_eq!(set_pkt.opcode_enum(), Opcode::AuthSetTwoFa);
         let set_req: AuthSetTwoFaRequest = set_pkt.decode_msgpack().unwrap();
         assert_eq!(set_req.track_id, "trk_1");
-        w.send_packet(&Packet::empty(PacketCmd::ResponseOk, set_pkt.seq, Opcode::AuthSetTwoFa))
-            .await
-            .unwrap();
+        w.send_packet(&Packet::empty(
+            PacketCmd::ResponseOk,
+            set_pkt.seq,
+            Opcode::AuthSetTwoFa,
+        ))
+        .await
+        .unwrap();
 
         // 4. Push NOTIF_MSG_DELAYED (154) and NOTIF_TRANSCRIPTION (293)
         w.send_packet(
@@ -1177,7 +1174,11 @@ async fn max_26_44_0_scheduled_contact_twofa_and_transcription_flows() {
                 .text("scheduled")
                 .silent(true)
                 .schedule_at(1_900_000_000_000, true)
-                .contact(Some(77), Some("BEGIN:VCARD\nFN:Bob\nEND:VCARD".into()), None),
+                .contact(
+                    Some(77),
+                    Some("BEGIN:VCARD\nFN:Bob\nEND:VCARD".into()),
+                    None,
+                ),
         )
         .await
         .unwrap();
@@ -1378,16 +1379,48 @@ async fn unknown_notifications_and_invalid_payloads_do_not_break_later_requests(
         let (mut r, mut w) = split_server(stream);
         perform_mock_handshake(&mut r, &mut w).await;
         let req = r.recv_packet().await.unwrap();
-        w.send_packet(&Packet::new(PacketCmd::RequestOrNotif, 42, Opcode::Unknown(65000), vec![0x80])).await.unwrap();
-        w.send_packet(&Packet::from_msgpack(PacketCmd::ResponseOk, req.seq, req.opcode_enum(), &"synthetic-private-value").unwrap()).await.unwrap();
+        w.send_packet(&Packet::new(
+            PacketCmd::RequestOrNotif,
+            42,
+            Opcode::Unknown(65000),
+            vec![0x80],
+        ))
+        .await
+        .unwrap();
+        w.send_packet(
+            &Packet::from_msgpack(
+                PacketCmd::ResponseOk,
+                req.seq,
+                req.opcode_enum(),
+                &"synthetic-private-value",
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
         let req = r.recv_packet().await.unwrap();
         let reply = serde_json::json!({"sessions": [], "futureField": 123});
-        w.send_packet(&Packet::from_msgpack(PacketCmd::ResponseOk, req.seq, req.opcode_enum(), &reply).unwrap()).await.unwrap();
+        w.send_packet(
+            &Packet::from_msgpack(PacketCmd::ResponseOk, req.seq, req.opcode_enum(), &reply)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     });
-    let client = MaxClient::builder().store(logged_in_store()).connector(connector)
-        .auto_reconnect(false).connect().await.unwrap();
+    let client = MaxClient::builder()
+        .store(logged_in_store())
+        .connector(connector)
+        .auto_reconnect(false)
+        .connect()
+        .await
+        .unwrap();
     let err = client.sessions().list().await.unwrap_err();
-    assert!(matches!(err, ClientError::MalformedResponse { opcode: Opcode::SessionsInfo }));
+    assert!(matches!(
+        err,
+        ClientError::MalformedResponse {
+            opcode: Opcode::SessionsInfo
+        }
+    ));
     assert!(!format!("{err:?}").contains("synthetic-private-value"));
     assert!(client.sessions().list().await.unwrap().sessions.is_empty());
     client.shutdown().await;
@@ -1404,12 +1437,19 @@ async fn stalled_handshake_expires_and_closes_transport() {
             tx.send(r.recv_packet().await.is_err()).await.unwrap();
         }
     });
-    let result = MaxClient::builder().connector(connector)
+    let result = MaxClient::builder()
+        .connector(connector)
         .connect_timeout(Duration::from_millis(100))
         .request_timeout(Duration::from_millis(100))
-        .connect_for_auth().await;
+        .connect_for_auth()
+        .await;
     assert!(matches!(result, Err(ClientError::Timeout { .. })));
-    assert_eq!(tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap(), Some(true));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap(),
+        Some(true)
+    );
 }
 
 #[tokio::test]
@@ -1421,15 +1461,25 @@ async fn reconnect_budget_stops_after_two_failed_retries() {
             let _ = r.recv_packet().await;
         }
     }));
-    let client = MaxClient::builder().store(logged_in_store()).connector_arc(connector.clone())
-        .max_reconnect_attempts(2).reconnect_backoff(vec![Duration::from_millis(5)])
-        .connect().await.unwrap();
+    let client = MaxClient::builder()
+        .store(logged_in_store())
+        .connector_arc(connector.clone())
+        .max_reconnect_attempts(2)
+        .reconnect_backoff(vec![Duration::from_millis(5)])
+        .connect()
+        .await
+        .unwrap();
     assert!(client.sessions().list().await.is_err());
     tokio::time::timeout(Duration::from_secs(3), async {
-        while !matches!(client.connection_state(), max_client::ConnectionState::Disconnected) {
+        while !matches!(
+            client.connection_state(),
+            max_client::ConnectionState::Disconnected
+        ) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     assert_eq!(connector.attempt.load(Ordering::SeqCst), 3);
     client.shutdown().await;
 }
@@ -1447,9 +1497,19 @@ async fn cancelled_connect_releases_unready_actor() {
         }
     });
     let connecting = tokio::spawn(MaxClient::builder().connector(connector).connect_for_auth());
-    assert_eq!(tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap(), Some(true));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap(),
+        Some(true)
+    );
     connecting.abort();
-    assert_eq!(tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap(), Some(true));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap(),
+        Some(true)
+    );
 }
 
 #[cfg(feature = "sqlite")]
@@ -1831,8 +1891,13 @@ async fn sdk_02_lag_reconcile_restores_snapshot_with_settle_window() {
                 Opcode::FoldersGet => {
                     let resp = FoldersGetResponse::default();
                     w.send_packet(
-                        &Packet::from_msgpack(PacketCmd::ResponseOk, pkt.seq, Opcode::FoldersGet, &resp)
-                            .unwrap(),
+                        &Packet::from_msgpack(
+                            PacketCmd::ResponseOk,
+                            pkt.seq,
+                            Opcode::FoldersGet,
+                            &resp,
+                        )
+                        .unwrap(),
                     )
                     .await
                     .unwrap();
@@ -1847,8 +1912,13 @@ async fn sdk_02_lag_reconcile_restores_snapshot_with_settle_window() {
                         }],
                     };
                     w.send_packet(
-                        &Packet::from_msgpack(PacketCmd::ResponseOk, pkt.seq, Opcode::ChatInfo, &resp)
-                            .unwrap(),
+                        &Packet::from_msgpack(
+                            PacketCmd::ResponseOk,
+                            pkt.seq,
+                            Opcode::ChatInfo,
+                            &resp,
+                        )
+                        .unwrap(),
                     )
                     .await
                     .unwrap();
@@ -1875,8 +1945,13 @@ async fn sdk_02_lag_reconcile_restores_snapshot_with_settle_window() {
                         ..Default::default()
                     };
                     w.send_packet(
-                        &Packet::from_msgpack(PacketCmd::ResponseOk, pkt.seq, Opcode::ChatHistory, &resp)
-                            .unwrap(),
+                        &Packet::from_msgpack(
+                            PacketCmd::ResponseOk,
+                            pkt.seq,
+                            Opcode::ChatHistory,
+                            &resp,
+                        )
+                        .unwrap(),
                     )
                     .await
                     .unwrap();
@@ -1902,13 +1977,22 @@ async fn sdk_02_lag_reconcile_restores_snapshot_with_settle_window() {
     client.reconcile_after_lag(Some(808)).await.unwrap();
 
     let rows = sqlite.list_messages_paginated(808, None, 20).await.unwrap();
-    let by_id: std::collections::HashMap<i64, _> = rows.into_iter().map(|m| (m.msg.id, m)).collect();
+    let by_id: std::collections::HashMap<i64, _> =
+        rows.into_iter().map(|m| (m.msg.id, m)).collect();
     assert!(by_id.contains_key(&101));
     assert!(by_id.get(&102).unwrap().deleted_remotely_at.is_some());
     assert!(by_id.get(&103).unwrap().deleted_remotely_at.is_none()); // Protected by 2m settle window
     assert!(by_id.contains_key(&104));
     assert_eq!(
-        client.cache().read().unwrap().chats.get(&808).unwrap().title.as_deref(),
+        client
+            .cache()
+            .read()
+            .unwrap()
+            .chats
+            .get(&808)
+            .unwrap()
+            .title
+            .as_deref(),
         Some("Reconciled Title")
     );
 
@@ -2041,7 +2125,10 @@ async fn sdk_03_storage_write_failure_surfaces_update_and_client_error() {
         ..Default::default()
     };
     push_tx
-        .send(Packet::from_msgpack(PacketCmd::RequestOrNotif, 99, Opcode::NotifMessage, &notif).unwrap())
+        .send(
+            Packet::from_msgpack(PacketCmd::RequestOrNotif, 99, Opcode::NotifMessage, &notif)
+                .unwrap(),
+        )
         .await
         .unwrap();
 
@@ -2066,7 +2153,10 @@ async fn sdk_03_storage_write_failure_surfaces_update_and_client_error() {
         .history(99, 1_710_000_010_000, 10, 0)
         .await
         .unwrap_err();
-    assert!(matches!(hist_err, ClientError::Store(_)), "expected ClientError::Store, got {hist_err:?}");
+    assert!(
+        matches!(hist_err, ClientError::Store(_)),
+        "expected ClientError::Store, got {hist_err:?}"
+    );
 
     client.shutdown().await;
 }
@@ -2076,42 +2166,63 @@ fn sdk_08_broken_attach_does_not_fail_notif_history_or_login() {
     use max_proto::payload::{ChatHistoryResponse, LoginResponse, NotifMessage};
 
     let broken_msg = rmpv::Value::Map(vec![
-        (rmpv::Value::String("id".into()), rmpv::Value::Integer(55.into())),
-        (rmpv::Value::String("sender".into()), rmpv::Value::Integer(7.into())),
-        (rmpv::Value::String("time".into()), rmpv::Value::Integer(1_710_000_000_000i64.into())),
-        (rmpv::Value::String("text".into()), rmpv::Value::String("Readable text".into())),
+        (
+            rmpv::Value::String("id".into()),
+            rmpv::Value::Integer(55.into()),
+        ),
+        (
+            rmpv::Value::String("sender".into()),
+            rmpv::Value::Integer(7.into()),
+        ),
+        (
+            rmpv::Value::String("time".into()),
+            rmpv::Value::Integer(1_710_000_000_000i64.into()),
+        ),
+        (
+            rmpv::Value::String("text".into()),
+            rmpv::Value::String("Readable text".into()),
+        ),
         (
             rmpv::Value::String("attaches".into()),
-            rmpv::Value::Array(vec![
-                rmpv::Value::Map(vec![
-                    (rmpv::Value::String("_type".into()), rmpv::Value::String("WIDGET_V2".into())),
-                    (rmpv::Value::String("width".into()), rmpv::Value::String("NaN".into())),
-                ]),
-            ]),
+            rmpv::Value::Array(vec![rmpv::Value::Map(vec![
+                (
+                    rmpv::Value::String("_type".into()),
+                    rmpv::Value::String("WIDGET_V2".into()),
+                ),
+                (
+                    rmpv::Value::String("width".into()),
+                    rmpv::Value::String("NaN".into()),
+                ),
+            ])]),
         ),
     ]);
 
     let notif_raw = rmpv::Value::Map(vec![
-        (rmpv::Value::String("chatId".into()), rmpv::Value::Integer(10.into())),
+        (
+            rmpv::Value::String("chatId".into()),
+            rmpv::Value::Integer(10.into()),
+        ),
         (rmpv::Value::String("message".into()), broken_msg.clone()),
     ]);
     let notif: NotifMessage = rmpv::ext::from_value(notif_raw).unwrap();
     assert_eq!(notif.message.text, "Readable text");
     assert!(notif.message.attaches[0].malformed);
 
-    let hist_raw = rmpv::Value::Map(vec![
-        (rmpv::Value::String("messages".into()), rmpv::Value::Array(vec![broken_msg.clone()])),
-    ]);
+    let hist_raw = rmpv::Value::Map(vec![(
+        rmpv::Value::String("messages".into()),
+        rmpv::Value::Array(vec![broken_msg.clone()]),
+    )]);
     let hist: ChatHistoryResponse = rmpv::ext::from_value(hist_raw).unwrap();
     assert_eq!(hist.messages[0].text, "Readable text");
     assert!(hist.messages[0].attaches[0].malformed);
 
-    let login_raw = rmpv::Value::Map(vec![
-        (
-            rmpv::Value::String("messages".into()),
-            rmpv::Value::Map(vec![(rmpv::Value::Integer(10.into()), rmpv::Value::Array(vec![broken_msg]))]),
-        ),
-    ]);
+    let login_raw = rmpv::Value::Map(vec![(
+        rmpv::Value::String("messages".into()),
+        rmpv::Value::Map(vec![(
+            rmpv::Value::Integer(10.into()),
+            rmpv::Value::Array(vec![broken_msg]),
+        )]),
+    )]);
     let login: LoginResponse = rmpv::ext::from_value(login_raw).unwrap();
     assert_eq!(login.messages[&10][0].text, "Readable text");
     assert!(login.messages[&10][0].attaches[0].malformed);
@@ -2119,8 +2230,8 @@ fn sdk_08_broken_attach_does_not_fail_notif_history_or_login() {
 
 #[tokio::test]
 async fn c04_reconcile_after_lag_reports_partial_and_total_failures_and_retries() {
-    use std::sync::atomic::AtomicU32;
     use max_proto::payload::ChatInfoResponse;
+    use std::sync::atomic::AtomicU32;
 
     let folder_attempts = Arc::new(AtomicU32::new(0));
     let info_attempts = Arc::new(AtomicU32::new(0));
@@ -2264,8 +2375,8 @@ async fn c04_reconcile_after_lag_reports_partial_and_total_failures_and_retries(
 
 #[tokio::test]
 async fn c06_folder_reorder_preserves_order_on_failure_and_dedups_on_success() {
-    use std::sync::atomic::AtomicU32;
     use max_proto::payload::FoldersUpdateResponse;
+    use std::sync::atomic::AtomicU32;
 
     let reorder_attempts = Arc::new(AtomicU32::new(0));
     let ra = Arc::clone(&reorder_attempts);
@@ -2530,13 +2641,8 @@ async fn c08_mark_read_persists_to_sqlite_and_flushes_on_shutdown() {
                     success: Some(true),
                 };
                 w.send_packet(
-                    &Packet::from_msgpack(
-                        PacketCmd::ResponseOk,
-                        pkt.seq,
-                        Opcode::ChatMark,
-                        &resp,
-                    )
-                    .unwrap(),
+                    &Packet::from_msgpack(PacketCmd::ResponseOk, pkt.seq, Opcode::ChatMark, &resp)
+                        .unwrap(),
                 )
                 .await
                 .unwrap();
@@ -2773,7 +2879,14 @@ async fn m05_silent_and_scheduled_ack_loss_do_not_duplicate_or_pollute_history()
     assert!(matches!(sched_err, ClientError::Timeout { .. }));
     assert_eq!(send_count.load(Ordering::SeqCst), 2);
     // Scheduled message must NOT appear in cached chat history.
-    let cached = client.cache().read().unwrap().messages.get(&0).cloned().unwrap_or_default();
+    let cached = client
+        .cache()
+        .read()
+        .unwrap()
+        .messages
+        .get(&0)
+        .cloned()
+        .unwrap_or_default();
     assert!(!cached.iter().any(|m| m.msg.text == "later"));
 
     client.shutdown().await;
@@ -3487,3 +3600,9 @@ mod connection_background;
 
 #[path = "mock_client/sessions_privacy.rs"]
 mod sessions_privacy;
+
+#[path = "mock_client/calls_stories.rs"]
+mod calls_stories;
+
+#[path = "mock_client/stabilization.rs"]
+mod stabilization;
