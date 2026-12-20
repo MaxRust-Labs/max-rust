@@ -5,13 +5,14 @@ use std::time::Duration;
 
 use max_core::{Clock, IntegrityBaseline, SessionRecord, SessionStore, StoreError, SystemClock};
 use max_proto::payload::{
-    Chat, Contact, Folder, Message, MessageReactionInfo, MsgSendRequest, NotifMsgReactionsChanged,
+    CallHistoryEntry, Chat, Contact, Folder, Message, MessageReactionInfo, MsgSendRequest,
+    NotifMsgReactionsChanged,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{Connection, Row, SqliteConnection, SqlitePool};
 use tokio::runtime::{Handle, RuntimeFlavor};
 
-use crate::cache::{CachedMessage, ClientCache, SendStatus};
+use crate::cache::{is_terminal_call_state, CachedMessage, ClientCache, SendStatus};
 
 fn map_sqlx_err(err: sqlx::Error) -> StoreError {
     StoreError::Io(err.to_string())
@@ -436,7 +437,182 @@ impl SqliteStore {
             .await
             .map_err(map_sqlx_err)?;
 
+        // Idempotent v5 migration: persistent call history deduplication by conversation_id.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS call_history (
+                conversation_id TEXT PRIMARY KEY,
+                chat_id INTEGER,
+                caller_id INTEGER,
+                is_video INTEGER NOT NULL DEFAULT 0,
+                time INTEGER NOT NULL DEFAULT 0,
+                duration INTEGER NOT NULL DEFAULT 0,
+                state TEXT,
+                updated_at INTEGER NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_call_history_time
+                ON call_history (time DESC, conversation_id ASC)",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        // Covering lookup index for `ORDER BY id DESC LIMIT 1` in `upsert_message`
+        // (avoids O(N) temp B-tree sort per edit).
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_edit_history_msg_id
+                ON message_edit_history (chat_id, message_id, id DESC)",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        sqlx::query("INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (5, ?)")
+            .bind(now)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+
         Ok(())
+    }
+
+    /// Idempotently persist call history entries keyed by `conversation_id`.
+    /// Preserves the earliest positive `time`, the maximum `duration`, and never overwrites
+    /// a terminal `state` with a non-terminal one.
+    pub async fn upsert_call_history(
+        &self,
+        entries: &[CallHistoryEntry],
+    ) -> Result<(), StoreError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let now = SystemClock.now_millis();
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        for entry in entries {
+            if entry.conversation_id.trim().is_empty() {
+                continue;
+            }
+            let existing = sqlx::query(
+                "SELECT chat_id, caller_id, is_video, time, duration, state
+                 FROM call_history WHERE conversation_id = ?",
+            )
+            .bind(&entry.conversation_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            let (chat_id, caller_id, is_video, time, duration, state) = match existing {
+                Some(row) => {
+                    let old_chat: Option<i64> = row.try_get("chat_id").map_err(map_sqlx_err)?;
+                    let old_caller: Option<i64> = row.try_get("caller_id").map_err(map_sqlx_err)?;
+                    let old_video: i64 = row.try_get("is_video").map_err(map_sqlx_err)?;
+                    let old_time: i64 = row.try_get("time").map_err(map_sqlx_err)?;
+                    let old_duration: i64 = row.try_get("duration").map_err(map_sqlx_err)?;
+                    let old_state: Option<String> = row.try_get("state").map_err(map_sqlx_err)?;
+
+                    let merged_time = match (old_time > 0, entry.time > 0) {
+                        (true, true) => old_time.min(entry.time),
+                        (false, true) => entry.time,
+                        _ => old_time,
+                    };
+                    let old_term = is_terminal_call_state(old_state.as_deref());
+                    let new_term = is_terminal_call_state(entry.state.as_deref());
+                    let merged_state = if old_term && !new_term {
+                        old_state
+                    } else {
+                        entry.state.clone().or(old_state)
+                    };
+                    (
+                        entry.chat_id.or(old_chat),
+                        entry.caller_id.or(old_caller),
+                        (old_video != 0) || entry.is_video,
+                        merged_time,
+                        old_duration.max(entry.duration),
+                        merged_state,
+                    )
+                }
+                None => (
+                    entry.chat_id,
+                    entry.caller_id,
+                    entry.is_video,
+                    entry.time,
+                    entry.duration,
+                    entry.state.clone(),
+                ),
+            };
+
+            sqlx::query(
+                "INSERT INTO call_history (conversation_id, chat_id, caller_id, is_video, time, duration, state, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(conversation_id) DO UPDATE SET
+                     chat_id = excluded.chat_id,
+                     caller_id = excluded.caller_id,
+                     is_video = excluded.is_video,
+                     time = excluded.time,
+                     duration = excluded.duration,
+                     state = excluded.state,
+                     updated_at = excluded.updated_at",
+            )
+            .bind(&entry.conversation_id)
+            .bind(chat_id)
+            .bind(caller_id)
+            .bind(i64::from(is_video))
+            .bind(time)
+            .bind(duration)
+            .bind(state)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    /// List deduplicated call history ordered newest-first.
+    pub async fn list_call_history(
+        &self,
+        chat_id: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<CallHistoryEntry>, StoreError> {
+        let rows = match chat_id {
+            Some(cid) => sqlx::query(
+                "SELECT conversation_id, chat_id, caller_id, is_video, time, duration, state
+                 FROM call_history WHERE chat_id = ?
+                 ORDER BY time DESC, conversation_id ASC LIMIT ?",
+            )
+            .bind(cid)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?,
+            None => sqlx::query(
+                "SELECT conversation_id, chat_id, caller_id, is_video, time, duration, state
+                 FROM call_history
+                 ORDER BY time DESC, conversation_id ASC LIMIT ?",
+            )
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?,
+        };
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let is_video_i64: i64 = row.try_get("is_video").map_err(map_sqlx_err)?;
+            out.push(CallHistoryEntry {
+                conversation_id: row.try_get("conversation_id").map_err(map_sqlx_err)?,
+                chat_id: row.try_get("chat_id").map_err(map_sqlx_err)?,
+                caller_id: row.try_get("caller_id").map_err(map_sqlx_err)?,
+                is_video: is_video_i64 != 0,
+                time: row.try_get("time").map_err(map_sqlx_err)?,
+                duration: row.try_get("duration").map_err(map_sqlx_err)?,
+                state: row.try_get("state").map_err(map_sqlx_err)?,
+            });
+        }
+        Ok(out)
     }
 
     pub async fn load_session_async(&self) -> Result<Option<SessionRecord>, StoreError> {
@@ -455,8 +631,7 @@ impl SqliteStore {
     }
 
     pub async fn save_session_async(&self, record: &SessionRecord) -> Result<(), StoreError> {
-        let json =
-            serde_json::to_string(record).map_err(|e| StoreError::Serde(e.to_string()))?;
+        let json = serde_json::to_string(record).map_err(|e| StoreError::Serde(e.to_string()))?;
         let now = SystemClock.now_millis();
         sqlx::query(
             "INSERT INTO session_state (id, record_json, updated_at) VALUES (1, ?, ?)
@@ -499,7 +674,10 @@ impl SqliteStore {
             .map(|m| m.id)
             .filter(|&id| id != 0)
         {
-            if self.is_message_deleted_tombstone(chat.id, pinned_id).await? {
+            if self
+                .is_message_deleted_tombstone(chat.id, pinned_id)
+                .await?
+            {
                 sanitized.pinned_message = None;
             }
         }
@@ -583,7 +761,10 @@ impl SqliteStore {
         Ok(out)
     }
 
-    pub async fn get_folders_by_ids(&self, folder_ids: &[String]) -> Result<Vec<Folder>, StoreError> {
+    pub async fn get_folders_by_ids(
+        &self,
+        folder_ids: &[String],
+    ) -> Result<Vec<Folder>, StoreError> {
         let mut out = Vec::with_capacity(folder_ids.len());
         for fid in folder_ids {
             if let Some(row) = sqlx::query("SELECT payload_json FROM folders WHERE folder_id = ?")
@@ -662,8 +843,9 @@ impl SqliteStore {
                 .await
                 .map_err(map_sqlx_err)?
                 {
-                    let p_deleted: Option<i64> =
-                        pending.try_get("deleted_remotely_at").map_err(map_sqlx_err)?;
+                    let p_deleted: Option<i64> = pending
+                        .try_get("deleted_remotely_at")
+                        .map_err(map_sqlx_err)?;
                     let p_edits: i32 = pending.try_get("edit_count").map_err(map_sqlx_err)?;
                     let p_decrypted: Option<String> =
                         pending.try_get("decrypted_text").map_err(map_sqlx_err)?;
@@ -724,7 +906,8 @@ impl SqliteStore {
 
                     let anti_delete_protected = final_deleted_at.is_some()
                         && !old_msg.text.is_empty()
-                        && (final_msg.is_removed() || (final_msg.text.is_empty() && new_ut <= old_ut));
+                        && (final_msg.is_removed()
+                            || (final_msg.text.is_empty() && new_ut <= old_ut));
                     let stale_update = old_ut > 0 && new_ut < old_ut;
 
                     if anti_delete_protected || stale_update {
@@ -846,7 +1029,11 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub async fn delete_messages(&self, chat_id: i64, message_ids: &[i64]) -> Result<(), StoreError> {
+    pub async fn delete_messages(
+        &self,
+        chat_id: i64,
+        message_ids: &[i64],
+    ) -> Result<(), StoreError> {
         if message_ids.is_empty() {
             return Ok(());
         }
@@ -872,12 +1059,11 @@ impl SqliteStore {
                 .map_err(map_sqlx_err)?;
             }
         }
-        if let Some(chat_row) =
-            sqlx::query("SELECT payload_json FROM chats WHERE chat_id = ?")
-                .bind(chat_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(map_sqlx_err)?
+        if let Some(chat_row) = sqlx::query("SELECT payload_json FROM chats WHERE chat_id = ?")
+            .bind(chat_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?
         {
             let raw: String = chat_row.try_get("payload_json").map_err(map_sqlx_err)?;
             let mut chat: Chat =
@@ -1025,12 +1211,11 @@ impl SqliteStore {
             .await
             .map_err(map_sqlx_err)?;
 
-        if let Some(chat_row) =
-            sqlx::query("SELECT payload_json FROM chats WHERE chat_id = ?")
-                .bind(chat_id)
-                .fetch_optional(&mut **tx)
-                .await
-                .map_err(map_sqlx_err)?
+        if let Some(chat_row) = sqlx::query("SELECT payload_json FROM chats WHERE chat_id = ?")
+            .bind(chat_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(map_sqlx_err)?
         {
             let raw: String = chat_row.try_get("payload_json").map_err(map_sqlx_err)?;
             let mut chat: Chat =
@@ -1229,9 +1414,7 @@ impl SqliteStore {
                 time: row.try_get("time").map_err(map_sqlx_err)?,
                 text: row.try_get("search_text").map_err(map_sqlx_err)?,
                 snippet: row.try_get("snip").map_err(map_sqlx_err)?,
-                deleted_remotely_at: row
-                    .try_get("deleted_remotely_at")
-                    .map_err(map_sqlx_err)?,
+                deleted_remotely_at: row.try_get("deleted_remotely_at").map_err(map_sqlx_err)?,
             });
         }
         Ok(hits)
@@ -1289,15 +1472,15 @@ impl SqliteStore {
         let sig_vec: Vec<u8> = row.try_get("sig_hash").map_err(map_sqlx_err)?;
         let dex_vec: Vec<u8> = row.try_get("dex_meta").map_err(map_sqlx_err)?;
         let so_vec: Vec<u8> = row.try_get("so_meta").map_err(map_sqlx_err)?;
-        let sig_hash: [u8; 32] = sig_vec
-            .try_into()
-            .map_err(|_| StoreError::Serde("invalid sig_hash length in integrity_baselines".into()))?;
-        let dex_meta: [u8; 32] = dex_vec
-            .try_into()
-            .map_err(|_| StoreError::Serde("invalid dex_meta length in integrity_baselines".into()))?;
-        let so_meta: [u8; 32] = so_vec
-            .try_into()
-            .map_err(|_| StoreError::Serde("invalid so_meta length in integrity_baselines".into()))?;
+        let sig_hash: [u8; 32] = sig_vec.try_into().map_err(|_| {
+            StoreError::Serde("invalid sig_hash length in integrity_baselines".into())
+        })?;
+        let dex_meta: [u8; 32] = dex_vec.try_into().map_err(|_| {
+            StoreError::Serde("invalid dex_meta length in integrity_baselines".into())
+        })?;
+        let so_meta: [u8; 32] = so_vec.try_into().map_err(|_| {
+            StoreError::Serde("invalid so_meta length in integrity_baselines".into())
+        })?;
         Ok(Some((
             version,
             IntegrityBaseline {
@@ -1322,7 +1505,8 @@ impl SqliteStore {
             message_id: i64::MIN,
             cid: Some(i64::MIN),
         });
-        self.list_messages_before_cursor(chat_id, cursor, limit).await
+        self.list_messages_before_cursor(chat_id, cursor, limit)
+            .await
     }
 
     /// Keyset cursor pagination strictly before `(time, seq, message_id, cid)` (or latest if `None`),
@@ -1396,7 +1580,8 @@ impl SqliteStore {
             message_id: i64::MAX,
             cid: Some(i64::MAX),
         };
-        self.list_messages_after_cursor(chat_id, cursor, limit).await
+        self.list_messages_after_cursor(chat_id, cursor, limit)
+            .await
     }
 
     /// Keyset cursor pagination strictly after `(time, seq, message_id, cid)`,
@@ -1572,14 +1757,13 @@ impl SqliteStore {
         message_id: i64,
         info: Option<&MessageReactionInfo>,
     ) -> Result<(), StoreError> {
-        let Some(row) = sqlx::query(
-            "SELECT payload_json FROM messages WHERE chat_id = ? AND message_id = ?",
-        )
-        .bind(chat_id)
-        .bind(message_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?
+        let Some(row) =
+            sqlx::query("SELECT payload_json FROM messages WHERE chat_id = ? AND message_id = ?")
+                .bind(chat_id)
+                .bind(message_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?
         else {
             return Ok(());
         };
@@ -1604,14 +1788,13 @@ impl SqliteStore {
         &self,
         notif: &NotifMsgReactionsChanged,
     ) -> Result<(), StoreError> {
-        let Some(row) = sqlx::query(
-            "SELECT payload_json FROM messages WHERE chat_id = ? AND message_id = ?",
-        )
-        .bind(notif.chat_id)
-        .bind(notif.message_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?
+        let Some(row) =
+            sqlx::query("SELECT payload_json FROM messages WHERE chat_id = ? AND message_id = ?")
+                .bind(notif.chat_id)
+                .bind(notif.message_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?
         else {
             return Ok(());
         };
@@ -1655,15 +1838,13 @@ impl SqliteStore {
         for (idx, folder) in folders.iter().enumerate() {
             let json =
                 serde_json::to_string(folder).map_err(|e| StoreError::Serde(e.to_string()))?;
-            sqlx::query(
-                "INSERT INTO folders (folder_id, position, payload_json) VALUES (?, ?, ?)",
-            )
-            .bind(&folder.id)
-            .bind(idx as i64)
-            .bind(json)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx_err)?;
+            sqlx::query("INSERT INTO folders (folder_id, position, payload_json) VALUES (?, ?, ?)")
+                .bind(&folder.id)
+                .bind(idx as i64)
+                .bind(json)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
         }
 
         sqlx::query(
@@ -1716,11 +1897,10 @@ impl SqliteStore {
         cache: &mut ClientCache,
         per_chat_messages: i64,
     ) -> Result<(), StoreError> {
-        let left_rows =
-            sqlx::query("SELECT key FROM sync_markers WHERE key LIKE 'left_chat:%'")
-                .fetch_all(&self.pool)
-                .await
-                .map_err(map_sqlx_err)?;
+        let left_rows = sqlx::query("SELECT key FROM sync_markers WHERE key LIKE 'left_chat:%'")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
         for row in left_rows {
             let key: String = row.try_get("key").map_err(map_sqlx_err)?;
             if let Some(id_str) = key.strip_prefix("left_chat:") {
@@ -1761,11 +1941,10 @@ impl SqliteStore {
             cache.contacts.insert(contact.id, contact);
         }
 
-        let folder_rows =
-            sqlx::query("SELECT payload_json FROM folders ORDER BY position ASC")
-                .fetch_all(&self.pool)
-                .await
-                .map_err(map_sqlx_err)?;
+        let folder_rows = sqlx::query("SELECT payload_json FROM folders ORDER BY position ASC")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
         let mut folders = Vec::with_capacity(folder_rows.len());
         for row in folder_rows {
             let raw: String = row.try_get("payload_json").map_err(map_sqlx_err)?;
@@ -1902,16 +2081,8 @@ impl SqliteStore {
         request: &MsgSendRequest,
         now_ms: i64,
     ) -> Result<i64, StoreError> {
-        self.enqueue_outbox_with_meta(
-            chat_id,
-            cid,
-            request,
-            now_ms,
-            OutboxStatus::Pending,
-            0,
-            0,
-        )
-        .await
+        self.enqueue_outbox_with_meta(chat_id, cid, request, now_ms, OutboxStatus::Pending, 0, 0)
+            .await
     }
 
     // Preserved public signature for v0.3.x compatibility; refactor to a params struct in an API-approved PR.
@@ -1927,14 +2098,13 @@ impl SqliteStore {
         session_epoch: u64,
     ) -> Result<i64, StoreError> {
         let json = serde_json::to_string(request).map_err(|e| StoreError::Serde(e.to_string()))?;
-        if let Some(existing) = sqlx::query(
-            "SELECT id FROM outbox_queue WHERE chat_id = ? AND cid = ? LIMIT 1",
-        )
-        .bind(chat_id)
-        .bind(cid)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?
+        if let Some(existing) =
+            sqlx::query("SELECT id FROM outbox_queue WHERE chat_id = ? AND cid = ? LIMIT 1")
+                .bind(chat_id)
+                .bind(cid)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?
         {
             let existing_id: i64 = existing.try_get("id").map_err(map_sqlx_err)?;
             sqlx::query(
@@ -1972,11 +2142,7 @@ impl SqliteStore {
         Ok(res.last_insert_rowid())
     }
 
-    pub async fn due_outbox(
-        &self,
-        now_ms: i64,
-        limit: i64,
-    ) -> Result<Vec<OutboxItem>, StoreError> {
+    pub async fn due_outbox(&self, now_ms: i64, limit: i64) -> Result<Vec<OutboxItem>, StoreError> {
         let rows = sqlx::query(
             "SELECT id, chat_id, cid, payload_json, status, account_id, session_epoch, attempts, next_retry_at, last_error, created_at
              FROM outbox_queue
@@ -2033,13 +2199,15 @@ impl SqliteStore {
         status: OutboxStatus,
         last_error: Option<&str>,
     ) -> Result<(), StoreError> {
-        sqlx::query("UPDATE outbox_queue SET status = ?, last_error = COALESCE(?, last_error) WHERE id = ?")
-            .bind(status.as_str())
-            .bind(last_error)
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .map_err(map_sqlx_err)?;
+        sqlx::query(
+            "UPDATE outbox_queue SET status = ?, last_error = COALESCE(?, last_error) WHERE id = ?",
+        )
+        .bind(status.as_str())
+        .bind(last_error)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
         Ok(())
     }
 
@@ -2324,9 +2492,8 @@ fn decode_message_rows(
 fn decode_message_row(row: &sqlx::sqlite::SqliteRow) -> Result<CachedMessage, StoreError> {
     let status_str: String = row.try_get("status").map_err(map_sqlx_err)?;
     let payload_json: String = row.try_get("payload_json").map_err(map_sqlx_err)?;
-    let deleted_remotely_at: Option<i64> = row
-        .try_get("deleted_remotely_at")
-        .map_err(map_sqlx_err)?;
+    let deleted_remotely_at: Option<i64> =
+        row.try_get("deleted_remotely_at").map_err(map_sqlx_err)?;
     let edit_count: i32 = row.try_get("edit_count").map_err(map_sqlx_err)?;
     let decrypted_text: Option<String> = row.try_get("decrypted_text").map_err(map_sqlx_err)?;
     let msg = serde_json::from_str(&payload_json).map_err(|e| StoreError::Serde(e.to_string()))?;
@@ -2357,12 +2524,21 @@ mod tests {
 
     #[tokio::test]
     async fn outbox_survives_reopen_and_repeated_migration() {
-        let path = std::env::temp_dir().join(format!("max-reopen-{}-{}.sqlite",
-            std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let path = std::env::temp_dir().join(format!(
+            "max-reopen-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         let store = SqliteStore::open(&path).await.unwrap();
         let req = MsgSendRequest::text(500, None, 777, "offline".into(), None);
         let id = store.enqueue_outbox(500, 777, &req, 100).await.unwrap();
-        store.mark_outbox_retry(id, 1, 200, "offline").await.unwrap();
+        store
+            .mark_outbox_retry(id, 1, 200, "offline")
+            .await
+            .unwrap();
         store.pool().close().await;
         let reopened = SqliteStore::open(&path).await.unwrap();
         reopened.migrate().await.unwrap();
@@ -2415,7 +2591,10 @@ mod tests {
         assert_eq!(page1[0].msg.id, 4);
         assert_eq!(page1[1].msg.id, 5);
 
-        let page2 = store.list_messages_paginated(500, Some(4000), 2).await.unwrap();
+        let page2 = store
+            .list_messages_paginated(500, Some(4000), 2)
+            .await
+            .unwrap();
         assert_eq!(page2.len(), 2);
         assert_eq!(page2[0].msg.id, 2);
         assert_eq!(page2[1].msg.id, 3);
@@ -2433,7 +2612,10 @@ mod tests {
 
         let mut cache = ClientCache::new();
         store.hydrate_cache(&mut cache, 10).await.unwrap();
-        assert_eq!(cache.chats.get(&500).unwrap().title.as_deref(), Some("Тест"));
+        assert_eq!(
+            cache.chats.get(&500).unwrap().title.as_deref(),
+            Some("Тест")
+        );
         assert_eq!(cache.messages.get(&500).unwrap().len(), 5);
         assert_eq!(cache.folder_sync, 42);
         assert_eq!(cache.folders.len(), 1);

@@ -334,11 +334,7 @@ impl MsgSendRequest {
 /// Response payload for `MSG_SEND (64)` (`rxc.java`).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct MsgSendResponse {
-    #[serde(
-        rename = "chatId",
-        default,
-        deserialize_with = "lenient::i64_lenient"
-    )]
+    #[serde(rename = "chatId", default, deserialize_with = "lenient::i64_lenient")]
     pub chat_id: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<Message>,
@@ -386,11 +382,7 @@ impl MsgDeleteRequest {
 /// Response payload for `MSG_DELETE (66)` (`gvc.java`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct MsgDeleteResponse {
-    #[serde(
-        rename = "chatId",
-        default,
-        deserialize_with = "lenient::i64_lenient"
-    )]
+    #[serde(rename = "chatId", default, deserialize_with = "lenient::i64_lenient")]
     pub chat_id: i64,
     #[serde(
         rename = "messageIds",
@@ -460,17 +452,9 @@ impl MsgEditRequest {
 /// Server push payload for `NOTIF_MSG_DELAYED (154)` (`gvj.java:181` / `chp.java:8`).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct NotifMsgDelayed {
-    #[serde(
-        rename = "chatId",
-        default,
-        deserialize_with = "lenient::i64_lenient"
-    )]
+    #[serde(rename = "chatId", default, deserialize_with = "lenient::i64_lenient")]
     pub chat_id: i64,
-    #[serde(
-        rename = "userId",
-        default,
-        deserialize_with = "lenient::i64_lenient"
-    )]
+    #[serde(rename = "userId", default, deserialize_with = "lenient::i64_lenient")]
     pub user_id: i64,
     #[serde(
         rename = "updateTypeId",
@@ -506,11 +490,7 @@ pub struct MsgEditResponse {
 /// Server push payload for `NOTIF_MESSAGE (128)` (`kgd.java`).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct NotifMessage {
-    #[serde(
-        rename = "chatId",
-        default,
-        deserialize_with = "lenient::i64_lenient"
-    )]
+    #[serde(rename = "chatId", default, deserialize_with = "lenient::i64_lenient")]
     pub chat_id: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat: Option<Chat>,
@@ -579,17 +559,9 @@ pub struct NotifMessageAck {
 /// Server push payload for `NOTIF_TYPING (129)` (`mhd.java`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct NotifTyping {
-    #[serde(
-        rename = "chatId",
-        default,
-        deserialize_with = "lenient::i64_lenient"
-    )]
+    #[serde(rename = "chatId", default, deserialize_with = "lenient::i64_lenient")]
     pub chat_id: i64,
-    #[serde(
-        rename = "userId",
-        default,
-        deserialize_with = "lenient::i64_lenient"
-    )]
+    #[serde(rename = "userId", default, deserialize_with = "lenient::i64_lenient")]
     pub user_id: i64,
     #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
     pub typing_type: Option<String>,
@@ -598,17 +570,9 @@ pub struct NotifTyping {
 /// Server push payload for `NOTIF_MARK (130)` (`r4f.java:1030`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct NotifMark {
-    #[serde(
-        rename = "chatId",
-        default,
-        deserialize_with = "lenient::i64_lenient"
-    )]
+    #[serde(rename = "chatId", default, deserialize_with = "lenient::i64_lenient")]
     pub chat_id: i64,
-    #[serde(
-        rename = "userId",
-        default,
-        deserialize_with = "lenient::i64_lenient"
-    )]
+    #[serde(rename = "userId", default, deserialize_with = "lenient::i64_lenient")]
     pub user_id: i64,
     #[serde(default, deserialize_with = "lenient::i64_lenient")]
     pub mark: i64,
@@ -803,9 +767,8 @@ mod tests {
 
         // Plain text send
         let send_plain = MsgSendRequest::text(100, None, 12345, "Привет!".into(), None);
-        let pkt =
-            Packet::from_msgpack(PacketCmd::RequestOrNotif, 2, Opcode::MsgSend, &send_plain)
-                .unwrap();
+        let pkt = Packet::from_msgpack(PacketCmd::RequestOrNotif, 2, Opcode::MsgSend, &send_plain)
+            .unwrap();
         let decoded: MsgSendRequest = pkt.decode_msgpack().unwrap();
         assert_eq!(decoded, send_plain);
         assert_eq!(decoded.chat_id, Some(100));
@@ -813,9 +776,8 @@ mod tests {
 
         // Reply send
         let send_reply = MsgSendRequest::text(100, None, 12346, "Ответ".into(), Some(999));
-        let pkt =
-            Packet::from_msgpack(PacketCmd::RequestOrNotif, 3, Opcode::MsgSend, &send_reply)
-                .unwrap();
+        let pkt = Packet::from_msgpack(PacketCmd::RequestOrNotif, 3, Opcode::MsgSend, &send_reply)
+            .unwrap();
         let decoded: MsgSendRequest = pkt.decode_msgpack().unwrap();
         assert_eq!(decoded, send_reply);
         assert_eq!(decoded.message.link.as_ref().unwrap().link_type, "REPLY");
@@ -823,16 +785,17 @@ mod tests {
 
         // Saved messages send (chatId omitted when 0, userId provided)
         let send_saved = MsgSendRequest::text(0, Some(777), 12347, "Заметка".into(), None);
-        let pkt =
-            Packet::from_msgpack(PacketCmd::RequestOrNotif, 4, Opcode::MsgSend, &send_saved)
-                .unwrap();
+        let pkt = Packet::from_msgpack(PacketCmd::RequestOrNotif, 4, Opcode::MsgSend, &send_saved)
+            .unwrap();
         let val = pkt.decode_value().unwrap();
         let map = val.as_map().unwrap();
         assert!(
             !map.iter().any(|(k, _)| k.as_str() == Some("chatId")),
             "chatId must be omitted when 0"
         );
-        assert!(map.iter().any(|(k, v)| k.as_str() == Some("userId") && v.as_i64() == Some(777)));
+        assert!(map
+            .iter()
+            .any(|(k, v)| k.as_str() == Some("userId") && v.as_i64() == Some(777)));
         let decoded: MsgSendRequest = pkt.decode_msgpack().unwrap();
         assert_eq!(decoded, send_saved);
 
@@ -874,16 +837,17 @@ mod tests {
             post_id: None,
             chat_type: Some("GROUP_CHAT".into()),
         };
-        let pkt = Packet::from_msgpack(PacketCmd::ResponseOk, 9, Opcode::NotifMessage, &ack)
-            .unwrap();
+        let pkt =
+            Packet::from_msgpack(PacketCmd::ResponseOk, 9, Opcode::NotifMessage, &ack).unwrap();
         let decoded: NotifMessageAck = pkt.decode_msgpack().unwrap();
         assert_eq!(decoded, ack);
 
         // MsgGet / LinkInfo / MsgSendCallback + OutgoingAttach
         let send_attach = MsgSendRequest::text(100, None, 12348, String::new(), None)
             .with_outgoing_attaches(vec![OutgoingAttach::photo("ptok")]);
-        let pkt = Packet::from_msgpack(PacketCmd::RequestOrNotif, 10, Opcode::MsgSend, &send_attach)
-            .unwrap();
+        let pkt =
+            Packet::from_msgpack(PacketCmd::RequestOrNotif, 10, Opcode::MsgSend, &send_attach)
+                .unwrap();
         let decoded: MsgSendRequest = pkt.decode_msgpack().unwrap();
         assert_eq!(decoded.message.attaches.len(), 1);
 
@@ -891,8 +855,8 @@ mod tests {
             chat_id: 100,
             message_ids: vec![1, 2, 3],
         };
-        let pkt = Packet::from_msgpack(PacketCmd::RequestOrNotif, 11, Opcode::MsgGet, &msg_get)
-            .unwrap();
+        let pkt =
+            Packet::from_msgpack(PacketCmd::RequestOrNotif, 11, Opcode::MsgGet, &msg_get).unwrap();
         assert_eq!(pkt.decode_msgpack::<MsgGetRequest>().unwrap(), msg_get);
 
         let link_info = LinkInfoRequest {
@@ -909,13 +873,8 @@ mod tests {
             payload: Some("btn_ok".into()),
             is_countdown: None,
         };
-        let pkt = Packet::from_msgpack(
-            PacketCmd::RequestOrNotif,
-            13,
-            Opcode::MsgSendCallback,
-            &cb,
-        )
-        .unwrap();
+        let pkt = Packet::from_msgpack(PacketCmd::RequestOrNotif, 13, Opcode::MsgSendCallback, &cb)
+            .unwrap();
         assert_eq!(pkt.decode_msgpack::<MsgSendCallbackRequest>().unwrap(), cb);
     }
 
@@ -938,7 +897,10 @@ mod tests {
                     (
                         rmpv::Value::String("contact".into()),
                         rmpv::Value::Map(vec![
-                            (rmpv::Value::String("id".into()), rmpv::Value::Integer(10i64.into())),
+                            (
+                                rmpv::Value::String("id".into()),
+                                rmpv::Value::Integer(10i64.into()),
+                            ),
                             (
                                 rmpv::Value::String("names".into()),
                                 rmpv::Value::Array(vec![rmpv::Value::Map(vec![
@@ -963,7 +925,10 @@ mod tests {
             (
                 rmpv::Value::String("chats".into()),
                 rmpv::Value::Array(vec![rmpv::Value::Map(vec![
-                    (rmpv::Value::String("id".into()), rmpv::Value::Integer(500i64.into())),
+                    (
+                        rmpv::Value::String("id".into()),
+                        rmpv::Value::Integer(500i64.into()),
+                    ),
                     (
                         rmpv::Value::String("type".into()),
                         rmpv::Value::String("DIALOG".into()),
@@ -981,7 +946,10 @@ mod tests {
                             ),
                         ]),
                     ),
-                    (rmpv::Value::String("newMessages".into()), rmpv::Value::Integer(2i64.into())),
+                    (
+                        rmpv::Value::String("newMessages".into()),
+                        rmpv::Value::Integer(2i64.into()),
+                    ),
                     (rmpv::Value::String("options".into()), rmpv::Value::Nil),
                     (
                         rmpv::Value::String("unknownServerField".into()),
@@ -994,8 +962,14 @@ mod tests {
                 rmpv::Value::Map(vec![(
                     rmpv::Value::Integer(500i64.into()),
                     rmpv::Value::Array(vec![rmpv::Value::Map(vec![
-                        (rmpv::Value::String("id".into()), rmpv::Value::Integer(9001i64.into())),
-                        (rmpv::Value::String("sender".into()), rmpv::Value::Integer(20i64.into())),
+                        (
+                            rmpv::Value::String("id".into()),
+                            rmpv::Value::Integer(9001i64.into()),
+                        ),
+                        (
+                            rmpv::Value::String("sender".into()),
+                            rmpv::Value::Integer(20i64.into()),
+                        ),
                         (
                             rmpv::Value::String("time".into()),
                             rmpv::Value::Integer(1_710_000_000_050i64.into()),
@@ -1063,7 +1037,10 @@ mod tests {
             "Степан"
         );
         assert_eq!(resp.chats.len(), 1);
-        assert_eq!(resp.chats[0].participants.get(&20), Some(&1_710_000_000_200));
+        assert_eq!(
+            resp.chats[0].participants.get(&20),
+            Some(&1_710_000_000_200)
+        );
         assert_eq!(resp.chats[0].new_messages, 2);
 
         let chat_msgs = resp.messages.get(&500).unwrap();
@@ -1139,7 +1116,10 @@ mod tests {
         let pkt =
             Packet::from_msgpack(PacketCmd::RequestOrNotif, 10, Opcode::MsgSend, &fwd).unwrap();
         let decoded_fwd: MsgSendRequest = pkt.decode_msgpack().unwrap();
-        assert_eq!(decoded_fwd.message.link.as_ref().unwrap().link_type, "FORWARD");
+        assert_eq!(
+            decoded_fwd.message.link.as_ref().unwrap().link_type,
+            "FORWARD"
+        );
         assert_eq!(decoded_fwd.message.elements.len(), 1);
         assert_eq!(decoded_fwd.silent, Some(true));
         assert_eq!(decoded_fwd.notify, Some(false));
@@ -1149,9 +1129,8 @@ mod tests {
             user_id: 20,
             typing_type: Some("TEXT".into()),
         };
-        let pkt =
-            Packet::from_msgpack(PacketCmd::RequestOrNotif, 78, Opcode::NotifTyping, &typing)
-                .unwrap();
+        let pkt = Packet::from_msgpack(PacketCmd::RequestOrNotif, 78, Opcode::NotifTyping, &typing)
+            .unwrap();
         assert_eq!(pkt.decode_msgpack::<NotifTyping>().unwrap(), typing);
 
         let mark = NotifMark {
@@ -1171,23 +1150,24 @@ mod tests {
                 ..Default::default()
             },
         };
-        let pkt = Packet::from_msgpack(
-            PacketCmd::RequestOrNotif,
-            80,
-            Opcode::NotifChat,
-            &chat_upd,
-        )
-        .unwrap();
+        let pkt = Packet::from_msgpack(PacketCmd::RequestOrNotif, 80, Opcode::NotifChat, &chat_upd)
+            .unwrap();
         assert_eq!(pkt.decode_msgpack::<NotifChat>().unwrap(), chat_upd);
 
         // NotifMsgDelete with raw integer `chat` key
         let del_raw = rmpv::Value::Map(vec![
-            (rmpv::Value::String("chat".into()), rmpv::Value::Integer(500i64.into())),
+            (
+                rmpv::Value::String("chat".into()),
+                rmpv::Value::Integer(500i64.into()),
+            ),
             (
                 rmpv::Value::String("messageIds".into()),
                 rmpv::Value::Array(vec![rmpv::Value::Integer(1234i64.into())]),
             ),
-            (rmpv::Value::String("ttl".into()), rmpv::Value::Boolean(false)),
+            (
+                rmpv::Value::String("ttl".into()),
+                rmpv::Value::Boolean(false),
+            ),
         ]);
         let pkt = Packet::new(
             PacketCmd::RequestOrNotif,
@@ -1210,9 +1190,12 @@ mod tests {
                 ..Default::default()
             }],
         };
-        let pkt = Packet::from_msgpack(PacketCmd::ResponseOk, 82, Opcode::ContactInfo, &ci_resp)
-            .unwrap();
-        assert_eq!(pkt.decode_msgpack::<ContactInfoResponse>().unwrap(), ci_resp);
+        let pkt =
+            Packet::from_msgpack(PacketCmd::ResponseOk, 82, Opcode::ContactInfo, &ci_resp).unwrap();
+        assert_eq!(
+            pkt.decode_msgpack::<ContactInfoResponse>().unwrap(),
+            ci_resp
+        );
 
         let hist_resp = ChatHistoryResponse {
             messages: vec![Message {
@@ -1325,7 +1308,8 @@ mod tests {
                 ..Default::default()
             },
         ]);
-        let pkt = Packet::from_msgpack(PacketCmd::RequestOrNotif, 1, Opcode::MsgSend, &req).unwrap();
+        let pkt =
+            Packet::from_msgpack(PacketCmd::RequestOrNotif, 1, Opcode::MsgSend, &req).unwrap();
         let decoded: MsgSendRequest = pkt.decode_msgpack().unwrap();
         assert_eq!(decoded.message.text.as_deref(), Some(text));
         assert_eq!(decoded.message.elements.len(), 3);
@@ -1335,15 +1319,33 @@ mod tests {
 
         // Incoming message with unknown element type and extra unknown field keeps all text.
         let raw_msg = rmpv::Value::Map(vec![
-            (rmpv::Value::String("id".into()), rmpv::Value::Integer(88.into())),
-            (rmpv::Value::String("text".into()), rmpv::Value::String(text.into())),
+            (
+                rmpv::Value::String("id".into()),
+                rmpv::Value::Integer(88.into()),
+            ),
+            (
+                rmpv::Value::String("text".into()),
+                rmpv::Value::String(text.into()),
+            ),
             (
                 rmpv::Value::String("elements".into()),
                 rmpv::Value::Array(vec![rmpv::Value::Map(vec![
-                    (rmpv::Value::String("type".into()), rmpv::Value::String("FUTURE_STYLE".into())),
-                    (rmpv::Value::String("from".into()), rmpv::Value::Integer(0.into())),
-                    (rmpv::Value::String("length".into()), rmpv::Value::Integer(2.into())),
-                    (rmpv::Value::String("extraFlag".into()), rmpv::Value::Boolean(true)),
+                    (
+                        rmpv::Value::String("type".into()),
+                        rmpv::Value::String("FUTURE_STYLE".into()),
+                    ),
+                    (
+                        rmpv::Value::String("from".into()),
+                        rmpv::Value::Integer(0.into()),
+                    ),
+                    (
+                        rmpv::Value::String("length".into()),
+                        rmpv::Value::Integer(2.into()),
+                    ),
+                    (
+                        rmpv::Value::String("extraFlag".into()),
+                        rmpv::Value::Boolean(true),
+                    ),
                 ])]),
             ),
         ]);

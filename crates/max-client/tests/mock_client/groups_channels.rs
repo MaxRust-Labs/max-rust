@@ -11,7 +11,9 @@ impl TempDbPath {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        Self(std::env::temp_dir().join(format!("max_rust_{name}_{}_{nanos}.db", std::process::id())))
+        Self(
+            std::env::temp_dir().join(format!("max_rust_{name}_{}_{nanos}.db", std::process::id())),
+        )
     }
 }
 
@@ -234,7 +236,13 @@ async fn g02_members_pagination_and_permission_denied_preserves_cache() {
 
     let p2 = client
         .chats()
-        .members(200, Some("ADMIN".into()), p1.marker, Some(2), Some("al".into()))
+        .members(
+            200,
+            Some("ADMIN".into()),
+            p1.marker,
+            Some(2),
+            Some("al".into()),
+        )
         .await
         .unwrap();
     assert_eq!(p2.members.len(), 1);
@@ -312,9 +320,12 @@ async fn g03_invite_links_lifecycle_and_leave_no_resurrection() {
         .unwrap();
 
     // Seed message history to verify leave keeps history separate from membership.
-    db.upsert_message(300, &max_client::CachedMessage::sent(sample_msg(1, 500, 7, "hi")))
-        .await
-        .unwrap();
+    db.upsert_message(
+        300,
+        &max_client::CachedMessage::sent(sample_msg(1, 500, 7, "hi")),
+    )
+    .await
+    .unwrap();
 
     assert!(client
         .chats()
@@ -328,7 +339,11 @@ async fn g03_invite_links_lifecycle_and_leave_no_resurrection() {
         .unwrap();
     assert_eq!(info.chat.as_ref().map(|c| c.id), Some(300));
 
-    let _ = client.chats().list_links(300, None, Some(10)).await.unwrap();
+    let _ = client
+        .chats()
+        .list_links(300, None, Some(10))
+        .await
+        .unwrap();
     let created = client
         .chats()
         .create_link(ChatLinkCreateRequest {
@@ -363,7 +378,11 @@ async fn g03_invite_links_lifecycle_and_leave_no_resurrection() {
     assert!(!client.cache().read().unwrap().chats.contains_key(&300));
     assert!(db.get_chat(300).await.unwrap().is_none());
 
-    client.cache().write().unwrap().upsert_chat(base_chat.clone());
+    client
+        .cache()
+        .write()
+        .unwrap()
+        .upsert_chat(base_chat.clone());
     assert!(!client.cache().read().unwrap().chats.contains_key(&300));
     db.upsert_chat(&base_chat).await.unwrap();
     assert!(db.get_chat(300).await.unwrap().is_none());
@@ -436,7 +455,11 @@ async fn g04_mutations_persist_title_and_members_together() {
         .await
         .unwrap();
 
-    client.chats().set_title(400, "Renamed Group").await.unwrap();
+    client
+        .chats()
+        .set_title(400, "Renamed Group")
+        .await
+        .unwrap();
     client
         .chats()
         .add_members(400, vec![10, 11], true)
@@ -479,13 +502,25 @@ async fn g04_mutations_persist_title_and_members_together() {
         .unwrap();
     assert!(client2.chats().set_title(400, "Bad").await.is_err());
     assert_eq!(
-        reopened.get_chat(400).await.unwrap().unwrap().title.as_deref(),
+        reopened
+            .get_chat(400)
+            .await
+            .unwrap()
+            .unwrap()
+            .title
+            .as_deref(),
         Some("Renamed Group")
     );
     let refreshed = client2.chats().info(vec![400]).await.unwrap();
     assert_eq!(refreshed.chats[0].title.as_deref(), Some("Server Truth"));
     assert_eq!(
-        reopened.get_chat(400).await.unwrap().unwrap().title.as_deref(),
+        reopened
+            .get_chat(400)
+            .await
+            .unwrap()
+            .unwrap()
+            .title
+            .as_deref(),
         Some("Server Truth")
     );
     client2.shutdown().await;
@@ -600,9 +635,12 @@ async fn g06_clear_and_delete_respect_boundary_fts_and_other_chat() {
         (600, 3, 300, "alpha after"),
         (601, 9, 150, "alpha other"),
     ] {
-        db.upsert_message(chat_id, &max_client::CachedMessage::sent(sample_msg(id, t, 7, txt)))
-            .await
-            .unwrap();
+        db.upsert_message(
+            chat_id,
+            &max_client::CachedMessage::sent(sample_msg(id, t, 7, txt)),
+        )
+        .await
+        .unwrap();
     }
 
     // Clear up to boundary 200: ids 1 and 2 must vanish; id 3 and chat 601 stay.
@@ -617,12 +655,18 @@ async fn g06_clear_and_delete_respect_boundary_fts_and_other_chat() {
     assert_eq!(db_msgs.len(), 1);
     assert_eq!(db_msgs[0].msg.id, 3);
 
-    let fts_hits = db.search_messages_fts("alpha", Some(600), 10).await.unwrap();
+    let fts_hits = db
+        .search_messages_fts("alpha", Some(600), 10)
+        .await
+        .unwrap();
     assert_eq!(fts_hits.len(), 1);
     assert_eq!(fts_hits[0].message_id, 3);
 
     // Other chat is untouched.
-    let other_hits = db.search_messages_fts("alpha", Some(601), 10).await.unwrap();
+    let other_hits = db
+        .search_messages_fts("alpha", Some(601), 10)
+        .await
+        .unwrap();
     assert_eq!(other_hits.len(), 1);
     assert_eq!(other_hits[0].message_id, 9);
 
@@ -634,7 +678,11 @@ async fn g06_clear_and_delete_respect_boundary_fts_and_other_chat() {
     client.chats().delete(600, 300, false).await.unwrap();
     assert!(!client.cache().read().unwrap().chats.contains_key(&600));
     assert!(db.get_chat(600).await.unwrap().is_none());
-    assert!(db.list_messages_paginated(600, None, 10).await.unwrap().is_empty());
+    assert!(db
+        .list_messages_paginated(600, None, 10)
+        .await
+        .unwrap()
+        .is_empty());
     assert!(db.get_chat(601).await.unwrap().is_some());
 
     client.shutdown().await;

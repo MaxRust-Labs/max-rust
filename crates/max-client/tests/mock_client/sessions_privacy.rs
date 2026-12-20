@@ -12,7 +12,9 @@ impl TempDbPath {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        Self(std::env::temp_dir().join(format!("max_rust_{name}_{}_{nanos}.db", std::process::id())))
+        Self(
+            std::env::temp_dir().join(format!("max_rust_{name}_{}_{nanos}.db", std::process::id())),
+        )
     }
 }
 
@@ -244,7 +246,11 @@ async fn p02_no_spurious_typing_or_mark_read_frames() {
 
     // Control run: explicit calls DO emit the RPCs.
     client.messages().typing(88).await.unwrap();
-    client.messages().mark_read(88, 5_000, Some(101)).await.unwrap();
+    client
+        .messages()
+        .mark_read(88, 5_000, Some(101))
+        .await
+        .unwrap();
     {
         let ops = seen_opcodes.lock().unwrap();
         assert!(ops.contains(&Opcode::MsgTyping));

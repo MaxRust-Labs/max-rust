@@ -89,7 +89,11 @@ impl fmt::Debug for AuthCheckpoint {
                 .field("phone", phone)
                 .field(
                     "track_id",
-                    &if track_id.is_empty() { "" } else { "[REDACTED]" },
+                    &if track_id.is_empty() {
+                        ""
+                    } else {
+                        "[REDACTED]"
+                    },
                 )
                 .field("hint", hint)
                 .field("email", email)

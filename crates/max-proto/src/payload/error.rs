@@ -85,8 +85,7 @@ impl TamError {
         .flatten()
         {
             let trimmed = candidate.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with("Key:") && !trimmed.starts_with("key:")
-            {
+            if !trimmed.is_empty() && !trimmed.starts_with("Key:") && !trimmed.starts_with("key:") {
                 return trimmed;
             }
         }

@@ -38,13 +38,13 @@ struct OracleMessage {
 
 #[tokio::test]
 async fn sdk_04_deterministic_10000_events_stress_matches_oracle() {
-    let tmp_path = std::env::temp_dir().join(format!(
-        "max_rust_sdk04_stress_{}.db",
-        std::process::id()
-    ));
+    let tmp_path =
+        std::env::temp_dir().join(format!("max_rust_sdk04_stress_{}.db", std::process::id()));
     let _ = std::fs::remove_file(&tmp_path);
 
-    let store = SqliteStore::open(&tmp_path).await.expect("open temp sqlite");
+    let store = SqliteStore::open(&tmp_path)
+        .await
+        .expect("open temp sqlite");
     let mut cache = ClientCache::new();
     cache.my_id = 100;
     cache.contacts.insert(
@@ -119,7 +119,10 @@ async fn sdk_04_deterministic_10000_events_stress_matches_oracle() {
                 decrypted_text: decrypted.clone(),
             };
             cache.upsert_message(chat_id, cm.clone());
-            store.upsert_message(chat_id, &cm).await.expect("insert msg");
+            store
+                .upsert_message(chat_id, &cm)
+                .await
+                .expect("insert msg");
             oracle.insert(
                 (chat_id, msg_id),
                 OracleMessage {
@@ -135,8 +138,10 @@ async fn sdk_04_deterministic_10000_events_stress_matches_oracle() {
         } else {
             let max_id = (next_msg_id - 1).max(1);
             let target_id = 1 + (rng.range(max_id as usize) as i64);
-            let Some((&target_chat, _)) =
-                oracle.keys().find(|(_, mid)| *mid == target_id).map(|k| (k, ()))
+            let Some((&target_chat, _)) = oracle
+                .keys()
+                .find(|(_, mid)| *mid == target_id)
+                .map(|k| (k, ()))
             else {
                 continue;
             };
@@ -239,7 +244,10 @@ async fn sdk_04_deterministic_10000_events_stress_matches_oracle() {
                         ..Default::default()
                     });
                     cache.upsert_message(c_id, stub.clone());
-                    store.upsert_message(c_id, &stub).await.expect("removed stub");
+                    store
+                        .upsert_message(c_id, &stub)
+                        .await
+                        .expect("removed stub");
                 }
                 _ => {
                     // Explicit local delete with tombstone + replay attempt (must NOT resurrect!)

@@ -84,11 +84,7 @@ pub struct MsgGetDetailedReactionsRequest {
 /// Single user reaction entry inside `MsgGetDetailedReactionsResponse`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DetailedReactionEntry {
-    #[serde(
-        rename = "userId",
-        default,
-        deserialize_with = "lenient::i64_lenient"
-    )]
+    #[serde(rename = "userId", default, deserialize_with = "lenient::i64_lenient")]
     pub user_id: i64,
     #[serde(default)]
     pub reaction: Reaction,
@@ -110,11 +106,7 @@ pub struct MsgGetDetailedReactionsResponse {
 /// Server push payload for `NOTIF_MSG_REACTIONS_CHANGED (155)` (`ygd.java`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct NotifMsgReactionsChanged {
-    #[serde(
-        rename = "chatId",
-        default,
-        deserialize_with = "lenient::i64_lenient"
-    )]
+    #[serde(rename = "chatId", default, deserialize_with = "lenient::i64_lenient")]
     pub chat_id: i64,
     #[serde(
         rename = "postId",
@@ -142,11 +134,7 @@ pub struct NotifMsgReactionsChanged {
 /// Server push payload for `NOTIF_MSG_YOU_REACTED (156)` (`ahd.java`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct NotifMsgYouReacted {
-    #[serde(
-        rename = "chatId",
-        default,
-        deserialize_with = "lenient::i64_lenient"
-    )]
+    #[serde(rename = "chatId", default, deserialize_with = "lenient::i64_lenient")]
     pub chat_id: i64,
     #[serde(
         rename = "postId",
@@ -187,11 +175,7 @@ pub struct MsgSearchRequest {
 /// Message hit entry in `MSG_SEARCH (73)` / `CHAT_SEARCH (68)` (`rj5.c`).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct SearchMessageResult {
-    #[serde(
-        rename = "chatId",
-        default,
-        deserialize_with = "lenient::i64_lenient"
-    )]
+    #[serde(rename = "chatId", default, deserialize_with = "lenient::i64_lenient")]
     pub chat_id: i64,
     #[serde(default, deserialize_with = "lenient::null_default")]
     pub message: Message,
@@ -634,11 +618,7 @@ pub struct ContactListResponse {
 /// Request payload for `CONTACT_PRESENCE (35)` (`y60.java:94`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ContactPresenceRequest {
-    #[serde(
-        rename = "contactIds",
-        default,
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(rename = "contactIds", default, skip_serializing_if = "Vec::is_empty")]
     pub contact_ids: Vec<i64>,
 }
 
@@ -654,11 +634,7 @@ pub struct ContactPresenceResponse {
 /// Server push payload for `NOTIF_PRESENCE (132)` (`bhd.java`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct NotifPresence {
-    #[serde(
-        rename = "userId",
-        default,
-        deserialize_with = "lenient::i64_lenient"
-    )]
+    #[serde(rename = "userId", default, deserialize_with = "lenient::i64_lenient")]
     pub user_id: i64,
     #[serde(default, deserialize_with = "lenient::null_default")]
     pub presence: Presence,
@@ -843,11 +819,7 @@ pub struct FileUploadRequest {
 /// Single upload target inside `FileUploadResponse` (`h38.java`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct FileUploadInfo {
-    #[serde(
-        rename = "fileId",
-        default,
-        deserialize_with = "lenient::i64_lenient"
-    )]
+    #[serde(rename = "fileId", default, deserialize_with = "lenient::i64_lenient")]
     pub file_id: i64,
     #[serde(default, deserialize_with = "lenient::null_default")]
     pub url: String,
@@ -1004,9 +976,8 @@ mod tests {
     #[test]
     fn social_requests_roundtrip_msgpack() {
         let react = MsgReactionRequest::emoji(100, 555, "👍");
-        let pkt =
-            Packet::from_msgpack(PacketCmd::RequestOrNotif, 1, Opcode::MsgReaction, &react)
-                .unwrap();
+        let pkt = Packet::from_msgpack(PacketCmd::RequestOrNotif, 1, Opcode::MsgReaction, &react)
+            .unwrap();
         let decoded: MsgReactionRequest = pkt.decode_msgpack().unwrap();
         assert_eq!(decoded, react);
 
@@ -1017,8 +988,7 @@ mod tests {
             marker: None,
         };
         let pkt =
-            Packet::from_msgpack(PacketCmd::RequestOrNotif, 2, Opcode::MsgSearch, &search)
-                .unwrap();
+            Packet::from_msgpack(PacketCmd::RequestOrNotif, 2, Opcode::MsgSearch, &search).unwrap();
         assert_eq!(pkt.decode_msgpack::<MsgSearchRequest>().unwrap(), search);
 
         let members = ChatMembersUpdateRequest::add(777, vec![10, 20], true);
@@ -1048,8 +1018,7 @@ mod tests {
             qr_link: "https://max.ru/qr/abc".into(),
         };
         let pkt =
-            Packet::from_msgpack(PacketCmd::RequestOrNotif, 5, Opcode::AuthQrApprove, &qr)
-                .unwrap();
+            Packet::from_msgpack(PacketCmd::RequestOrNotif, 5, Opcode::AuthQrApprove, &qr).unwrap();
         assert_eq!(pkt.decode_msgpack::<AuthQrApproveRequest>().unwrap(), qr);
     }
 

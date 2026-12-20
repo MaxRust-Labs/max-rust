@@ -9,6 +9,7 @@ use max_proto::payload::{
 };
 use max_proto::Opcode;
 
+use crate::cache::CallLifecycleState;
 use crate::error::ClientError;
 use crate::MaxClient;
 
@@ -76,13 +77,29 @@ impl<'a> CallsApi<'a> {
         conversation_id: impl Into<String>,
         reason: Option<String>,
     ) -> Result<(), ClientError> {
+        let conv_id = conversation_id.into();
+        if conv_id.trim().is_empty() {
+            return Err(ClientError::InvalidArgument(
+                "conversation_id cannot be empty".into(),
+            ));
+        }
         let req = VideoChatHangupRequest {
-            conversation_id: conversation_id.into(),
-            reason,
+            conversation_id: conv_id.clone(),
+            reason: reason.clone(),
         };
-        self.client
+        let res = self
+            .client
             .raw_rpc_unit(Opcode::VideoChatHangup, &req)
-            .await
+            .await;
+        if let Ok(mut cache) = self.client.cache().write() {
+            cache.apply_call_signal(
+                &conv_id,
+                CallLifecycleState::Ended {
+                    reason: reason.or_else(|| Some("HANGUP".into())),
+                },
+            );
+        }
+        res
     }
 
     pub async fn members(
@@ -126,10 +143,24 @@ impl<'a> CallsApi<'a> {
             from_time,
             count,
         };
-        self.client.raw_rpc(Opcode::VideoChatHistory, &req).await
+        let resp: VideoChatHistoryResponse =
+            self.client.raw_rpc(Opcode::VideoChatHistory, &req).await?;
+        if let Ok(mut cache) = self.client.cache().write() {
+            for entry in &resp.calls {
+                cache.apply_call_history_entry(entry.clone());
+            }
+        }
+        #[cfg(feature = "sqlite")]
+        if let Some(sqlite) = self.client.sqlite() {
+            if let Err(err) = sqlite.upsert_call_history(&resp.calls).await {
+                tracing::warn!(error = %err, "failed to persist call history page");
+            }
+        }
+        Ok(resp)
     }
 
     /// Start a call using a `CallMediaEngine` (attaching SDP offer inside `internalParams`).
+    /// On RPC or answer failure, closes `engine` before returning the original error.
     pub async fn start_with_engine(
         &self,
         callee_ids: Vec<i64>,
@@ -142,7 +173,7 @@ impl<'a> CallsApi<'a> {
             rmpv::Value::String("sdpOffer".into()),
             rmpv::Value::String(sdp_offer.into()),
         )]);
-        let resp = self
+        let resp = match self
             .start(VideoChatStartRequest {
                 conversation_id: None,
                 callee_ids,
@@ -150,14 +181,34 @@ impl<'a> CallsApi<'a> {
                 is_video,
                 internal_params: Some(internal_params),
             })
-            .await?;
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                if let Err(close_err) = engine.close().await {
+                    tracing::warn!(error = %close_err, "failed to close call media engine after start error");
+                }
+                return Err(err);
+            }
+        };
         if let Some(answer) = &resp.sdp_answer {
-            engine.set_answer(answer.clone()).await?;
+            if let Err(err) = engine.set_answer(answer.clone()).await {
+                if let Err(close_err) = engine.close().await {
+                    tracing::warn!(error = %close_err, "failed to close call media engine after set_answer error");
+                }
+                return Err(err);
+            }
+        }
+        if !resp.conversation_id.is_empty() {
+            if let Ok(mut cache) = self.client.cache().write() {
+                cache.apply_call_signal(&resp.conversation_id, CallLifecycleState::Active);
+            }
         }
         Ok(resp)
     }
 
     /// Join an existing call using a `CallMediaEngine` and apply remote SDP if provided.
+    /// On RPC or SDP failure, closes `engine` before returning the original error.
     pub async fn join_with_engine(
         &self,
         conversation_id: impl Into<String>,
@@ -165,6 +216,7 @@ impl<'a> CallsApi<'a> {
         remote_offer_sdp: Option<String>,
         engine: &dyn CallMediaEngine,
     ) -> Result<VideoChatStartResponse, ClientError> {
+        let conv_id = conversation_id.into();
         let sdp_answer = match remote_offer_sdp {
             Some(offer) => Some(engine.accept_offer(offer).await?),
             None => None,
@@ -175,18 +227,58 @@ impl<'a> CallsApi<'a> {
                 rmpv::Value::String(ans.into()),
             )])
         });
-        let resp = self
+        let resp = match self
             .join(VideoChatJoinRequest {
-                conversation_id: conversation_id.into(),
+                conversation_id: conv_id.clone(),
                 is_video,
                 join_link: None,
                 internal_params,
             })
-            .await?;
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                if let Err(close_err) = engine.close().await {
+                    tracing::warn!(error = %close_err, "failed to close call media engine after join error");
+                }
+                return Err(err);
+            }
+        };
         if let Some(offer) = &resp.sdp_offer {
-            let _ = engine.accept_offer(offer.clone()).await?;
+            match engine.accept_offer(offer.clone()).await {
+                Ok(generated_answer) if !generated_answer.trim().is_empty() => {}
+                Ok(_) => {
+                    if let Err(close_err) = engine.close().await {
+                        tracing::warn!(error = %close_err, "failed to close call media engine after empty answer");
+                    }
+                    return Err(ClientError::InvalidArgument(
+                        "call media engine returned empty SDP answer".into(),
+                    ));
+                }
+                Err(err) => {
+                    if let Err(close_err) = engine.close().await {
+                        tracing::warn!(error = %close_err, "failed to close call media engine after accept_offer error");
+                    }
+                    return Err(err);
+                }
+            }
         } else if let Some(answer) = &resp.sdp_answer {
-            engine.set_answer(answer.clone()).await?;
+            if let Err(err) = engine.set_answer(answer.clone()).await {
+                if let Err(close_err) = engine.close().await {
+                    tracing::warn!(error = %close_err, "failed to close call media engine after set_answer error");
+                }
+                return Err(err);
+            }
+        }
+        let active_id = if resp.conversation_id.is_empty() {
+            &conv_id
+        } else {
+            &resp.conversation_id
+        };
+        if !active_id.is_empty() {
+            if let Ok(mut cache) = self.client.cache().write() {
+                cache.apply_call_signal(active_id, CallLifecycleState::Active);
+            }
         }
         Ok(resp)
     }
@@ -197,9 +289,8 @@ pub mod webrtc_engine {
     use std::sync::{Arc, Mutex};
 
     use webrtc::peer_connection::{
-        PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
-        RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceServer, RTCPeerConnectionIceEvent,
-        RTCSessionDescription,
+        PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
+        RTCIceCandidateInit, RTCIceServer, RTCPeerConnectionIceEvent, RTCSessionDescription,
     };
 
     use super::*;
@@ -213,7 +304,11 @@ pub mod webrtc_engine {
         async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
             if let Ok(init) = event.candidate.to_json() {
                 if let Ok(json) = serde_json::to_string(&init) {
-                    self.ice_candidates.lock().unwrap().push(json);
+                    let mut guard = self
+                        .ice_candidates
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.push(json);
                 }
             }
         }
@@ -227,6 +322,14 @@ pub mod webrtc_engine {
 
     impl WebRtcCallSession {
         pub async fn new(ice_urls: Vec<String>) -> Result<Self, ClientError> {
+            Self::new_with_udp_addrs(ice_urls, vec!["127.0.0.1:0"]).await
+        }
+
+        /// Create a WebRTC session bound to explicit UDP listen addresses (e.g. `0.0.0.0:0` for LAN/WAN).
+        pub async fn new_with_udp_addrs(
+            ice_urls: Vec<String>,
+            udp_addrs: Vec<&str>,
+        ) -> Result<Self, ClientError> {
             let mut cfg_builder = RTCConfigurationBuilder::default();
             if !ice_urls.is_empty() {
                 cfg_builder = cfg_builder.with_ice_servers(vec![RTCIceServer {
@@ -243,7 +346,7 @@ pub mod webrtc_engine {
             let pc = PeerConnectionBuilder::new()
                 .with_configuration(config)
                 .with_handler(handler)
-                .with_udp_addrs(vec!["127.0.0.1:0"])
+                .with_udp_addrs(udp_addrs)
                 .build()
                 .await
                 .map_err(|e| ClientError::InvalidArgument(format!("WebRTC init error: {e}")))?;
@@ -329,15 +432,19 @@ pub mod webrtc_engine {
                     serde_json::from_str(&candidate_json).map_err(|e| {
                         ClientError::InvalidArgument(format!("invalid ICE candidate JSON: {e}"))
                     })?;
-                pc.add_ice_candidate(init).await.map_err(|e| {
-                    ClientError::InvalidArgument(format!("add_ice_candidate: {e}"))
-                })?;
+                pc.add_ice_candidate(init)
+                    .await
+                    .map_err(|e| ClientError::InvalidArgument(format!("add_ice_candidate: {e}")))?;
                 Ok(())
             })
         }
 
         fn drain_ice_candidates(&self) -> Vec<String> {
-            std::mem::take(&mut *self.ice_candidates.lock().unwrap())
+            let mut guard = self
+                .ice_candidates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *guard)
         }
 
         fn close(&self) -> Pin<Box<dyn Future<Output = Result<(), ClientError>> + Send + '_>> {

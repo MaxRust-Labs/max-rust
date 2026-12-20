@@ -99,7 +99,8 @@ impl PacketHeader {
         out[1] = u8::from(self.cmd);
         out[2..4].copy_from_slice(&self.seq.to_be_bytes());
         out[4..6].copy_from_slice(&self.opcode.to_be_bytes());
-        let len_word = (((self.cof as u8) as u32) << 24) | (self.payload_len & (MAX_PAYLOAD_LEN as u32));
+        let len_word =
+            (((self.cof as u8) as u32) << 24) | (self.payload_len & (MAX_PAYLOAD_LEN as u32));
         out[6..10].copy_from_slice(&len_word.to_be_bytes());
         Ok(out)
     }
@@ -289,11 +290,20 @@ mod tests {
 
     #[test]
     fn roundtrip_large_lz4_packet() {
-        let body = b"hello max protocol repeating payload hello max protocol repeating payload".to_vec();
-        let pkt = Packet::new(PacketCmd::RequestOrNotif, 42, Opcode::SessionInit, body.clone());
+        let body =
+            b"hello max protocol repeating payload hello max protocol repeating payload".to_vec();
+        let pkt = Packet::new(
+            PacketCmd::RequestOrNotif,
+            42,
+            Opcode::SessionInit,
+            body.clone(),
+        );
         let wire = pkt.encode().unwrap();
         let header = PacketHeader::decode(&wire).unwrap();
-        assert!(header.cof > 0, "expected LZ4 compression for >=32 byte payload");
+        assert!(
+            header.cof > 0,
+            "expected LZ4 compression for >=32 byte payload"
+        );
         let expected_cof = ((body.len() / (header.payload_len as usize)) + 1) as i8;
         assert_eq!(header.cof, expected_cof);
 
@@ -324,10 +334,8 @@ mod tests {
         // FCS: 0x0A (10 bytes)
         // Block header (3 bytes LE): last=1, type=0 (raw), size=10 -> (10 << 3) | 1 = 81 = 0x51 0x00 0x00
         let zstd_frame: Vec<u8> = vec![
-            0x28, 0xB5, 0x2F, 0xFD,
-            0x20, 0x0A,
-            0x51, 0x00, 0x00,
-            b'h', b'e', b'l', b'l', b'o', b' ', b'z', b's', b't', b'd',
+            0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x0A, 0x51, 0x00, 0x00, b'h', b'e', b'l', b'l', b'o',
+            b' ', b'z', b's', b't', b'd',
         ];
         let header = PacketHeader {
             ver: 10,

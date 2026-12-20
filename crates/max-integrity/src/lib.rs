@@ -210,7 +210,7 @@ impl IntegrityBaseline {
         }
     }
 
-    /// Built-in baseline for `MAX (1).apk` 26.44.0 (build 6948) matching the requested Android ABI.
+    /// Built-in baseline for `MAX 2.44.0.apk` 26.44.0 (build 6948) matching the requested Android ABI.
     pub fn for_max_26_44_0(abi: &str) -> Option<Self> {
         let so_meta = match abi {
             "arm64-v8a" => MAX_26_44_0_SO_META_ARM64_V8A,
@@ -226,7 +226,7 @@ impl IntegrityBaseline {
         })
     }
 
-    /// Baseline for `MAX (1).apk` 26.44.0 (build 6948), `arm64-v8a`.
+    /// Baseline for `MAX 2.44.0.apk` 26.44.0 (build 6948), `arm64-v8a`.
     pub const fn max_26_44_0_arm64() -> Self {
         Self {
             sig_hash: MAX_26_44_0_SIG_HASH,
@@ -327,7 +327,11 @@ impl IntegrityBaseline {
 
     /// Compute the 96-byte `initializeSessionSeed` attestation blob from `callsSeed` (`i64`)
     /// and `deviceId` (UTF-8 string), matching `defpackage/l2a.java` + `libmax.so` (`0x84110`).
-    pub fn compute_session_seed(&self, calls_seed: i64, device_id: &str) -> [u8; SESSION_SEED_OUTPUT_LEN] {
+    pub fn compute_session_seed(
+        &self,
+        calls_seed: i64,
+        device_id: &str,
+    ) -> [u8; SESSION_SEED_OUTPUT_LEN] {
         self.compute_session_seed_raw(&calls_seed.to_be_bytes(), device_id.as_bytes())
     }
 

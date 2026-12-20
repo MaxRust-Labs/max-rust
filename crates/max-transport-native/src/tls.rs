@@ -81,9 +81,8 @@ impl Default for TrustConfig {
 
 impl TrustConfig {
     pub fn build_client_config(&self) -> Result<Arc<ClientConfig>, TransportError> {
-        let mut root_store = RootCertStore::from_iter(
-            webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
-        );
+        let mut root_store =
+            RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         if self.include_russian_trusted_roots {
             for der in RUSSIAN_TRUSTED_ROOTS_DER {
                 root_store
@@ -116,10 +115,7 @@ pub struct TcpTlsTransport {
 }
 
 impl TcpTlsTransport {
-    pub async fn connect(
-        endpoint: Endpoint,
-        trust: &TrustConfig,
-    ) -> Result<Self, TransportError> {
+    pub async fn connect(endpoint: Endpoint, trust: &TrustConfig) -> Result<Self, TransportError> {
         Self::connect_with_proxy(endpoint, trust, None).await
     }
 
@@ -172,10 +168,7 @@ impl TcpTlsTransport {
     /// Split the TLS stream into concurrent reader and writer halves for full-duplex operation.
     pub fn into_split(self) -> (PacketReader, PacketWriter) {
         let (read_half, write_half) = tokio::io::split(self.stream);
-        (
-            PacketReader::new(read_half),
-            PacketWriter::new(write_half),
-        )
+        (PacketReader::new(read_half), PacketWriter::new(write_half))
     }
 
     /// Split into raw `tokio::io` read/write halves for wrapping in custom or type-erased readers.

@@ -233,7 +233,10 @@ impl MaxClient {
     ///
     /// Note (`L05`): background OS push delivery while the process is stopped is not implemented
     /// or claimed by this SDK.
-    pub async fn reconcile_after_lag(&self, active_chat_id: Option<i64>) -> Result<(), ClientError> {
+    pub async fn reconcile_after_lag(
+        &self,
+        active_chat_id: Option<i64>,
+    ) -> Result<(), ClientError> {
         use max_core::{Clock, SystemClock};
 
         let mut first_err: Option<ClientError> = None;
@@ -244,7 +247,8 @@ impl MaxClient {
             other => other,
         };
         match folders_res {
-            Ok(_f_resp) => {
+            Ok(_f_resp) =>
+            {
                 #[cfg(feature = "sqlite")]
                 if let Some(sqlite) = &self.shared.sqlite {
                     crate::runtime::report_storage_error(
@@ -281,7 +285,8 @@ impl MaxClient {
                 other => other,
             };
             match info_res {
-                Ok(_info_resp) => {
+                Ok(_info_resp) =>
+                {
                     #[cfg(feature = "sqlite")]
                     if let Some(sqlite) = &self.shared.sqlite {
                         crate::runtime::report_storage_error(
@@ -455,16 +460,14 @@ mod tests {
 
         // 2. Full page (50) with mixed timestamps: 51st message sharing `oldest` is NOT deleted,
         //    while a genuinely missing message strictly above `oldest` and past settle window IS deleted.
-        let mut local_mixed: Vec<CachedMessage> = (1..=49)
-            .map(|i| cm(i, 500_000 + i * 1_000))
-            .collect();
+        let mut local_mixed: Vec<CachedMessage> =
+            (1..=49).map(|i| cm(i, 500_000 + i * 1_000)).collect();
         local_mixed.push(cm(50, 500_000)); // boundary oldest on server
         local_mixed.push(cm(51, 500_000)); // 51st sharing boundary oldest (must NOT delete)
         local_mixed.push(cm(999, 510_500)); // strictly inside (oldest, newest) and settled -> delete
         local_mixed.push(cm(1000, now_ms - 119_000)); // inside 2-min settle window (must NOT delete)
-        let mut remote_mixed: Vec<Message> = (1..=49)
-            .map(|i| cm(i, 500_000 + i * 1_000).msg)
-            .collect();
+        let mut remote_mixed: Vec<Message> =
+            (1..=49).map(|i| cm(i, 500_000 + i * 1_000).msg).collect();
         remote_mixed.push(cm(50, 500_000).msg);
         assert_eq!(
             select_settled_missing_ids(&local_mixed, &remote_mixed, 50, settled_before),

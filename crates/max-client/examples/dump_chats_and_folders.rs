@@ -9,7 +9,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .nth(1)
             .unwrap_or_else(|| "max.session.json".to_owned()),
     );
-    let client = MaxClient::builder().json_store(session_path).connect().await?;
+    let client = MaxClient::builder()
+        .json_store(session_path)
+        .connect()
+        .await?;
 
     let sync = client.contacts().sync(0).await?;
     println!("Synced contacts: {}", sync.contacts.len());

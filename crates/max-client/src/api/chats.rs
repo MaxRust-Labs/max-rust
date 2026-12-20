@@ -96,7 +96,10 @@ impl<'a> ChatsApi<'a> {
         self.client.raw_rpc(Opcode::ChatMembers, &req).await
     }
 
-    async fn persist_updated_chat(&self, chat: &max_proto::payload::Chat) -> Result<(), ClientError> {
+    async fn persist_updated_chat(
+        &self,
+        chat: &max_proto::payload::Chat,
+    ) -> Result<(), ClientError> {
         self.client
             .shared
             .cache
@@ -141,7 +144,10 @@ impl<'a> ChatsApi<'a> {
         Ok(resp)
     }
 
-    pub async fn join_by_link(&self, link: impl Into<String>) -> Result<ChatJoinResponse, ClientError> {
+    pub async fn join_by_link(
+        &self,
+        link: impl Into<String>,
+    ) -> Result<ChatJoinResponse, ClientError> {
         let req = ChatJoinRequest { link: link.into() };
         let resp: ChatJoinResponse = self.client.raw_rpc(Opcode::ChatJoin, &req).await?;
         if let Some(chat) = &resp.chat {
@@ -367,7 +373,10 @@ impl<'a> ChatsApi<'a> {
         self.client.raw_rpc_unit(Opcode::ChatLinkDelete, &req).await
     }
 
-    pub async fn link_info(&self, link: impl Into<String>) -> Result<LinkInfoResponse, ClientError> {
+    pub async fn link_info(
+        &self,
+        link: impl Into<String>,
+    ) -> Result<LinkInfoResponse, ClientError> {
         let req = LinkInfoRequest { link: link.into() };
         self.client.raw_rpc(Opcode::LinkInfo, &req).await
     }

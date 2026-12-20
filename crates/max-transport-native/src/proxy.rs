@@ -457,7 +457,10 @@ mod tests {
             let mut domain = vec![0u8; dlen[0] as usize + 2];
             sock.read_exact(&mut domain).await.unwrap();
             assert_eq!(&domain[..dlen[0] as usize], b"api2.oneme.ru");
-            assert_eq!(u16::from_be_bytes([domain[dlen[0] as usize], domain[dlen[0] as usize + 1]]), 443);
+            assert_eq!(
+                u16::from_be_bytes([domain[dlen[0] as usize], domain[dlen[0] as usize + 1]]),
+                443
+            );
 
             sock.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
                 .await
@@ -602,8 +605,14 @@ mod tests {
         };
         for cfg in [&socks, &http] {
             let dbg = format!("{cfg:?}");
-            assert!(!dbg.contains(CANARY_USER), "ProxyConfig Debug leaked user: {dbg}");
-            assert!(!dbg.contains(CANARY_PASS), "ProxyConfig Debug leaked pass: {dbg}");
+            assert!(
+                !dbg.contains(CANARY_USER),
+                "ProxyConfig Debug leaked user: {dbg}"
+            );
+            assert!(
+                !dbg.contains(CANARY_PASS),
+                "ProxyConfig Debug leaked pass: {dbg}"
+            );
             assert!(dbg.contains("[REDACTED]"));
         }
 
@@ -639,9 +648,8 @@ mod tests {
                     break;
                 }
             }
-            let reply = format!(
-                "HTTP/1.1 407 Proxy Auth Failed {CANARY_USER}:{CANARY_PASS}\r\n\r\n"
-            );
+            let reply =
+                format!("HTTP/1.1 407 Proxy Auth Failed {CANARY_USER}:{CANARY_PASS}\r\n\r\n");
             sock.write_all(reply.as_bytes()).await.unwrap();
         });
 
@@ -680,8 +688,14 @@ mod tests {
         for err in [s_err, h_err] {
             let disp = format!("{err}");
             let dbg = format!("{err:?}");
-            assert!(!disp.contains(CANARY_USER), "err Display leaked user: {disp}");
-            assert!(!disp.contains(CANARY_PASS), "err Display leaked pass: {disp}");
+            assert!(
+                !disp.contains(CANARY_USER),
+                "err Display leaked user: {disp}"
+            );
+            assert!(
+                !disp.contains(CANARY_PASS),
+                "err Display leaked pass: {disp}"
+            );
             assert!(!dbg.contains(CANARY_USER), "err Debug leaked user: {dbg}");
             assert!(!dbg.contains(CANARY_PASS), "err Debug leaked pass: {dbg}");
         }

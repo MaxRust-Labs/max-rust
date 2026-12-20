@@ -34,20 +34,6 @@ name = "sdk_bench"
 harness = false
 
 [[bin]]
-name = "b17"
-path = "src/bin/b17.rs"
-required-features = ["sqlite"]
-
-[[bin]]
-name = "b18"
-path = "src/bin/b18.rs"
-required-features = ["sqlite"]
-
-[[bin]]
-name = "b19"
-path = "src/bin/b19.rs"
-
-[[bin]]
-name = "b20"
-path = "src/bin/b20.rs"
+name = "bench_suite"
+path = "src/bin/bench_suite.rs"
 required-features = ["sqlite"]
