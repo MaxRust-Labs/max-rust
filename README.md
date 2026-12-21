@@ -54,11 +54,11 @@ Applications · [MaxCLI](https://github.com/MaxRust-Labs/max-cli) · [MaxGram / 
 
 ### Use the SDK
 
-[MaxRust 0.22.0](CHANGELOG.md) covers [common chats pagination (`CHAT_SEARCH_COMMON_PARTICIPANTS (198)`) and non-destructive `Chat` summary merging](docs/roadmap/0.22.0.md). The example pins the SDK revision so it also works before the release tag is published.
+[MaxRust 0.23.0](CHANGELOG.md) covers [message statistics (`MSG_GET_STAT (74)`)](docs/roadmap/0.23.0.md). The example pins the SDK revision so it also works before the release tag is published.
 
 ```toml
 [dependencies]
-max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.22.0", rev = "9ec7588a5d89be3038148cfef759cf26e97d42c3" }
+max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.23.0", rev = "8dc2c16" }
 tokio = { version = "1", features = ["full"] }
 ```
 
