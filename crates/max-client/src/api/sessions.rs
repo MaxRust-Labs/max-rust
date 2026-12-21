@@ -53,6 +53,12 @@ impl<'a> SessionsApi<'a> {
             .shared
             .session_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.client
+            .shared
+            .cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_account_subscriptions();
         Ok(())
     }
 

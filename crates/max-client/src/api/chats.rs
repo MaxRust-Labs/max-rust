@@ -1,11 +1,15 @@
 use max_proto::payload::{
-    ChatCheckLinkRequest, ChatCheckLinkType, ChatClearRequest, ChatDeleteRequest, ChatInfoRequest,
-    ChatInfoResponse, ChatJoinRequest, ChatJoinResponse, ChatLeaveRequest, ChatLinkCreateRequest,
-    ChatLinkCreateResponse, ChatLinkDeleteRequest, ChatLinksListRequest, ChatLinksListResponse,
-    ChatMediaRequest, ChatMediaResponse, ChatMembersRequest, ChatMembersResponse,
-    ChatMembersUpdateRequest, ChatMembersUpdateResponse, ChatSearchRequest, ChatSearchResponse,
-    ChatUpdateRequest, ChatUpdateResponse, ChatsListRequest, ChatsListResponse, LinkInfoRequest,
-    LinkInfoResponse, PublicSearchRequest, PublicSearchResponse,
+    ChatCheckLinkRequest, ChatCheckLinkType, ChatClearRequest, ChatDeleteRequest, ChatIdRef,
+    ChatInfoRequest, ChatInfoResponse, ChatJoinRequest, ChatJoinResponse, ChatLeaveRequest,
+    ChatLinkCreateRequest, ChatLinkCreateResponse, ChatLinkDeleteRequest, ChatLinksListRequest,
+    ChatLinksListResponse, ChatMediaRequest, ChatMediaResponse, ChatMembersRequest,
+    ChatMembersResponse, ChatMembersUpdateRequest, ChatMembersUpdateResponse,
+    ChatPinSetVisibilityRequest, ChatSearchRequest, ChatSearchResponse, ChatSubscribeRequest,
+    ChatUpdateRequest, ChatUpdateResponse, ChatsListRequest, ChatsListResponse,
+    GetCommentsUpdatesRequest, GetCommentsUpdatesResponse, GetPinnedMessageStatesRequest,
+    GetPinnedMessageStatesResponse, LinkInfoRequest, LinkInfoResponse, PinnedAction,
+    PinnedMessageUpdateV2Request, PinnedMessagesGetRequest, PinnedMessagesGetResponse,
+    PinnedMessagesStateEnvelope, PublicSearchRequest, PublicSearchResponse,
 };
 use max_proto::Opcode;
 
@@ -461,5 +465,177 @@ impl<'a> ChatsApi<'a> {
             link_type,
         };
         self.client.raw_rpc_unit(Opcode::ChatCheckLink, &req).await
+    }
+
+    /// Fetch multi-pin states for one or more chats via `GET_PINNED_MESSAGE_STATES (240)`.
+    pub async fn get_pinned_states(
+        &self,
+        chat_ids: Vec<ChatIdRef>,
+    ) -> Result<GetPinnedMessageStatesResponse, ClientError> {
+        let req = GetPinnedMessageStatesRequest { chat_ids };
+        let resp: GetPinnedMessageStatesResponse = self
+            .client
+            .raw_rpc(Opcode::GetPinnedMessageStates, &req)
+            .await?;
+        {
+            let mut cache = self
+                .client
+                .shared
+                .cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            for state in &resp.pinned_messages_states {
+                cache.apply_pinned_state(state);
+            }
+        }
+        #[cfg(feature = "sqlite")]
+        if let Some(sqlite) = self.client.shared.sqlite.clone() {
+            for state in &resp.pinned_messages_states {
+                sqlite.upsert_pinned_state(state).await?;
+            }
+        }
+        Ok(resp)
+    }
+
+    /// Fetch a page of pinned messages via `PINNED_MESSAGES_GET (241)`.
+    pub async fn get_pinned_messages(
+        &self,
+        req: &PinnedMessagesGetRequest,
+    ) -> Result<PinnedMessagesGetResponse, ClientError> {
+        self.client.raw_rpc(Opcode::PinnedMessagesGet, req).await
+    }
+
+    /// Pin, unpin one, or unpin all messages via `PINNED_MESSAGE_UPDATE (242)` (`qof.java:18`).
+    /// On permission error, cached state is left untouched.
+    pub async fn update_pinned_messages(
+        &self,
+        chat_id: ChatIdRef,
+        action: PinnedAction,
+        message_ids: Vec<i64>,
+        for_me: Option<bool>,
+        notify: Option<bool>,
+    ) -> Result<PinnedMessagesStateEnvelope, ClientError> {
+        let req = PinnedMessageUpdateV2Request {
+            chat_id,
+            action: action as i16,
+            message_ids,
+            for_me,
+            notify,
+        };
+        let resp: PinnedMessagesStateEnvelope = self
+            .client
+            .raw_rpc(Opcode::PinnedMessageUpdate, &req)
+            .await?;
+        if let Some(state) = &resp.pinned_messages_state {
+            self.client
+                .shared
+                .cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .apply_pinned_state(state);
+            #[cfg(feature = "sqlite")]
+            if let Some(sqlite) = self.client.shared.sqlite.clone() {
+                sqlite.upsert_pinned_state(state).await?;
+            }
+        }
+        Ok(resp)
+    }
+
+    /// Toggle pin banner visibility via `CHAT_PIN_SET_VISIBILITY (86)` (`s74.java:167`).
+    pub async fn set_pin_visibility(&self, chat_id: i64, show: bool) -> Result<(), ClientError> {
+        let req = ChatPinSetVisibilityRequest { chat_id, show };
+        self.client
+            .raw_rpc_unit(Opcode::ChatPinSetVisibility, &req)
+            .await
+    }
+
+    /// Subscribe or unsubscribe to a chat or comment thread via `CHAT_SUBSCRIBE (75)`.
+    pub async fn subscribe(
+        &self,
+        chat_id: i64,
+        post_id: Option<i64>,
+        subscribe: bool,
+    ) -> Result<(), ClientError> {
+        let normalized_post = post_id.unwrap_or(0);
+        if chat_id == 0 {
+            return Err(ClientError::InvalidArgument(
+                "chat_id must be non-zero".into(),
+            ));
+        }
+        let req = ChatSubscribeRequest {
+            chat_id,
+            post_id: (normalized_post != 0).then_some(normalized_post),
+            subscribe,
+        };
+        self.client
+            .raw_rpc_unit(Opcode::ChatSubscribe, &req)
+            .await?;
+        self.client
+            .shared
+            .cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_subscription(chat_id, normalized_post, subscribe);
+        Ok(())
+    }
+
+    /// Re-send `CHAT_SUBSCRIBE (75)` for all currently active subscriptions after reconnect.
+    pub async fn restore_active_subscriptions(&self) -> Result<usize, ClientError> {
+        let subs: Vec<(i64, i64)> = self
+            .client
+            .shared
+            .cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_subscriptions
+            .iter()
+            .copied()
+            .collect();
+        let mut restored = 0usize;
+        for (chat_id, post_id) in subs {
+            let req = ChatSubscribeRequest {
+                chat_id,
+                post_id: (post_id != 0).then_some(post_id),
+                subscribe: true,
+            };
+            self.client
+                .raw_rpc_unit(Opcode::ChatSubscribe, &req)
+                .await?;
+            restored += 1;
+        }
+        Ok(restored)
+    }
+
+    /// Fetch comment-thread counters via `GET_COMMENTS_UPDATES (91)` without touching
+    /// main-chat unread counters. Rejects empty `post_ids`.
+    pub async fn get_comments_updates(
+        &self,
+        chat_id: i64,
+        post_ids: Vec<i64>,
+    ) -> Result<GetCommentsUpdatesResponse, ClientError> {
+        if post_ids.is_empty() {
+            return Err(ClientError::InvalidArgument(
+                "post_ids must not be empty".into(),
+            ));
+        }
+        let req = GetCommentsUpdatesRequest { chat_id, post_ids };
+        let resp: GetCommentsUpdatesResponse = self
+            .client
+            .raw_rpc(Opcode::GetCommentsUpdates, &req)
+            .await?;
+        {
+            let mut cache = self
+                .client
+                .shared
+                .cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            for item in &resp.comments_info_updates {
+                if let Some(info) = &item.comments_info {
+                    cache.set_comment_count(chat_id, item.post_id, info.total_count);
+                }
+            }
+        }
+        Ok(resp)
     }
 }

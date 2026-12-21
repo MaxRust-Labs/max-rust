@@ -11,7 +11,7 @@ use max_proto::payload::{
     NotifCallbackAnswer, NotifChat, NotifFolders, NotifMark, NotifMessage, NotifMsgDelayed,
     NotifMsgDelete, NotifMsgDeleteRange, NotifMsgReactionsChanged, NotifMsgYouReacted,
     NotifPresence, NotifProfile, NotifStoriesUpdate, NotifTranscription, NotifTyping, PingRequest,
-    SessionInitRequest, SessionInitResponse, TamError,
+    PinnedMessagesStateEnvelope, SessionInitRequest, SessionInitResponse, TamError,
 };
 use max_proto::{Opcode, Packet, PacketCmd};
 
@@ -79,6 +79,7 @@ pub enum SessionEvent {
     IncomingMessagesDeleted(NotifMsgDelete),
     IncomingMessagesDeletedRange(Box<NotifMsgDeleteRange>),
     AttachUpdated(NotifAttach),
+    PinnedMessagesUpdated(PinnedMessagesStateEnvelope),
     PresenceUpdate(NotifPresence),
     ReactionsChanged(NotifMsgReactionsChanged),
     YouReacted(NotifMsgYouReacted),
@@ -691,6 +692,12 @@ impl MobileSession {
                 Ok(vec![SessionAction::Event(SessionEvent::AttachUpdated(
                     notif,
                 ))])
+            }
+            Opcode::NotifChatMessagePinned => {
+                let notif: PinnedMessagesStateEnvelope = packet.decode_msgpack()?;
+                Ok(vec![SessionAction::Event(
+                    SessionEvent::PinnedMessagesUpdated(notif),
+                )])
             }
             Opcode::NotifPresence => {
                 let notif: NotifPresence = packet.decode_msgpack()?;

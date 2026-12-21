@@ -5,7 +5,7 @@ use max_proto::payload::{
     CallHistoryEntry, Chat, Contact, Folder, LoginResponse, Message, MessageLink,
     MessageReactionInfo, NotifFolders, NotifMark, NotifMessage, NotifMsgDelete,
     NotifMsgDeleteRange, NotifMsgReactionsChanged, NotifMsgYouReacted, NotifPresence, NotifProfile,
-    NotifTyping, Presence,
+    NotifTyping, PinnedMessagesState, Presence,
 };
 use serde::Serialize;
 
@@ -144,6 +144,12 @@ pub struct ClientCache {
     pub deleted_tombstones: HashMap<i64, HashSet<i64>>,
     #[serde(skip)]
     pub deleted_ranges: HashMap<i64, Vec<(i64, i64)>>,
+    #[serde(skip)]
+    pub pinned_states: HashMap<i64, PinnedMessagesState>,
+    #[serde(skip)]
+    pub active_subscriptions: HashSet<(i64, i64)>,
+    #[serde(skip)]
+    pub comment_counts: HashMap<(i64, i64), i32>,
     #[serde(skip)]
     pub(crate) left_chats: HashSet<i64>,
     #[serde(skip)]
@@ -622,6 +628,59 @@ impl ClientCache {
                 .iter()
                 .any(|&(start, end)| time >= start && time <= end)
         })
+    }
+
+    /// Apply a `PinnedMessagesState` update (`240`, `242`, `243`).
+    ///
+    /// Duplicate or older updates (`incoming.last_pinned_update_time <= existing`) are ignored
+    /// without altering the counter. Returns `true` when a chain gap is detected and the caller
+    /// should resynchronize via `GET_PINNED_MESSAGE_STATES (240)`.
+    pub fn apply_pinned_state(&mut self, incoming: &PinnedMessagesState) -> bool {
+        if incoming.chat_id == 0 {
+            return false;
+        }
+        let mut needs_resync = false;
+        if let Some(existing) = self.pinned_states.get(&incoming.chat_id) {
+            if incoming.last_pinned_update_time != 0
+                && existing.last_pinned_update_time != 0
+                && incoming.last_pinned_update_time <= existing.last_pinned_update_time
+            {
+                return false;
+            }
+            if incoming.prev_pinned_update_time != 0
+                && existing.last_pinned_update_time != 0
+                && incoming.prev_pinned_update_time != existing.last_pinned_update_time
+            {
+                needs_resync = true;
+            }
+        }
+        self.pinned_states
+            .insert(incoming.chat_id, incoming.clone());
+        needs_resync
+    }
+
+    pub fn set_subscription(&mut self, chat_id: i64, post_id: i64, subscribe: bool) {
+        if chat_id == 0 {
+            return;
+        }
+        if subscribe {
+            self.active_subscriptions.insert((chat_id, post_id));
+        } else {
+            self.active_subscriptions.remove(&(chat_id, post_id));
+        }
+    }
+
+    pub fn clear_account_subscriptions(&mut self) {
+        self.active_subscriptions.clear();
+        self.pinned_states.clear();
+        self.comment_counts.clear();
+    }
+
+    pub fn set_comment_count(&mut self, chat_id: i64, post_id: i64, total_count: i32) {
+        if chat_id != 0 && post_id != 0 {
+            self.comment_counts
+                .insert((chat_id, post_id), total_count.max(0));
+        }
     }
 
     /// Apply `NOTIF_MSG_DELETE_RANGE (140)` in standard delete mode.

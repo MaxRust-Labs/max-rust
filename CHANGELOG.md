@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.15.0
+
+- **PIN01 (`240`/`241`):** Added `ChatIdRef` (`hv3.java`), `PinnedMessagesState` (`lpf.java`), `GetPinnedMessageStatesRequest`/`Response`, `PinnedMessagesGetRequest`/`Response`, `ChatsApi::get_pinned_states`, and `ChatsApi::get_pinned_messages`.
+- **PIN02 (`243`):** Added `PinnedMessagesStateEnvelope`, `SessionEvent::PinnedMessagesUpdated`, `Update::PinnedMessagesUpdated { state, needs_resync }`, idempotent duplicate/stale suppression and gap detection in `ClientCache::apply_pinned_state`, and additive SQLite schema **v7** (`pinned_message_states` table + hydrate on reopen).
+- **PIN03 (`242`/`86`):** Verified `PinnedAction` codes from `qof.java` (`Pinned = 0`, `Unpinned = 1`, `UnpinnedAll = 2`). Added `PinnedMessageUpdateV2Request` (retaining legacy `PinnedMessageUpdateRequest`), `ChatsApi::update_pinned_messages` (preserving prior state on permission error), `ChatPinSetVisibilityRequest`, and `ChatsApi::set_pin_visibility`.
+- **THREAD01 (`75`):** Added `ChatSubscribeRequest`, `ChatsApi::subscribe`, `ChatsApi::restore_active_subscriptions`, isolated `(chat_id, post_id)` tracking in `ClientCache::active_subscriptions`, and cleanup on `SessionsApi::logout()`.
+- **THREAD02 (`91`):** Added `GetCommentsUpdatesRequest`, `CommentsInfo` (`wbc.java`), `CommentInfoUpdate` (`lap.java`), `GetCommentsUpdatesResponse`, and `ChatsApi::get_comments_updates` (rejects empty `post_ids`, keeps comment counters isolated from main-chat unread counters).
+- **Compatibility & rollback:** SQLite schema v7 is additive (`CREATE TABLE IF NOT EXISTS`). Roll back by restoring the previous SDK revision and lockfile.
+
 ## 0.14.0
 
 - **Q01 (`mock_client` feature matrix & CI):** Gated `JsonFileStore` import and `json_file_store_writes_atomically_without_tmp_leftovers` behind `#[cfg(feature = "json-store")]` in `crates/max-client/tests/mock_client.rs`, and added the 3-mode matrix (`--no-default-features`, `--no-default-features --features sqlite`, default) to `.github/workflows/ci.yml`.

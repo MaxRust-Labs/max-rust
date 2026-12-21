@@ -496,6 +496,23 @@ impl SqliteStore {
             .await
             .map_err(map_sqlx_err)?;
 
+        // Idempotent v7 migration: persistent multi-pin state per chat (`240`/`242`/`243`).
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS pinned_message_states (
+                chat_id INTEGER PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        sqlx::query("INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (7, ?)")
+            .bind(now)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+
         Ok(())
     }
 
@@ -1199,6 +1216,24 @@ impl SqliteStore {
             }
         }
         tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    pub async fn upsert_pinned_state(
+        &self,
+        state: &max_proto::payload::PinnedMessagesState,
+    ) -> Result<(), StoreError> {
+        let json = serde_json::to_string(state).map_err(|e| StoreError::Serde(e.to_string()))?;
+        sqlx::query(
+            "INSERT OR REPLACE INTO pinned_message_states (chat_id, payload_json, updated_at)
+             VALUES (?, ?, ?)",
+        )
+        .bind(state.chat_id)
+        .bind(json)
+        .bind(state.last_pinned_update_time)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
         Ok(())
     }
 
@@ -2167,6 +2202,18 @@ impl SqliteStore {
             let start: i64 = row.try_get("start_time").map_err(map_sqlx_err)?;
             let end: i64 = row.try_get("end_time").map_err(map_sqlx_err)?;
             cache.record_deleted_range(cid, start, end);
+        }
+
+        let pin_rows = sqlx::query("SELECT payload_json FROM pinned_message_states")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+        for row in pin_rows {
+            let raw: String = row.try_get("payload_json").map_err(map_sqlx_err)?;
+            if let Ok(state) = serde_json::from_str::<max_proto::payload::PinnedMessagesState>(&raw)
+            {
+                cache.apply_pinned_state(&state);
+            }
         }
 
         let tombstoned_chats: Vec<i64> = cache

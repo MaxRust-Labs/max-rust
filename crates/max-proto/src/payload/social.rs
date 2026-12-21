@@ -497,6 +497,253 @@ pub struct PinnedMessageUpdateRequest {
     pub notify: Option<bool>,
 }
 
+/// Wire chat identifier object used by multi-pin RPCs (`hv3.java` / `ChatId$Type`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatIdRef {
+    #[serde(rename = "type")]
+    pub chat_type: i8,
+    #[serde(rename = "primaryId")]
+    pub primary_id: i64,
+    #[serde(
+        rename = "secondaryId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub secondary_id: Option<i64>,
+}
+
+impl ChatIdRef {
+    pub fn dialog(id: i64) -> Self {
+        Self {
+            chat_type: 0,
+            primary_id: id,
+            secondary_id: None,
+        }
+    }
+
+    pub fn chat(id: i64) -> Self {
+        Self {
+            chat_type: 1,
+            primary_id: id,
+            secondary_id: None,
+        }
+    }
+
+    pub fn channel(id: i64) -> Self {
+        Self {
+            chat_type: 2,
+            primary_id: id,
+            secondary_id: None,
+        }
+    }
+
+    pub fn post(chat_id: i64, post_id: i64) -> Self {
+        Self {
+            chat_type: 3,
+            primary_id: chat_id,
+            secondary_id: Some(post_id),
+        }
+    }
+}
+
+/// Pin mutation action codes from `qof.java:18`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PinnedAction {
+    Pinned = 0,
+    Unpinned = 1,
+    UnpinnedAll = 2,
+}
+
+/// Multi-pin state payload (`lpf.java:4`, used by `240`, `242`, `243`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PinnedMessagesState {
+    #[serde(rename = "chatId", default, deserialize_with = "lenient::i64_lenient")]
+    pub chat_id: i64,
+    #[serde(
+        rename = "lastPinnedUpdateTime",
+        default,
+        deserialize_with = "lenient::i64_lenient"
+    )]
+    pub last_pinned_update_time: i64,
+    #[serde(
+        rename = "prevPinnedUpdateTime",
+        default,
+        deserialize_with = "lenient::i64_lenient"
+    )]
+    pub prev_pinned_update_time: i64,
+    #[serde(
+        rename = "totalPinnedMessagesCount",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub total_pinned_messages_count: Option<i32>,
+    #[serde(
+        rename = "changedPinnedMessageIds",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub changed_pinned_message_ids: Vec<i64>,
+    #[serde(
+        rename = "changedPinnedMessageType",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub changed_pinned_message_type: Option<i32>,
+    #[serde(
+        rename = "lastAction",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_action: Option<i16>,
+    #[serde(
+        rename = "lastPinnedMessageId",
+        default,
+        deserialize_with = "lenient::i64_lenient"
+    )]
+    pub last_pinned_message_id: i64,
+}
+
+/// Request payload for `GET_PINNED_MESSAGE_STATES (240)` (`ys5.java:162`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetPinnedMessageStatesRequest {
+    #[serde(rename = "chatIds")]
+    pub chat_ids: Vec<ChatIdRef>,
+}
+
+/// Response payload for `GET_PINNED_MESSAGE_STATES (240)` (`y9d.java:546`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct GetPinnedMessageStatesResponse {
+    #[serde(
+        rename = "pinnedMessagesStates",
+        default,
+        deserialize_with = "lenient::vec_skip_invalid"
+    )]
+    pub pinned_messages_states: Vec<PinnedMessagesState>,
+}
+
+/// Request payload for `PINNED_MESSAGES_GET (241)` (`trf.java:418`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedMessagesGetRequest {
+    #[serde(rename = "chatId")]
+    pub chat_id: ChatIdRef,
+    pub from: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward: Option<i32>,
+    #[serde(
+        rename = "forwardTime",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub forward_time: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backward: Option<i32>,
+    #[serde(
+        rename = "backwardTime",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub backward_time: Option<i64>,
+}
+
+/// Response payload for `PINNED_MESSAGES_GET (241)` (`tpd.java:153`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct PinnedMessagesGetResponse {
+    #[serde(
+        rename = "pinnedMessages",
+        default,
+        deserialize_with = "lenient::vec_skip_invalid"
+    )]
+    pub pinned_messages: Vec<Message>,
+}
+
+/// Wire request for `PINNED_MESSAGE_UPDATE (242)` matching `spf.java:209` (`ChatIdRef`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedMessageUpdateV2Request {
+    #[serde(rename = "chatId")]
+    pub chat_id: ChatIdRef,
+    pub action: i16,
+    #[serde(rename = "messageIds", default, skip_serializing_if = "Vec::is_empty")]
+    pub message_ids: Vec<i64>,
+    #[serde(rename = "forMe", default, skip_serializing_if = "Option::is_none")]
+    pub for_me: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<bool>,
+}
+
+/// Response payload for `PINNED_MESSAGE_UPDATE (242)` (`jpf.java:4`) and push `243` (`nrd.java:5`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PinnedMessagesStateEnvelope {
+    #[serde(
+        rename = "pinnedMessagesState",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pinned_messages_state: Option<PinnedMessagesState>,
+}
+
+/// Request payload for `CHAT_PIN_SET_VISIBILITY (86)` (`s74.java:167`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatPinSetVisibilityRequest {
+    #[serde(rename = "chatId")]
+    pub chat_id: i64,
+    pub show: bool,
+}
+
+/// Request payload for `CHAT_SUBSCRIBE (75)` (`sg4.java:53`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatSubscribeRequest {
+    #[serde(rename = "chatId")]
+    pub chat_id: i64,
+    #[serde(rename = "postId", default, skip_serializing_if = "Option::is_none")]
+    pub post_id: Option<i64>,
+    pub subscribe: bool,
+}
+
+/// Request payload for `GET_COMMENTS_UPDATES (91)` (`bcc.java:275`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetCommentsUpdatesRequest {
+    #[serde(rename = "chatId")]
+    pub chat_id: i64,
+    #[serde(rename = "postIds")]
+    pub post_ids: Vec<i64>,
+}
+
+/// Comment counter summary (`wbc.java:6`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CommentsInfo {
+    #[serde(
+        rename = "totalCount",
+        default,
+        deserialize_with = "lenient::i32_lenient"
+    )]
+    pub total_count: i32,
+}
+
+/// Entry in `GET_COMMENTS_UPDATES (91)` response (`lap.java:85`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CommentInfoUpdate {
+    #[serde(rename = "postId", default, deserialize_with = "lenient::i64_lenient")]
+    pub post_id: i64,
+    #[serde(
+        rename = "commentsInfo",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub comments_info: Option<CommentsInfo>,
+}
+
+/// Response payload for `GET_COMMENTS_UPDATES (91)` (`hd7.java:317`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct GetCommentsUpdatesResponse {
+    #[serde(
+        rename = "commentsInfoUpdates",
+        default,
+        deserialize_with = "lenient::vec_skip_invalid"
+    )]
+    pub comments_info_updates: Vec<CommentInfoUpdate>,
+}
+
 // ---------------------------------------------------------------------------
 // Contacts & Presence (8 / LOGIN2, 46, 34, 36, 35, 132)
 // ---------------------------------------------------------------------------
