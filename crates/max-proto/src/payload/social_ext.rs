@@ -2019,3 +2019,175 @@ mod photo_refresh_tests {
         assert!(!dbg.contains("secret-token"));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Organizations (256, 308)
+// ---------------------------------------------------------------------------
+
+/// Strongly typed organization identifier (`ORG-02`), distinct from chat/user IDs.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(transparent)]
+pub struct OrganizationId(pub i64);
+
+/// Nested entity identifier payload used by `ENTITY_ORG_INFO (308)` (`mr7.java:9-13`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntityOrgChatIdRef {
+    #[serde(rename = "type")]
+    pub entity_type: i32,
+    #[serde(rename = "primaryId")]
+    pub primary_id: i64,
+}
+
+/// Wrapper for `entityId: { chatId: { type: 2, primaryId } }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntityOrgIdWrapper {
+    #[serde(rename = "chatId")]
+    pub chat_id: EntityOrgChatIdRef,
+}
+
+/// Request payload for `ORG_INFO (256)` (`kte.java:7-13`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct OrgInfoRequest {
+    #[serde(
+        rename = "organizationIds",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub organization_ids: Vec<OrganizationId>,
+}
+
+/// Request payload for `ENTITY_ORG_INFO (308)` (`mr7.java:9-13`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntityOrgInfoRequest {
+    #[serde(rename = "entityId")]
+    pub entity_id: EntityOrgIdWrapper,
+}
+
+impl EntityOrgInfoRequest {
+    /// Construct a lookup request for a chat entity (`type = 2` in `mr7.java:12`).
+    pub fn for_chat(chat_id: i64) -> Self {
+        Self {
+            entity_id: EntityOrgIdWrapper {
+                chat_id: EntityOrgChatIdRef {
+                    entity_type: 2,
+                    primary_id: chat_id,
+                },
+            },
+        }
+    }
+}
+
+/// Organization card metadata preserving unknown forward-compatible fields (`ORG-02`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct OrganizationInfo {
+    #[serde(default, deserialize_with = "lenient::i64_lenient")]
+    pub id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, rmpv::Value>,
+}
+
+/// Response payload for `ORG_INFO (256)` (`y9d.java:356-390`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct OrgInfoResponse {
+    #[serde(default, deserialize_with = "lenient::vec_skip_invalid")]
+    pub organizations: Vec<OrganizationInfo>,
+}
+
+/// Response payload for `ENTITY_ORG_INFO (308)`.
+///
+/// Distinctly represents an absent organization link (`organization: None`) versus
+/// an RPC access error (`Err(...)`). Preserves unknown fields in `extra`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct EntityOrgInfoResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<OrganizationInfo>,
+    #[serde(
+        rename = "organizationId",
+        default,
+        deserialize_with = "lenient::opt_i64_lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub organization_id: Option<i64>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, rmpv::Value>,
+}
+
+#[cfg(test)]
+mod org_tests {
+    use super::*;
+
+    #[test]
+    fn org_requests_encode_expected_wire_shapes() {
+        let req256 = OrgInfoRequest {
+            organization_ids: vec![OrganizationId(10), OrganizationId(20)],
+        };
+        let bytes = rmp_serde::to_vec_named(&req256).unwrap();
+        let val = rmpv::decode::read_value(&mut bytes.as_slice()).unwrap();
+        assert!(val
+            .as_map()
+            .unwrap()
+            .iter()
+            .any(|(k, _)| k.as_str() == Some("organizationIds")));
+
+        let req308 = EntityOrgInfoRequest::for_chat(777);
+        let bytes = rmp_serde::to_vec_named(&req308).unwrap();
+        let val = rmpv::decode::read_value(&mut bytes.as_slice()).unwrap();
+        let entity = val
+            .as_map()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| k.as_str() == Some("entityId"))
+            .unwrap()
+            .1
+            .as_map()
+            .unwrap();
+        let chat = entity
+            .iter()
+            .find(|(k, _)| k.as_str() == Some("chatId"))
+            .unwrap()
+            .1
+            .as_map()
+            .unwrap();
+        assert!(chat
+            .iter()
+            .any(|(k, v)| k.as_str() == Some("type") && v.as_i64() == Some(2)));
+        assert!(chat
+            .iter()
+            .any(|(k, v)| k.as_str() == Some("primaryId") && v.as_i64() == Some(777)));
+    }
+
+    #[test]
+    fn org_responses_preserve_unknown_fields_and_absent_link() {
+        let raw = rmpv::Value::Map(vec![(
+            rmpv::Value::String("organizations".into()),
+            rmpv::Value::Array(vec![rmpv::Value::Map(vec![
+                (
+                    rmpv::Value::String("id".into()),
+                    rmpv::Value::Integer(5.into()),
+                ),
+                (
+                    rmpv::Value::String("name".into()),
+                    rmpv::Value::String("Acme".into()),
+                ),
+                (
+                    rmpv::Value::String("futureFlag".into()),
+                    rmpv::Value::Boolean(true),
+                ),
+            ])]),
+        )]);
+        let decoded: OrgInfoResponse = rmpv::ext::from_value(raw).unwrap();
+        assert_eq!(decoded.organizations.len(), 1);
+        assert_eq!(decoded.organizations[0].id, 5);
+        assert_eq!(decoded.organizations[0].name.as_deref(), Some("Acme"));
+        assert!(decoded.organizations[0].extra.contains_key("futureFlag"));
+
+        let empty308: EntityOrgInfoResponse =
+            rmpv::ext::from_value(rmpv::Value::Map(vec![])).unwrap();
+        assert!(empty308.organization.is_none());
+        assert_eq!(empty308.organization_id, None);
+    }
+}
