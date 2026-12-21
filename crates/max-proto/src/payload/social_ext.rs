@@ -2191,3 +2191,105 @@ mod org_tests {
         assert_eq!(empty308.organization_id, None);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Livestream Info (62)
+// ---------------------------------------------------------------------------
+
+/// Batch size cap used by Android MAX `py3.java:19` for `CHAT_LIVESTREAM_INFO (62)`.
+pub const LIVESTREAM_INFO_BATCH_SIZE: usize = 40;
+
+/// Request payload for `CHAT_LIVESTREAM_INFO (62)` (`py3.java:33-43`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ChatLivestreamInfoRequest {
+    #[serde(rename = "chatIds")]
+    pub chat_ids: Vec<i64>,
+}
+
+/// Livestream metadata item returned in `liveStreams` (`n2b.java:4-18`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct LiveStreamInfo {
+    #[serde(rename = "chatId", default, deserialize_with = "lenient::i64_lenient")]
+    pub chat_id: i64,
+    #[serde(
+        rename = "updateTime",
+        default,
+        deserialize_with = "lenient::i64_lenient"
+    )]
+    pub update_time: i64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, rmpv::Value>,
+}
+
+/// Response payload for `CHAT_LIVESTREAM_INFO (62)` (`fk6.java:1016,1042`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ChatLivestreamInfoResponse {
+    #[serde(
+        rename = "liveStreams",
+        default,
+        deserialize_with = "lenient::vec_skip_invalid"
+    )]
+    pub live_streams: Vec<LiveStreamInfo>,
+}
+
+impl ChatLivestreamInfoResponse {
+    /// Merge incoming livestream entries into `target` keeping only monotonically
+    /// newer or equal `update_time` values (`LIVE-04`).
+    pub fn merge_monotonic(&self, target: &mut BTreeMap<i64, LiveStreamInfo>) {
+        for item in &self.live_streams {
+            match target.get(&item.chat_id) {
+                Some(existing) if item.update_time < existing.update_time => {}
+                _ => {
+                    target.insert(item.chat_id, item.clone());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod livestream_tests {
+    use super::*;
+
+    #[test]
+    fn livestream_info_decodes_and_merges_monotonically() {
+        let raw = rmpv::Value::Map(vec![(
+            rmpv::Value::String("liveStreams".into()),
+            rmpv::Value::Array(vec![
+                rmpv::Value::Map(vec![
+                    (
+                        rmpv::Value::String("chatId".into()),
+                        rmpv::Value::Integer(10.into()),
+                    ),
+                    (
+                        rmpv::Value::String("updateTime".into()),
+                        rmpv::Value::Integer(200.into()),
+                    ),
+                    (
+                        rmpv::Value::String("futureState".into()),
+                        rmpv::Value::String("ACTIVE".into()),
+                    ),
+                ]),
+                rmpv::Value::Nil,
+            ]),
+        )]);
+        let newer: ChatLivestreamInfoResponse = rmpv::ext::from_value(raw).unwrap();
+        assert_eq!(newer.live_streams.len(), 1);
+        assert!(newer.live_streams[0].extra.contains_key("futureState"));
+
+        let mut map = BTreeMap::new();
+        newer.merge_monotonic(&mut map);
+        assert_eq!(map.get(&10).unwrap().update_time, 200);
+
+        // Stale updateTime (150 < 200) must NOT roll back state.
+        let stale = ChatLivestreamInfoResponse {
+            live_streams: vec![LiveStreamInfo {
+                chat_id: 10,
+                update_time: 150,
+                ..Default::default()
+            }],
+        };
+        stale.merge_monotonic(&mut map);
+        assert_eq!(map.get(&10).unwrap().update_time, 200);
+    }
+}

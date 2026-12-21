@@ -3,8 +3,9 @@ use max_proto::payload::{
     ChatCheckLinkRequest, ChatCheckLinkType, ChatClearRequest, ChatDeleteRequest, ChatHideRequest,
     ChatIdRef, ChatInfoRequest, ChatInfoResponse, ChatJoinRequest, ChatJoinResponse,
     ChatLeaveRequest, ChatLinkCreateRequest, ChatLinkCreateResponse, ChatLinkDeleteRequest,
-    ChatLinksListRequest, ChatLinksListResponse, ChatMediaRequest, ChatMediaResponse,
-    ChatMembersRequest, ChatMembersResponse, ChatMembersUpdateRequest, ChatMembersUpdateResponse,
+    ChatLinksListRequest, ChatLinksListResponse, ChatLivestreamInfoRequest,
+    ChatLivestreamInfoResponse, ChatMediaRequest, ChatMediaResponse, ChatMembersRequest,
+    ChatMembersResponse, ChatMembersUpdateRequest, ChatMembersUpdateResponse,
     ChatPersonalConfigRequest, ChatPinSetVisibilityRequest, ChatReactionsSettingsSetRequest,
     ChatReactionsSettingsSetResponse, ChatSearchRequest, ChatSearchResponse, ChatSubscribeRequest,
     ChatSuggestRequest, ChatSuggestResponse, ChatUpdateRequest, ChatUpdateResponse,
@@ -834,6 +835,36 @@ impl<'a> ChatsApi<'a> {
     ) -> Result<EntityOrgInfoResponse, ClientError> {
         let req = EntityOrgInfoRequest::for_chat(chat_id);
         self.client.raw_rpc(Opcode::EntityOrgInfo, &req).await
+    }
+
+    /// Fetch livestream metadata via `CHAT_LIVESTREAM_INFO (62)` (`py3.java:19,33-43`).
+    ///
+    /// Deduplicates `chat_ids`, skips network on empty input, batches requests at
+    /// `LIVESTREAM_INFO_BATCH_SIZE` (`40`), and merges results monotonically by `update_time`.
+    /// Playback API is intentionally out of scope until protocol boundary is confirmed (`LIVE-05`).
+    pub async fn livestream_info(
+        &self,
+        mut chat_ids: Vec<i64>,
+    ) -> Result<ChatLivestreamInfoResponse, ClientError> {
+        chat_ids.sort_unstable();
+        chat_ids.dedup();
+        if chat_ids.is_empty() {
+            return Ok(ChatLivestreamInfoResponse::default());
+        }
+        let mut merged = std::collections::BTreeMap::new();
+        for chunk in chat_ids.chunks(max_proto::payload::LIVESTREAM_INFO_BATCH_SIZE) {
+            let req = ChatLivestreamInfoRequest {
+                chat_ids: chunk.to_vec(),
+            };
+            let resp: ChatLivestreamInfoResponse = self
+                .client
+                .raw_rpc(Opcode::ChatLivestreamInfo, &req)
+                .await?;
+            resp.merge_monotonic(&mut merged);
+        }
+        Ok(ChatLivestreamInfoResponse {
+            live_streams: merged.into_values().collect(),
+        })
     }
 }
 

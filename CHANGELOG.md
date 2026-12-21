@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.26.0
+
+- **LIVE-01–LIVE-04 (`62`):** Added `LIVESTREAM_INFO_BATCH_SIZE = 40`, `ChatLivestreamInfoRequest`, `LiveStreamInfo`, and `ChatLivestreamInfoResponse` with `merge_monotonic` in `max-proto` (`py3.java:19,33-43`, `n2b.java:4-18`, `fk6.java:1016,1042`). Added `ChatsApi::livestream_info` with dedup, empty-input short-circuit, chunking at `40`, and `rel_260` tests.
+- **LIVE-05:** Playback API remains out of scope until the protocol boundary is confirmed. No polling loop is spawned without subscribers.
+- **Compatibility & rollback:** SQLite schema stays at v7. Roll back by restoring `release/0.25.0` (`279554d`) and lockfile.
+
 ## 0.25.0
 
 - **ORG-01 / ORG-02 (`256`, `308`):** Added strongly typed `OrganizationId(i64)`, `EntityOrgChatIdRef`, `EntityOrgIdWrapper`, `OrgInfoRequest` (`kte.java:7-13`), `EntityOrgInfoRequest` (`mr7.java:9-13`, `type = 2`), `OrganizationInfo` (preserving unknown fields via `extra`), `OrgInfoResponse` (`y9d.java:356`), and `EntityOrgInfoResponse` in `max-proto`.
