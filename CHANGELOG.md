@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.25.0
+
+- **ORG-01 / ORG-02 (`256`, `308`):** Added strongly typed `OrganizationId(i64)`, `EntityOrgChatIdRef`, `EntityOrgIdWrapper`, `OrgInfoRequest` (`kte.java:7-13`), `EntityOrgInfoRequest` (`mr7.java:9-13`, `type = 2`), `OrganizationInfo` (preserving unknown fields via `extra`), `OrgInfoResponse` (`y9d.java:356`), and `EntityOrgInfoResponse` in `max-proto`.
+- **ORG-03–ORG-05:** Added `ChatsApi::org_info` (deduplicated, empty-input short-circuit, no unproven TTL cache) and `ChatsApi::entity_org_info` (distinguishing absent link from access denied), plus `rel_250` two-account isolation tests.
+- **Compatibility & rollback:** SQLite schema stays at v7. Roll back by restoring `release/0.24.0` (`803df05`) and lockfile.
+
 ## 0.24.0
 
 - **PHOTO-01 / PHOTO-02 (`203`):** Added `PhotoUrlRefreshResponse { attaches }` decoder in `max-proto` (`eif.java:4-25`, `cqe.java:272`, re-exported from `payload/mod.rs`) with redacted `Debug` so temporary signed URLs are never leaked. Outgoing request constructor for opcode `203` remains unconfirmed in `decompiled/26.45.0` / `26.44.1`, so no speculative RPC request struct was added.

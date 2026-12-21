@@ -9,10 +9,12 @@ use max_proto::payload::{
     ChatReactionsSettingsSetResponse, ChatSearchRequest, ChatSearchResponse, ChatSubscribeRequest,
     ChatSuggestRequest, ChatSuggestResponse, ChatUpdateRequest, ChatUpdateResponse,
     ChatsListRequest, ChatsListResponse, CommonParticipantsRequest, CommonParticipantsResponse,
-    GetCommentsUpdatesRequest, GetCommentsUpdatesResponse, GetPinnedMessageStatesRequest,
-    GetPinnedMessageStatesResponse, LinkInfoRequest, LinkInfoResponse, PinnedAction,
-    PinnedMessageUpdateV2Request, PinnedMessagesGetRequest, PinnedMessagesGetResponse,
-    PinnedMessagesStateEnvelope, PublicSearchRequest, PublicSearchResponse,
+    EntityOrgInfoRequest, EntityOrgInfoResponse, GetCommentsUpdatesRequest,
+    GetCommentsUpdatesResponse, GetPinnedMessageStatesRequest, GetPinnedMessageStatesResponse,
+    LinkInfoRequest, LinkInfoResponse, OrgInfoRequest, OrgInfoResponse, OrganizationId,
+    PinnedAction, PinnedMessageUpdateV2Request, PinnedMessagesGetRequest,
+    PinnedMessagesGetResponse, PinnedMessagesStateEnvelope, PublicSearchRequest,
+    PublicSearchResponse,
 };
 use max_proto::Opcode;
 
@@ -808,6 +810,30 @@ impl<'a> ChatsApi<'a> {
             next_marker: marker,
             stopped_reason,
         })
+    }
+    /// Fetch organization cards by ID via `ORG_INFO (256)` (`kte.java:7-13`, `y9d.java:356`).
+    /// Deduplicates IDs, skips network on empty input, and uses no unproven TTL cache.
+    pub async fn org_info(
+        &self,
+        mut organization_ids: Vec<OrganizationId>,
+    ) -> Result<OrgInfoResponse, ClientError> {
+        organization_ids.sort_unstable();
+        organization_ids.dedup();
+        if organization_ids.is_empty() {
+            return Ok(OrgInfoResponse::default());
+        }
+        let req = OrgInfoRequest { organization_ids };
+        self.client.raw_rpc(Opcode::OrgInfo, &req).await
+    }
+
+    /// Resolve organization linkage for a chat via `ENTITY_ORG_INFO (308)` (`mr7.java:9-13`).
+    /// Distinctly surfaces absent linkage (`organization: None`) vs access denial (`Err`).
+    pub async fn entity_org_info(
+        &self,
+        chat_id: i64,
+    ) -> Result<EntityOrgInfoResponse, ClientError> {
+        let req = EntityOrgInfoRequest::for_chat(chat_id);
+        self.client.raw_rpc(Opcode::EntityOrgInfo, &req).await
     }
 }
 
