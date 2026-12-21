@@ -2,6 +2,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use max_proto::payload::{
+    CallHistoryClearRequest, CallHistorySyncRequest, CallHistorySyncResponse,
     VideoChatCreateJoinLinkRequest, VideoChatCreateJoinLinkResponse, VideoChatHangupRequest,
     VideoChatHistoryRequest, VideoChatHistoryResponse, VideoChatJoinRequest,
     VideoChatMembersRequest, VideoChatMembersResponse, VideoChatStartActiveRequest,
@@ -157,6 +158,51 @@ impl<'a> CallsApi<'a> {
             }
         }
         Ok(resp)
+    }
+
+    /// Synchronize call history using `CALL_HISTORY (163)` (`i2e.java:215`).
+    /// Keeps the `callHistorySync` cursor separate from `VIDEO_CHAT_HISTORY (79)`.
+    pub async fn sync_history(
+        &self,
+        call_history_sync: i64,
+    ) -> Result<CallHistorySyncResponse, ClientError> {
+        let req = CallHistorySyncRequest { call_history_sync };
+        let resp: CallHistorySyncResponse = self.client.raw_rpc(Opcode::CallHistory, &req).await?;
+        if let Ok(mut cache) = self.client.cache().write() {
+            for entry in &resp.calls {
+                cache.apply_call_history_entry(entry.clone());
+            }
+        }
+        #[cfg(feature = "sqlite")]
+        if let Some(sqlite) = self.client.sqlite() {
+            if let Err(err) = sqlite.upsert_call_history(&resp.calls).await {
+                tracing::warn!(error = %err, "failed to persist synced call history");
+            }
+            if resp.call_history_sync > 0 {
+                if let Err(err) = sqlite
+                    .set_sync_marker("call_history_sync", &resp.call_history_sync.to_string())
+                    .await
+                {
+                    tracing::warn!(error = %err, "failed to persist call_history_sync marker");
+                }
+            }
+        }
+        Ok(resp)
+    }
+
+    /// Selectively clear call history records via `CALL_HISTORY_CLEAR (164)` (`i2e.java:134`).
+    ///
+    /// Rejects empty `history_ids` until server semantics for an empty list are confirmed.
+    pub async fn clear_history(&self, history_ids: Vec<i64>) -> Result<(), ClientError> {
+        if history_ids.is_empty() {
+            return Err(ClientError::InvalidArgument(
+                "history_ids must not be empty until empty-list semantics are confirmed".into(),
+            ));
+        }
+        let req = CallHistoryClearRequest { history_ids };
+        self.client
+            .raw_rpc_unit(Opcode::CallHistoryClear, &req)
+            .await
     }
 
     /// Start a call using a `CallMediaEngine` (attaching SDP offer inside `internalParams`).

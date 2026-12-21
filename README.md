@@ -54,11 +54,11 @@ Applications · [MaxCLI](https://github.com/MaxRust-Labs/max-cli) · [MaxGram / 
 
 ### Use the SDK
 
-[MaxRust 0.18.0](CHANGELOG.md) covers [contact updates/sync, personal settings, recommendations, and bot menus](docs/roadmap/0.18.0.md). The example pins the SDK revision so it also works before the release tag is published.
+[MaxRust 0.19.0](CHANGELOG.md) covers [call history sync/clear and BM-12 soak harness](docs/roadmap/0.19.0.md) (Draft: live 2-device AV01 and 1h soak remain open manual gates). The example pins the SDK revision so it also works before the release tag is published.
 
 ```toml
 [dependencies]
-max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.18.0", rev = "e82296aa74fa3171739a8e19b37fc6f2fdcc3c13" }
+max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.19.0", rev = "1fde4faa8e99e3a4ff360947f0c9ad7805d2d255" }
 tokio = { version = "1", features = ["full"] }
 ```
 

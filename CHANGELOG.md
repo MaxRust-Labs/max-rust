@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.19.0 (Draft)
+
+- **CALL04 (`163`/`79`/`165`):** Added `CallHistorySyncRequest`/`Response` (`i2e.java:215`) and `CallsApi::sync_history` keeping the `callHistorySync` cursor isolated from `VIDEO_CHAT_HISTORY (79)` and persisting it to `sync_markers`.
+- **CALL05 (`164`):** Added `CallHistoryClearRequest` (`i2e.java:134`) and `CallsApi::clear_history` (explicitly rejects empty `history_ids` until server semantics are confirmed; preserves records on error).
+- **LOAD01 (`BM-12` harness):** Added standalone `benchmarks/harness/src/bin/soak_runner.rs` with external expected-event oracle, `140`/`243` events, reconnect simulation, `--profile smoke|1h|72h`, and `--inject-drop`/`--inject-dup` self-test verification.
+- **Open manual gates:** Live two-device audio/video verification (`AV01` / `BM-11`) and continuous 1-hour `soak_runner --profile 1h` rehearsal (`LOAD01`) remain open manual checks; media engine was intentionally not modified without a reproduced defect.
+- **Compatibility & rollback:** SQLite schema stays at v7. Roll back by restoring `release/0.18.0` and lockfile.
+
 ## 0.18.0
 
 - **CONTACT01 (`131`/`139`):** Added `NotifContact` (`gsd.java:13`), `SessionEvent::ContactUpdated`, `SessionEvent::ContactSortUpdated`, `Update::ContactUpdated`, and `Update::ContactSortUpdated`.

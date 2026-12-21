@@ -61,7 +61,8 @@ pub use social::{
 pub use social_ext::{
     AssetsAddRequest, AssetsGetByIdsRequest, AssetsGetRequest, AssetsGetResponse,
     AssetsListModifyRequest, AssetsModifyResponse, AssetsMoveRequest, AssetsRemoveRequest,
-    AssetsSyncRequest, AssetsSyncResponse, CallHistoryEntry, ChatLink, ChatLinkCreateRequest,
+    AssetsSyncRequest, AssetsSyncResponse, CallHistoryClearRequest, CallHistoryEntry,
+    CallHistorySyncRequest, CallHistorySyncResponse, ChatLink, ChatLinkCreateRequest,
     ChatLinkCreateResponse, ChatLinkDeleteRequest, ChatLinksListRequest, ChatLinksListResponse,
     FoldersDeleteRequest, FoldersReorderRequest, FoldersUpdateRequest, FoldersUpdateResponse,
     LottieAsset, NotifAssetsUpdate, NotifCallHistory, NotifCallStart, NotifStoriesUpdate,

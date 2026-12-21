@@ -1339,6 +1339,37 @@ pub struct AssetsModifyResponse {
     pub sync: i64,
 }
 
+// ---------------------------------------------------------------------------
+// 0.19.0 · Call history sync & selective clear (163, 164)
+// ---------------------------------------------------------------------------
+
+/// Request payload for `CALL_HISTORY (163)` (`i2e.java:215`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallHistorySyncRequest {
+    #[serde(rename = "callHistorySync")]
+    pub call_history_sync: i64,
+}
+
+/// Lenient response payload for `CALL_HISTORY (163)`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CallHistorySyncResponse {
+    #[serde(default, deserialize_with = "lenient::vec_skip_invalid")]
+    pub calls: Vec<CallHistoryEntry>,
+    #[serde(
+        rename = "callHistorySync",
+        default,
+        deserialize_with = "lenient::i64_lenient"
+    )]
+    pub call_history_sync: i64,
+}
+
+/// Request payload for `CALL_HISTORY_CLEAR (164)` (`i2e.java:134`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallHistoryClearRequest {
+    #[serde(rename = "historyIds")]
+    pub history_ids: Vec<i64>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

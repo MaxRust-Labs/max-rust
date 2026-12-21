@@ -37,3 +37,8 @@ harness = false
 name = "bench_suite"
 path = "src/bin/bench_suite.rs"
 required-features = ["sqlite"]
+
+[[bin]]
+name = "soak_runner"
+path = "src/bin/soak_runner.rs"
+required-features = ["sqlite"]
