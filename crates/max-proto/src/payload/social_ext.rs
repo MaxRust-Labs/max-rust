@@ -2545,3 +2545,174 @@ mod config_tests {
         assert_eq!(local.get("SAFE_MODE"), Some(&rmpv::Value::Boolean(false)));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Geolocation Read & Events (147, 148)
+// ---------------------------------------------------------------------------
+
+/// Geolocation coordinates/telemetry item (`s6b.java:13-53`).
+///
+/// `Debug` is redacted so coordinates never leak into logs or diagnostics (`GEO-07`).
+#[derive(Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct LocationPoint {
+    #[serde(default)]
+    pub lat: f64,
+    #[serde(default)]
+    pub lng: f64,
+    #[serde(default, deserialize_with = "lenient::i64_lenient")]
+    pub time: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epu: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdn: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spd: Option<f32>,
+}
+
+impl std::fmt::Debug for LocationPoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocationPoint")
+            .field("coords", &"[REDACTED]")
+            .field("time", &self.time)
+            .field("is_valid", &self.is_valid())
+            .finish()
+    }
+}
+
+impl LocationPoint {
+    /// Returns true if latitude/longitude are finite and within WGS84 bounds,
+    /// and optional accuracy/speed values are finite and non-negative (`GEO-02`).
+    pub fn is_valid(&self) -> bool {
+        self.lat.is_finite()
+            && (-90.0..=90.0).contains(&self.lat)
+            && self.lng.is_finite()
+            && (-180.0..=180.0).contains(&self.lng)
+            && self.alt.is_none_or(f64::is_finite)
+            && self.epu.is_none_or(|v| v.is_finite() && v >= 0.0)
+            && self.hdn.is_none_or(f32::is_finite)
+            && self.spd.is_none_or(|v| v.is_finite() && v >= 0.0)
+    }
+}
+
+/// Server push payload for `NOTIF_LOCATION (147)` (`nsd.java:4-30`, `xmh.java:380`).
+#[derive(Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct NotifLocation {
+    #[serde(rename = "userId", default, deserialize_with = "lenient::i64_lenient")]
+    pub user_id: i64,
+    #[serde(rename = "deviceId", default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<LocationPoint>,
+}
+
+impl std::fmt::Debug for NotifLocation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NotifLocation")
+            .field("user_id", &self.user_id)
+            .field("has_device_id", &self.device_id.is_some())
+            .field("location", &self.location)
+            .finish()
+    }
+}
+
+/// Server push payload for `NOTIF_LOCATION_REQUEST (148)` (`xmh.java:373`).
+///
+/// Kept separate from `NotifLocation` with no assumed coordinate fields (`GEO-03`).
+/// Receiving this event NEVER triggers automatic GPS collection or coordinate replies.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct NotifLocationRequest {
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, rmpv::Value>,
+}
+
+#[cfg(test)]
+mod geo_read_tests {
+    use super::*;
+
+    #[test]
+    fn location_validation_and_debug_redaction() {
+        let valid = LocationPoint {
+            lat: 55.7558,
+            lng: 37.6173,
+            time: 1_700_000_000_000,
+            alt: Some(156.0),
+            epu: Some(5.0),
+            hdn: Some(90.0),
+            spd: Some(1.5),
+        };
+        assert!(valid.is_valid());
+        let dbg = format!("{valid:?}");
+        assert!(!dbg.contains("55.7558"));
+        assert!(!dbg.contains("37.6173"));
+        assert!(!dbg.contains("156.0"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        // Zero coordinates are valid (Null Island).
+        assert!(LocationPoint::default().is_valid());
+
+        // Out-of-bounds, NaN, and negative accuracy/speed rejected.
+        assert!(!LocationPoint {
+            lat: 91.0,
+            ..Default::default()
+        }
+        .is_valid());
+        assert!(!LocationPoint {
+            lng: -181.0,
+            ..Default::default()
+        }
+        .is_valid());
+        assert!(!LocationPoint {
+            lat: f64::NAN,
+            ..Default::default()
+        }
+        .is_valid());
+        assert!(!LocationPoint {
+            epu: Some(-1.0),
+            ..Default::default()
+        }
+        .is_valid());
+        assert!(!LocationPoint {
+            spd: Some(-0.5),
+            ..Default::default()
+        }
+        .is_valid());
+    }
+
+    #[test]
+    fn notif_location_and_request_decode_separately() {
+        let loc_raw = rmpv::Value::Map(vec![
+            (
+                rmpv::Value::String("userId".into()),
+                rmpv::Value::Integer(42.into()),
+            ),
+            (
+                rmpv::Value::String("deviceId".into()),
+                rmpv::Value::String("dev-1".into()),
+            ),
+            (
+                rmpv::Value::String("location".into()),
+                rmpv::Value::Map(vec![
+                    (rmpv::Value::String("lat".into()), rmpv::Value::F64(55.7558)),
+                    (rmpv::Value::String("lng".into()), rmpv::Value::F64(37.6173)),
+                    (
+                        rmpv::Value::String("time".into()),
+                        rmpv::Value::Integer(1_234.into()),
+                    ),
+                ]),
+            ),
+        ]);
+        let loc: NotifLocation = rmpv::ext::from_value(loc_raw).unwrap();
+        assert_eq!(loc.user_id, 42);
+        assert!(loc.location.as_ref().unwrap().is_valid());
+        assert!(!format!("{loc:?}").contains("55.7558"));
+
+        let req_raw = rmpv::Value::Map(vec![(
+            rmpv::Value::String("unknownField".into()),
+            rmpv::Value::Boolean(true),
+        )]);
+        let req: NotifLocationRequest = rmpv::ext::from_value(req_raw).unwrap();
+        assert!(req.extra.contains_key("unknownField"));
+    }
+}
