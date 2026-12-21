@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.29.0
+
+- **GEO-01–GEO-03 (`147`, `148`):** Added `LocationPoint` (with WGS84/NaN/accuracy validation via `is_valid()` and redacted `Debug`), `NotifLocation` (`nsd.java:4-30`, `s6b.java:13-53`), and separate `NotifLocationRequest` (`xmh.java:373`) in `max-proto`.
+- Wired `Opcode::NotifLocation` → `Update::LocationUpdated` and `Opcode::NotifLocationRequest` → `Update::LocationRequested` (`max-core` → `max-client`). Receiving `148` never collects GPS or transmits coordinates automatically.
+- Added `rel_290` tests verifying separate event delivery, zero automatic outbound location packets, and coordinate redaction in `Debug`.
+- **Compatibility & rollback:** SQLite schema stays at v7. Roll back by restoring `release/0.28.0` (`b2079e5`) and lockfile.
+
 ## 0.28.0
 
 - **CFG-01–CFG-04 (`22`, `134`):** Added `AccountSettingsPatch` (with partial `merge_into`), `ConfigUpdateRequest` (`hr3.java:16-171`, case 26), and `NotifConfig` (`bsd.java:4-19`, `xmh.java:277`) in `max-proto` with redacted `Debug` so push tokens, hashes, and private settings never leak.

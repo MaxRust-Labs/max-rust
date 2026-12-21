@@ -9,10 +9,10 @@ use max_proto::payload::{
     MsgDeleteRequest, MsgDeleteResponse, MsgEditRequest, MsgEditResponse, MsgSendRequest,
     MsgSendResponse, MsgTypingRequest, NotifAssetsUpdate, NotifAttach, NotifBanners,
     NotifCallHistory, NotifCallStart, NotifCallbackAnswer, NotifChat, NotifConfig, NotifContact,
-    NotifFolders, NotifMark, NotifMessage, NotifMsgDelayed, NotifMsgDelete, NotifMsgDeleteRange,
-    NotifMsgReactionsChanged, NotifMsgYouReacted, NotifPresence, NotifProfile, NotifStoriesUpdate,
-    NotifTranscription, NotifTyping, PingRequest, PinnedMessagesStateEnvelope, SessionInitRequest,
-    SessionInitResponse, TamError,
+    NotifFolders, NotifLocation, NotifLocationRequest, NotifMark, NotifMessage, NotifMsgDelayed,
+    NotifMsgDelete, NotifMsgDeleteRange, NotifMsgReactionsChanged, NotifMsgYouReacted,
+    NotifPresence, NotifProfile, NotifStoriesUpdate, NotifTranscription, NotifTyping, PingRequest,
+    PinnedMessagesStateEnvelope, SessionInitRequest, SessionInitResponse, TamError,
 };
 use max_proto::{Opcode, Packet, PacketCmd};
 
@@ -97,6 +97,8 @@ pub enum SessionEvent {
     TranscriptionUpdated(NotifTranscription),
     BannersUpdated(NotifBanners),
     ConfigUpdated(NotifConfig),
+    LocationUpdated(NotifLocation),
+    LocationRequested(NotifLocationRequest),
     RpcResponse {
         seq: u16,
         opcode: Opcode,
@@ -793,6 +795,18 @@ impl MobileSession {
             Opcode::NotifConfig => {
                 let notif: NotifConfig = packet.decode_msgpack()?;
                 Ok(vec![SessionAction::Event(SessionEvent::ConfigUpdated(
+                    notif,
+                ))])
+            }
+            Opcode::NotifLocation => {
+                let notif: NotifLocation = packet.decode_msgpack()?;
+                Ok(vec![SessionAction::Event(SessionEvent::LocationUpdated(
+                    notif,
+                ))])
+            }
+            Opcode::NotifLocationRequest => {
+                let notif: NotifLocationRequest = packet.decode_msgpack()?;
+                Ok(vec![SessionAction::Event(SessionEvent::LocationRequested(
                     notif,
                 ))])
             }

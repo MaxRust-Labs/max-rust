@@ -1680,6 +1680,12 @@ async fn handle_session_event(
         SessionEvent::ConfigUpdated(notif) => {
             drop(rt.shared.updates_tx.send(Update::ConfigUpdated(notif)));
         }
+        SessionEvent::LocationUpdated(notif) => {
+            drop(rt.shared.updates_tx.send(Update::LocationUpdated(notif)));
+        }
+        SessionEvent::LocationRequested(notif) => {
+            drop(rt.shared.updates_tx.send(Update::LocationRequested(notif)));
+        }
         SessionEvent::ServerError { opcode, error, .. } => {
             let is_expired = error.is_session_expired();
             let err_clone = error.clone();
