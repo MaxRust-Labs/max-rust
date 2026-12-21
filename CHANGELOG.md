@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.16.0
+
+- **POLL01 (`305`):** Added `VotersListByAnswerRequest` (`m4g.java:12`), `PollVoter` (`fyf.java`, `inp.java`), `VotersListByAnswerResponse` (`u01.java:877`), and `PollsApi::voters_by_answer` (no participant persistence).
+- **POLL02:** Poll creation/closing serializer remains deferred until confirmed from a verified capture; no write fields were invented.
+- **LINK01 (`70`):** Added `MsgSharePreviewRequest` / `MsgSharePreviewResponse` (`ys5.java:83`, `q9d.java:129`, `r9d.java:4`) and `MessagesApi::share_preview` (explicit request only, non-mutating).
+- **REACT01 (`257`):** Added `ChatReactionsSettings` (`db4.java:6`), `ChatReactionsSettingsSetRequest`/`Response` (`dg4.java:169`, `cg4.java:4`), and `ChatsApi::set_reactions_settings`. Read opcode `258` (`REACTIONS_SETTINGS_GET_BY_CHAT_ID`) remains unmodeled pending caller confirmation.
+- **MOD01 (`92`/`94`):** Added `MsgDeleteRangeRequest`/`Response` (`d7d.java:107`, `e7d.java:7`), `MsgDeleteUserRequest` (`q55.java:155`), `MessagesApi::delete_range` (updates cache/SQLite only after server confirmation), and `MessagesApi::delete_user_messages`.
+- **MOD02 (`161`):** Added `ComplainType` (`ld5.java:19`) and `ComplainRequest` (`hr3.java:294`) model with MsgPack tests only (no auto-retry RPC exposed until reason source is confirmed).
+- **Compatibility & rollback:** SQLite schema stays at v7. Roll back by restoring `release/0.15.0` and lockfile.
+
 ## 0.15.0
 
 - **PIN01 (`240`/`241`):** Added `ChatIdRef` (`hv3.java`), `PinnedMessagesState` (`lpf.java`), `GetPinnedMessageStatesRequest`/`Response`, `PinnedMessagesGetRequest`/`Response`, `ChatsApi::get_pinned_states`, and `ChatsApi::get_pinned_messages`.

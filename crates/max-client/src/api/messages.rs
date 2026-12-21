@@ -6,13 +6,14 @@ use std::time::Duration;
 use max_core::{Clock, SystemClock};
 use max_proto::payload::{
     ChatHistoryRequest, ChatHistoryResponse, ChatMarkRequest, ChatMarkResponse, DelayedAttributes,
-    Message, MessageElement, MessageLink, MsgCancelReactionRequest, MsgDeleteRequest,
-    MsgDeleteResponse, MsgEditRequest, MsgEditResponse, MsgGetDetailedReactionsRequest,
+    Message, MessageElement, MessageLink, MsgCancelReactionRequest, MsgDeleteRangeRequest,
+    MsgDeleteRangeResponse, MsgDeleteRequest, MsgDeleteResponse, MsgDeleteUserRequest,
+    MsgEditRequest, MsgEditResponse, MsgGetDetailedReactionsRequest,
     MsgGetDetailedReactionsResponse, MsgGetReactionsRequest, MsgGetReactionsResponse,
     MsgGetRequest, MsgGetResponse, MsgReactionRequest, MsgReactionResponse, MsgSearchRequest,
     MsgSearchResponse, MsgSendCallbackRequest, MsgSendCallbackResponse, MsgSendRequest,
-    MsgSendResponse, MsgTypingRequest, OutgoingAttach, TranscribeMediaRequest,
-    TranscribeMediaResponse,
+    MsgSendResponse, MsgSharePreviewRequest, MsgSharePreviewResponse, MsgTypingRequest,
+    OutgoingAttach, TranscribeMediaRequest, TranscribeMediaResponse,
 };
 use max_proto::Opcode;
 
@@ -824,5 +825,90 @@ impl<'a> MessagesApi<'a> {
                 resp.transcription_status,
             );
         Ok(resp)
+    }
+
+    /// Request link preview attachments for `text` via `MSG_SHARE_PREVIEW (70)` (`q9d.java:129`).
+    /// Does not mutate any pending or draft message.
+    pub async fn share_preview(
+        &self,
+        text: impl Into<String>,
+    ) -> Result<MsgSharePreviewResponse, ClientError> {
+        let req = MsgSharePreviewRequest { text: text.into() };
+        self.client.raw_rpc(Opcode::MsgSharePreview, &req).await
+    }
+
+    /// Delete a message time range via `MSG_DELETE_RANGE (92)` (`d7d.java:107`).
+    /// Local state is only updated after server confirmation; on error nothing is deleted.
+    pub async fn delete_range(
+        &self,
+        chat_id: i64,
+        start_time: i64,
+        end_time: i64,
+        item_type: impl Into<String>,
+    ) -> Result<MsgDeleteRangeResponse, ClientError> {
+        if end_time < start_time || end_time == 0 {
+            return Err(ClientError::InvalidArgument(
+                "invalid delete range bounds".into(),
+            ));
+        }
+        let req = MsgDeleteRangeRequest {
+            chat_id,
+            start_time,
+            end_time,
+            item_type: item_type.into(),
+        };
+        let resp: MsgDeleteRangeResponse =
+            self.client.raw_rpc(Opcode::MsgDeleteRange, &req).await?;
+        let now_ms = SystemClock.now_millis();
+        let notif = max_proto::payload::NotifMsgDeleteRange {
+            start_time,
+            end_time,
+            post_id: 0,
+            chat: resp.chat.clone(),
+        };
+        {
+            let mut cache = self
+                .client
+                .shared
+                .cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if self.client.shared.preserve_deleted_messages {
+                cache.apply_notif_delete_range_preserving(&notif, now_ms);
+            } else {
+                cache.apply_notif_delete_range(&notif);
+            }
+        }
+        #[cfg(feature = "sqlite")]
+        if let Some(sqlite) = self.client.shared.sqlite.clone() {
+            sqlite
+                .delete_message_range(
+                    chat_id,
+                    0,
+                    start_time,
+                    end_time,
+                    self.client.shared.preserve_deleted_messages,
+                    now_ms,
+                )
+                .await?;
+        }
+        Ok(resp)
+    }
+
+    /// Delete messages sent by a specific user in a chat/post via `MSG_DELETE_USER (94)` (`q55.java:155`).
+    pub async fn delete_user_messages(
+        &self,
+        chat_id: i64,
+        user_id: i64,
+        post_id: i64,
+        message_id: i64,
+    ) -> Result<(), ClientError> {
+        let req = MsgDeleteUserRequest {
+            chat_id,
+            user_id,
+            post_id,
+            message_id,
+        };
+        self.client.raw_rpc_unit(Opcode::MsgDeleteUser, &req).await
     }
 }

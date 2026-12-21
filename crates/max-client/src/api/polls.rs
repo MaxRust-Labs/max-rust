@@ -1,5 +1,6 @@
 use max_proto::payload::{
     GetPollUpdatesRequest, GetPollUpdatesResponse, PollQuery, SendVoteRequest, SendVoteResponse,
+    VotersListByAnswerRequest, VotersListByAnswerResponse,
 };
 use max_proto::Opcode;
 
@@ -60,5 +61,25 @@ impl<'a> PollsApi<'a> {
             }
         }
         Ok(resp)
+    }
+
+    /// Fetch voters for a poll answer option via `VOTERS_LIST_BY_ANSWER (305)` (`m4g.java:12`).
+    /// Does not persist participant lists into client cache or SQLite.
+    pub async fn voters_by_answer(
+        &self,
+        chat_id: i64,
+        poll_id: i64,
+        message_id: i64,
+        answer_id: i32,
+        marker: Option<i64>,
+    ) -> Result<VotersListByAnswerResponse, ClientError> {
+        let req = VotersListByAnswerRequest {
+            chat_id,
+            poll_id,
+            message_id,
+            answer_id,
+            marker: marker.filter(|&m| m > 0),
+        };
+        self.client.raw_rpc(Opcode::VotersListByAnswer, &req).await
     }
 }

@@ -81,7 +81,6 @@ pub(crate) enum ActorCommand {
 pub(crate) struct SharedState {
     pub(crate) host: String,
     pub(crate) request_timeout: Duration,
-    #[cfg(feature = "sqlite")]
     pub(crate) preserve_deleted_messages: bool,
     pub(crate) cache: Arc<RwLock<ClientCache>>,
     pub(crate) record: Arc<RwLock<SessionRecord>>,
@@ -451,7 +450,6 @@ pub(crate) async fn spawn_client(
     let shared = Arc::new(SharedState {
         host: config.endpoint.host.clone(),
         request_timeout: config.request_timeout,
-        #[cfg(feature = "sqlite")]
         preserve_deleted_messages: config.preserve_deleted_messages,
         cache: Arc::new(RwLock::new(initial_cache)),
         record: Arc::new(RwLock::new(record)),

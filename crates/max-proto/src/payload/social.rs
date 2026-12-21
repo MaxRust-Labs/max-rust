@@ -5,8 +5,8 @@ use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::payload::types::{
-    lenient, Chat, ChatMember, Contact, Folder, Message, MessageReactionInfo, Presence, Profile,
-    Reaction, ReactionCounter, SessionInfo,
+    lenient, Chat, ChatMember, Contact, Folder, Message, MessageAttach, MessageReactionInfo,
+    Presence, Profile, Reaction, ReactionCounter, SessionInfo,
 };
 
 pub use crate::payload::social_ext::*;
@@ -1278,6 +1278,163 @@ pub struct ChatCheckLinkRequest {
     pub link: String,
     #[serde(rename = "linkType")]
     pub link_type: ChatCheckLinkType,
+}
+
+/// Request payload for `VOTERS_LIST_BY_ANSWER (305)` (`m4g.java:12`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VotersListByAnswerRequest {
+    #[serde(rename = "chatId")]
+    pub chat_id: i64,
+    #[serde(rename = "pollId")]
+    pub poll_id: i64,
+    #[serde(rename = "messageId")]
+    pub message_id: i64,
+    #[serde(rename = "answerId")]
+    pub answer_id: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker: Option<i64>,
+}
+
+/// Single voter entry inside `VotersListByAnswerResponse` (`fyf.java`, `inp.java`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PollVoter {
+    #[serde(rename = "userId", default, deserialize_with = "lenient::i64_lenient")]
+    pub user_id: i64,
+    #[serde(default, deserialize_with = "lenient::i64_lenient")]
+    pub timestamp: i64,
+}
+
+/// Response payload for `VOTERS_LIST_BY_ANSWER (305)` (`u01.java:877`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct VotersListByAnswerResponse {
+    #[serde(default, deserialize_with = "lenient::vec_skip_invalid")]
+    pub voters: Vec<PollVoter>,
+    #[serde(default, deserialize_with = "lenient::i64_lenient")]
+    pub marker: i64,
+}
+
+/// Request payload for `MSG_SHARE_PREVIEW (70)` (`ys5.java:83`, `q9d.java:129`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MsgSharePreviewRequest {
+    pub text: String,
+}
+
+/// Response payload for `MSG_SHARE_PREVIEW (70)` (`r9d.java:4`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct MsgSharePreviewResponse {
+    #[serde(default, deserialize_with = "lenient::vec_skip_invalid")]
+    pub attachments: Vec<MessageAttach>,
+}
+
+/// Chat reactions settings payload (`db4.java:6`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ChatReactionsSettings {
+    #[serde(rename = "chatId", default, deserialize_with = "lenient::i64_lenient")]
+    pub chat_id: i64,
+    #[serde(rename = "isActive", default)]
+    pub is_active: bool,
+    #[serde(
+        rename = "updateTime",
+        default,
+        deserialize_with = "lenient::i64_lenient"
+    )]
+    pub update_time: i64,
+    #[serde(default, deserialize_with = "lenient::i32_lenient")]
+    pub count: i32,
+    #[serde(default)]
+    pub included: bool,
+    #[serde(rename = "reactionIds", default)]
+    pub reaction_ids: Vec<String>,
+}
+
+/// Request payload for `CHAT_REACTIONS_SETTINGS_SET (257)` (`dg4.java:169`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatReactionsSettingsSetRequest {
+    #[serde(rename = "chatId")]
+    pub chat_id: i64,
+    pub value: bool,
+    pub count: i32,
+    pub included: bool,
+    #[serde(rename = "reactionIds", default)]
+    pub reaction_ids: Vec<String>,
+    pub reset: bool,
+}
+
+/// Response payload for `CHAT_REACTIONS_SETTINGS_SET (257)` (`cg4.java:4`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ChatReactionsSettingsSetResponse {
+    #[serde(
+        rename = "chatReactionsSettings",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub chat_reactions_settings: Option<ChatReactionsSettings>,
+}
+
+/// Request payload for `MSG_DELETE_RANGE (92)` (`d7d.java:107`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MsgDeleteRangeRequest {
+    #[serde(rename = "chatId")]
+    pub chat_id: i64,
+    #[serde(rename = "startTime")]
+    pub start_time: i64,
+    #[serde(rename = "endTime")]
+    pub end_time: i64,
+    #[serde(rename = "itemType")]
+    pub item_type: String,
+}
+
+/// Response payload for `MSG_DELETE_RANGE (92)` (`e7d.java:7`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct MsgDeleteRangeResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<Chat>,
+}
+
+/// Request payload for `MSG_DELETE_USER (94)` (`q55.java:155`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MsgDeleteUserRequest {
+    #[serde(rename = "chatId")]
+    pub chat_id: i64,
+    #[serde(rename = "userId")]
+    pub user_id: i64,
+    #[serde(rename = "postId")]
+    pub post_id: i64,
+    #[serde(rename = "messageId")]
+    pub message_id: i64,
+}
+
+/// Complaint target type codes (`ld5.java:19`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ComplainType {
+    Chat = 1,
+    Channel = 2,
+    MsgDialog = 3,
+    MsgChat = 4,
+    MsgChannel = 5,
+    UserProfile = 6,
+    BotProfile = 7,
+    UnknownCall = 8,
+    Story = 9,
+    Sticker = 10,
+}
+
+/// Request model for `COMPLAIN (161)` (`hr3.java:294`).
+/// Must NOT be auto-retried on lost responses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComplainRequest {
+    #[serde(rename = "typeId")]
+    pub type_id: u8,
+    #[serde(rename = "reasonId")]
+    pub reason_id: u8,
+    pub ids: Vec<i64>,
+    #[serde(rename = "parentId", default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<i64>,
+    #[serde(rename = "postId", default, skip_serializing_if = "Option::is_none")]
+    pub post_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
 }
 
 #[cfg(test)]
