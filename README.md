@@ -54,11 +54,11 @@ Applications · [MaxCLI](https://github.com/MaxRust-Labs/max-cli) · [MaxGram / 
 
 ### Use the SDK
 
-[MaxRust 0.23.0](CHANGELOG.md) covers [message statistics (`MSG_GET_STAT (74)`)](docs/roadmap/0.23.0.md). The example pins the SDK revision so it also works before the release tag is published.
+[MaxRust 0.24.0](CHANGELOG.md) covers [photo URL refresh decoder (`PHOTO_URL_REFRESH (203)`), redacted URL diagnostics, and coalesced retry/HTTP-stand tests](docs/roadmap/0.24.0.md). The example pins the SDK revision so it also works before the release tag is published.
 
 ```toml
 [dependencies]
-max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.23.0", rev = "8dc2c16" }
+max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.24.0", rev = "ca75894" }
 tokio = { version = "1", features = ["full"] }
 ```
 

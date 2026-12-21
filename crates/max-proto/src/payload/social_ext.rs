@@ -1964,3 +1964,58 @@ mod msg_stat_tests {
         assert!(missing.stats.is_empty());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Photo URL Refresh (203) — response decoder only (request constructor open)
+// ---------------------------------------------------------------------------
+
+/// Response payload for `PHOTO_URL_REFRESH (203)` (`eif.java:4-25`, `cqe.java:272`).
+///
+/// The outgoing request constructor for opcode `203` is not yet confirmed in
+/// `decompiled/26.45.0` / `26.44.1`, so only the response decoder is provided.
+/// `Debug` is intentionally redacted to avoid leaking temporary signed URLs.
+#[derive(Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct PhotoUrlRefreshResponse {
+    #[serde(default, deserialize_with = "lenient::vec_skip_invalid")]
+    pub attaches: Vec<crate::payload::types::MessageAttach>,
+}
+
+impl std::fmt::Debug for PhotoUrlRefreshResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PhotoUrlRefreshResponse")
+            .field("attaches_count", &self.attaches.len())
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod photo_refresh_tests {
+    use super::*;
+
+    #[test]
+    fn photo_url_refresh_response_decodes_and_redacts_urls_in_debug() {
+        let canary = "https://cdn.example.invalid/secret-token-CANARY-999";
+        let fixture = rmpv::Value::Map(vec![(
+            rmpv::Value::String("attaches".into()),
+            rmpv::Value::Array(vec![
+                rmpv::Value::Map(vec![
+                    (
+                        rmpv::Value::String("_type".into()),
+                        rmpv::Value::String("PHOTO".into()),
+                    ),
+                    (
+                        rmpv::Value::String("baseUrl".into()),
+                        rmpv::Value::String(canary.into()),
+                    ),
+                ]),
+                rmpv::Value::String("invalid-entry".into()),
+            ]),
+        )]);
+        let decoded: PhotoUrlRefreshResponse = rmpv::ext::from_value(fixture).unwrap();
+        assert_eq!(decoded.attaches.len(), 1);
+        let dbg = format!("{decoded:?}");
+        assert!(dbg.contains("attaches_count: 1"));
+        assert!(!dbg.contains("CANARY-999"));
+        assert!(!dbg.contains("secret-token"));
+    }
+}
