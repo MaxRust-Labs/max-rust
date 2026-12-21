@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.21.0
+
+- **MEN-01 (`127`):** Verified `GET_LAST_MENTIONS = 127` (`cqe.java:165` in `26.45.0`, `vve.java:165` in `26.44.1`) and `lastMentionMessageId` (`ap3.java:238` / `no3.java:236`). Outgoing request constructor for opcode `127` remains unconfirmed, so no speculative RPC request struct was added.
+- **MEN-02 (`a79.java:23`, `ut5.java:18`):** Added `GetLastMentionsResponse { mentions: Vec<Message> }` decoder in `max-proto` (re-exported from `payload/mod.rs`) handling valid lists, empty arrays, missing `mentions`, and skipping invalid items.
+- **MEN-03:** Added `Chat.last_mention_message_id: i64` (`lastMentionMessageId`, default `0`, lenient decode) and updated `ClientCache::upsert_chat` so partial updates with `0`/omitted IDs preserve the saved non-zero ID without breaking legacy payloads.
+- **MEN-04 / MEN-05:** Added `crates/max-client/tests/mock_client/rel_210.rs` verifying `MessagesApi::get_by_ids` fallback without implicit `ChatMark` (`mark_read`), duplicate filtering, deleted-range (`140`) exclusion, left/unavailable chat handling, and unread counter preservation.
+- **Compatibility & rollback:** SQLite schema stays at v7. Roll back by restoring `release/0.20.0` and lockfile.
+
 ## 0.20.0 (Draft)
 
 - **STORE01 (`BM-10` harness):** Added standalone `benchmarks/harness/src/bin/bm10_cold_open.rs` (`required-features = ["sqlite"]`) comparing legacy SQLite v1→v7 migration opens vs current v7 opens on alternating fresh copies of 1,000 synthetic messages (raw samples, p50/p95, ID reconciliation, outbox, deleted ranges `140`, pinned states `243`), plus interrupted-migration recovery and two-account DB isolation checks.

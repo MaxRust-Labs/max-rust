@@ -630,6 +630,16 @@ pub struct MsgGetResponse {
     pub messages: Vec<Message>,
 }
 
+/// Response payload for `GET_LAST_MENTIONS (127)` (`a79.java:23`, `ut5.java:18`).
+///
+/// The outgoing request constructor for opcode `127` is not yet confirmed in
+/// decompiled `26.45.0` / `26.44.1`, so only the response decoder is provided.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct GetLastMentionsResponse {
+    #[serde(default, deserialize_with = "lenient::vec_skip_invalid")]
+    pub mentions: Vec<Message>,
+}
+
 /// Request payload for `LINK_INFO (89)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkInfoRequest {
@@ -1475,5 +1485,50 @@ mod tests {
         assert_eq!(parsed.text, text);
         assert_eq!(parsed.elements.len(), 1);
         assert_eq!(parsed.elements[0].element_type, "FUTURE_STYLE");
+    }
+
+    #[test]
+    fn get_last_mentions_response_decodes_valid_empty_missing_and_skips_invalid() {
+        let two = rmpv::Value::Map(vec![(
+            rmpv::Value::String("mentions".into()),
+            rmpv::Value::Array(vec![
+                rmpv::Value::Map(vec![
+                    (
+                        rmpv::Value::String("id".into()),
+                        rmpv::Value::Integer(101.into()),
+                    ),
+                    (
+                        rmpv::Value::String("text".into()),
+                        rmpv::Value::String("@me one".into()),
+                    ),
+                ]),
+                rmpv::Value::String("bad-entry".into()),
+                rmpv::Value::Map(vec![
+                    (
+                        rmpv::Value::String("id".into()),
+                        rmpv::Value::Integer(202.into()),
+                    ),
+                    (
+                        rmpv::Value::String("text".into()),
+                        rmpv::Value::String("@me two".into()),
+                    ),
+                ]),
+            ]),
+        )]);
+        let decoded: GetLastMentionsResponse = rmpv::ext::from_value(two).unwrap();
+        assert_eq!(decoded.mentions.len(), 2);
+        assert_eq!(decoded.mentions[0].id, 101);
+        assert_eq!(decoded.mentions[1].id, 202);
+
+        let empty: GetLastMentionsResponse = rmpv::ext::from_value(rmpv::Value::Map(vec![(
+            rmpv::Value::String("mentions".into()),
+            rmpv::Value::Array(vec![]),
+        )]))
+        .unwrap();
+        assert!(empty.mentions.is_empty());
+
+        let missing: GetLastMentionsResponse =
+            rmpv::ext::from_value(rmpv::Value::Map(vec![])).unwrap();
+        assert!(missing.mentions.is_empty());
     }
 }
