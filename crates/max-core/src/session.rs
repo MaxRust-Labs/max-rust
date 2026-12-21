@@ -8,8 +8,8 @@ use max_proto::payload::{
     Contact, ContactInfoRequest, ContactInfoResponse, LoginRequest, LoginResponse,
     MsgDeleteRequest, MsgDeleteResponse, MsgEditRequest, MsgEditResponse, MsgSendRequest,
     MsgSendResponse, MsgTypingRequest, NotifAssetsUpdate, NotifAttach, NotifBanners,
-    NotifCallHistory, NotifCallStart, NotifCallbackAnswer, NotifChat, NotifContact, NotifFolders,
-    NotifMark, NotifMessage, NotifMsgDelayed, NotifMsgDelete, NotifMsgDeleteRange,
+    NotifCallHistory, NotifCallStart, NotifCallbackAnswer, NotifChat, NotifConfig, NotifContact,
+    NotifFolders, NotifMark, NotifMessage, NotifMsgDelayed, NotifMsgDelete, NotifMsgDeleteRange,
     NotifMsgReactionsChanged, NotifMsgYouReacted, NotifPresence, NotifProfile, NotifStoriesUpdate,
     NotifTranscription, NotifTyping, PingRequest, PinnedMessagesStateEnvelope, SessionInitRequest,
     SessionInitResponse, TamError,
@@ -96,6 +96,7 @@ pub enum SessionEvent {
     DelayedMessageUpdated(Box<NotifMsgDelayed>),
     TranscriptionUpdated(NotifTranscription),
     BannersUpdated(NotifBanners),
+    ConfigUpdated(NotifConfig),
     RpcResponse {
         seq: u16,
         opcode: Opcode,
@@ -786,6 +787,12 @@ impl MobileSession {
             Opcode::NotifBanners => {
                 let notif: NotifBanners = packet.decode_msgpack()?;
                 Ok(vec![SessionAction::Event(SessionEvent::BannersUpdated(
+                    notif,
+                ))])
+            }
+            Opcode::NotifConfig => {
+                let notif: NotifConfig = packet.decode_msgpack()?;
+                Ok(vec![SessionAction::Event(SessionEvent::ConfigUpdated(
                     notif,
                 ))])
             }

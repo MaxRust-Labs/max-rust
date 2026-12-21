@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.28.0
+
+- **CFG-01–CFG-04 (`22`, `134`):** Added `AccountSettingsPatch` (with partial `merge_into`), `ConfigUpdateRequest` (`hr3.java:16-171`, case 26), and `NotifConfig` (`bsd.java:4-19`, `xmh.java:277`) in `max-proto` with redacted `Debug` so push tokens, hashes, and private settings never leak.
+- Wired `Opcode::NotifConfig` → `SessionEvent::ConfigUpdated` (`max-core`) → `Update::ConfigUpdated` (`max-client`). Normal connect performs zero unsolicited `CONFIG (22)` writes.
+- Added `rel_280` tests verifying no unsolicited writes, `NOTIF_CONFIG` routing, secret canary redaction, and partial merge semantics.
+- **Compatibility & rollback:** SQLite schema stays at v7. Roll back by restoring `release/0.27.0` (`ae1806e`) and lockfile.
+
 ## 0.27.0
 
 - **BAN-01–BAN-03 (`302`, `292`):** Added `BannersGetRequest`, `BannerItem` (preserving unknown types via `extra`), `BannersGetResponse` with `is_due(now_ms)`, and `NotifBanners` in `max-proto` (`q9b.java:29`, `s01.java:8`, `crd.java:6-15`, `xmh.java:415`).
