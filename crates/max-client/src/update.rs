@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use max_proto::payload::{
     Chat, LoginResponse, NotifAssetsUpdate, NotifAttach, NotifBanners, NotifCallHistory,
-    NotifCallStart, NotifCallbackAnswer, NotifContact, NotifFolders, NotifMark, NotifMessage,
-    NotifMsgDelayed, NotifMsgDelete, NotifMsgDeleteRange, NotifMsgReactionsChanged,
+    NotifCallStart, NotifCallbackAnswer, NotifConfig, NotifContact, NotifFolders, NotifMark,
+    NotifMessage, NotifMsgDelayed, NotifMsgDelete, NotifMsgDeleteRange, NotifMsgReactionsChanged,
     NotifMsgYouReacted, NotifPresence, NotifProfile, NotifStoriesUpdate, NotifTranscription,
     NotifTyping, PinnedMessagesState, TamError,
 };
@@ -55,6 +55,7 @@ pub enum Update {
     DelayedMessageUpdated(Box<NotifMsgDelayed>),
     TranscriptionUpdated(NotifTranscription),
     BannersUpdated(NotifBanners),
+    ConfigUpdated(NotifConfig),
     OutboxConfirmed {
         chat_id: i64,
         cid: i64,

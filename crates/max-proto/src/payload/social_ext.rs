@@ -2411,3 +2411,137 @@ mod banner_tests {
         assert!(decoded.is_due(5_000));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Account Config (22, 134)
+// ---------------------------------------------------------------------------
+
+/// Partial account settings payload used by `CONFIG (22)` (`hr3.java:31-167`, case 26).
+#[derive(Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct AccountSettingsPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<BTreeMap<String, rmpv::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chats: Option<BTreeMap<String, rmpv::Value>>,
+}
+
+impl std::fmt::Debug for AccountSettingsPatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountSettingsPatch")
+            .field("has_hash", &self.hash.is_some())
+            .field("user_keys", &self.user.as_ref().map(BTreeMap::len))
+            .field("chats_keys", &self.chats.as_ref().map(BTreeMap::len))
+            .finish()
+    }
+}
+
+impl AccountSettingsPatch {
+    /// Merge `self` into `target` preserving fields omitted from `self`, while applying
+    /// explicit `false` / numeric / string values (`CFG-02`).
+    pub fn merge_into(&self, target: &mut BTreeMap<String, rmpv::Value>) {
+        if let Some(user) = &self.user {
+            for (k, v) in user {
+                target.insert(k.clone(), v.clone());
+            }
+        }
+    }
+}
+
+/// Request payload for `CONFIG (22)` (`hr3.java:16-171`, case 26).
+///
+/// `Debug` is redacted so `push_token`, `push_tokens`, and private settings never leak (`CFG-04`).
+#[derive(Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ConfigUpdateRequest {
+    #[serde(rename = "pushToken", default, skip_serializing_if = "Option::is_none")]
+    pub push_token: Option<String>,
+    #[serde(
+        rename = "revisionTime",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub revision_time: Option<i64>,
+    #[serde(
+        rename = "pushTokens",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub push_tokens: Option<Vec<String>>,
+    #[serde(
+        rename = "pushOptions",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub push_options: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<AccountSettingsPatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset: Option<bool>,
+}
+
+impl std::fmt::Debug for ConfigUpdateRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfigUpdateRequest")
+            .field("has_push_token", &self.push_token.is_some())
+            .field("revision_time", &self.revision_time)
+            .field(
+                "push_tokens_count",
+                &self.push_tokens.as_ref().map(Vec::len),
+            )
+            .field("has_push_options", &self.push_options.is_some())
+            .field("settings", &self.settings)
+            .field("reset", &self.reset)
+            .finish()
+    }
+}
+
+/// Server push payload for `NOTIF_CONFIG (134)` (`xmh.java:277`, `bsd.java:4-19`).
+///
+/// `Debug` is redacted to avoid leaking private account settings (`CFG-04`).
+#[derive(Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct NotifConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<AccountSettingsPatch>,
+}
+
+impl std::fmt::Debug for NotifConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NotifConfig")
+            .field("config", &self.config)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    #[test]
+    fn config_partial_merge_preserves_omitted_and_redacts_canaries() {
+        let canary = "PUSH_TOKEN_CANARY_XYZ_777";
+        let mut req_user = BTreeMap::new();
+        req_user.insert("SAFE_MODE".into(), rmpv::Value::Boolean(false));
+        let req = ConfigUpdateRequest {
+            push_token: Some(canary.into()),
+            settings: Some(AccountSettingsPatch {
+                hash: Some("HASH_CANARY_888".into()),
+                user: Some(req_user),
+                chats: None,
+            }),
+            ..Default::default()
+        };
+        let dbg = format!("{req:?}");
+        assert!(!dbg.contains("CANARY_XYZ_777"));
+        assert!(!dbg.contains("HASH_CANARY_888"));
+        assert!(dbg.contains("has_push_token: true"));
+
+        let mut local = BTreeMap::new();
+        local.insert("VIBR".into(), rmpv::Value::Boolean(true));
+        local.insert("SAFE_MODE".into(), rmpv::Value::Boolean(true));
+        req.settings.as_ref().unwrap().merge_into(&mut local);
+        // Omitted field preserved, explicit false applied.
+        assert_eq!(local.get("VIBR"), Some(&rmpv::Value::Boolean(true)));
+        assert_eq!(local.get("SAFE_MODE"), Some(&rmpv::Value::Boolean(false)));
+    }
+}
