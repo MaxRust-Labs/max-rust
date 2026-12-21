@@ -2716,3 +2716,41 @@ mod geo_read_tests {
         assert!(req.extra.contains_key("unknownField"));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Geolocation Stop (124) — LOCATION_SEND (125) constructor remains open
+// ---------------------------------------------------------------------------
+
+/// Request payload for `LOCATION_STOP (124)` (`b7b.java:166-171`).
+///
+/// The outgoing request constructor for `LOCATION_SEND (125)` remains unconfirmed in
+/// `decompiled/26.45.0` / `26.44.1`, so no speculative send struct is added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocationStopRequest {
+    #[serde(rename = "chatId")]
+    pub chat_id: i64,
+    #[serde(rename = "messageId")]
+    pub message_id: i64,
+}
+
+#[cfg(test)]
+mod geo_stop_tests {
+    use super::*;
+
+    #[test]
+    fn location_stop_request_encodes_expected_wire_keys() {
+        let req = LocationStopRequest {
+            chat_id: 55,
+            message_id: 999,
+        };
+        let bytes = rmp_serde::to_vec_named(&req).unwrap();
+        let val = rmpv::decode::read_value(&mut bytes.as_slice()).unwrap();
+        let map = val.as_map().unwrap();
+        assert!(map
+            .iter()
+            .any(|(k, v)| k.as_str() == Some("chatId") && v.as_i64() == Some(55)));
+        assert!(map
+            .iter()
+            .any(|(k, v)| k.as_str() == Some("messageId") && v.as_i64() == Some(999)));
+    }
+}

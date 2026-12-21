@@ -6,9 +6,9 @@ use std::time::Duration;
 use max_core::{Clock, SystemClock};
 use max_proto::payload::{
     ChatHistoryRequest, ChatHistoryResponse, ChatMarkRequest, ChatMarkResponse, DelayedAttributes,
-    Message, MessageElement, MessageLink, MsgCancelReactionRequest, MsgDeleteRangeRequest,
-    MsgDeleteRangeResponse, MsgDeleteRequest, MsgDeleteResponse, MsgDeleteUserRequest,
-    MsgEditRequest, MsgEditResponse, MsgGetDetailedReactionsRequest,
+    LocationStopRequest, Message, MessageElement, MessageLink, MsgCancelReactionRequest,
+    MsgDeleteRangeRequest, MsgDeleteRangeResponse, MsgDeleteRequest, MsgDeleteResponse,
+    MsgDeleteUserRequest, MsgEditRequest, MsgEditResponse, MsgGetDetailedReactionsRequest,
     MsgGetDetailedReactionsResponse, MsgGetReactionsRequest, MsgGetReactionsResponse,
     MsgGetRequest, MsgGetResponse, MsgGetStatRequest, MsgGetStatResponse, MsgReactionRequest,
     MsgReactionResponse, MsgSearchRequest, MsgSearchResponse, MsgSendCallbackRequest,
@@ -930,5 +930,17 @@ impl<'a> MessagesApi<'a> {
         }
         let req = MsgGetStatRequest::new(chat_id, message_ids);
         self.client.raw_rpc(Opcode::MsgGetStat, &req).await
+    }
+
+    /// Explicitly stop an active live-location broadcast via `LOCATION_STOP (124)` (`b7b.java:166-171`).
+    ///
+    /// Coordinates are never stored in SQLite, outbox retry queues, or diagnostics (`GEO-07`).
+    /// Outgoing `LOCATION_SEND (125)` remains open until its wire constructor is confirmed.
+    pub async fn stop_location(&self, chat_id: i64, message_id: i64) -> Result<(), ClientError> {
+        let req = LocationStopRequest {
+            chat_id,
+            message_id,
+        };
+        self.client.raw_rpc_unit(Opcode::LocationStop, &req).await
     }
 }
