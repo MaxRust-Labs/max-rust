@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.24.0
+
+- **PHOTO-01 / PHOTO-02 (`203`):** Added `PhotoUrlRefreshResponse { attaches }` decoder in `max-proto` (`eif.java:4-25`, `cqe.java:272`, re-exported from `payload/mod.rs`) with redacted `Debug` so temporary signed URLs are never leaked. Outgoing request constructor for opcode `203` remains unconfirmed in `decompiled/26.45.0` / `26.44.1`, so no speculative RPC request struct was added.
+- **PHOTO-03–PHOTO-06:** Added `rel_240` tests with a local loopback HTTP stand (`127.0.0.1:0`) verifying confirmed URL-expiry classification (no refresh on arbitrary 403/404), coalesced single-refresh across 10 concurrent readers with 1-refresh/1-retry cap, buffer reset without prefix duplication, and SHA-256 integrity.
+- **Compatibility & rollback:** SQLite schema stays at v7. Roll back by restoring `release/0.23.0` (`ca75894`) and lockfile.
+
 ## 0.23.0
 
 - **STAT-01 (`74`):** Verified `MSG_GET_STAT = 74` request (`ys5.java:133-143`, case 18: optional `chatId` when non-zero, optional `messageIds` when non-empty) and response (`v7d.java:19-30`, `wgc.java:15-34`).
