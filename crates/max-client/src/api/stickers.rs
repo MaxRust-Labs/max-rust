@@ -2,7 +2,9 @@ use std::io::Read;
 
 use flate2::read::GzDecoder;
 use max_proto::payload::{
-    AssetsGetByIdsRequest, AssetsGetRequest, AssetsGetResponse, LottieAsset, StickerCreateRequest,
+    AssetsAddRequest, AssetsGetByIdsRequest, AssetsGetRequest, AssetsGetResponse,
+    AssetsListModifyRequest, AssetsModifyResponse, AssetsMoveRequest, AssetsRemoveRequest,
+    AssetsSyncRequest, AssetsSyncResponse, LottieAsset, StickerCreateRequest,
     StickerCreateResponse, StickerSuggestRequest, StickerSuggestResponse, StickerUploadRequest,
     StickerUploadResponse,
 };
@@ -127,6 +129,93 @@ impl<'a> StickersApi<'a> {
             .download_url_to_writer(url, &mut bytes, limits)
             .await?;
         decode_lottie_bytes(&bytes)
+    }
+
+    /// Synchronize sticker/emoji sets via `ASSETS_SYNC (30)` (`i2e.java:230`).
+    pub async fn sync(&self, updates_sync: Vec<i64>) -> Result<AssetsSyncResponse, ClientError> {
+        if updates_sync.is_empty() {
+            return Err(ClientError::InvalidArgument(
+                "updates_sync must not be empty".into(),
+            ));
+        }
+        let req = AssetsSyncRequest { updates_sync };
+        self.client.raw_rpc(Opcode::AssetsSync, &req).await
+    }
+
+    /// Add an asset set via `ASSETS_ADD (29)` (`i2e.java:170`).
+    pub async fn add_asset(
+        &self,
+        asset_type: impl Into<String>,
+        id: i64,
+    ) -> Result<AssetsModifyResponse, ClientError> {
+        if id == 0 {
+            return Err(ClientError::InvalidArgument("id must be non-zero".into()));
+        }
+        let req = AssetsAddRequest {
+            asset_type: asset_type.into(),
+            id,
+        };
+        self.client.raw_rpc(Opcode::AssetsAdd, &req).await
+    }
+
+    /// Remove asset sets via `ASSETS_REMOVE (259)` (`i2e.java:205`).
+    pub async fn remove_assets(
+        &self,
+        asset_type: impl Into<String>,
+        ids: Vec<i64>,
+    ) -> Result<AssetsModifyResponse, ClientError> {
+        if ids.is_empty() {
+            return Err(ClientError::InvalidArgument("ids must not be empty".into()));
+        }
+        let req = AssetsRemoveRequest {
+            asset_type: asset_type.into(),
+            ids,
+        };
+        self.client.raw_rpc(Opcode::AssetsRemove, &req).await
+    }
+
+    /// Reorder an asset set via `ASSETS_MOVE (260)` (`y60.java:35`).
+    pub async fn move_asset(
+        &self,
+        asset_type: impl Into<String>,
+        id: i64,
+        prev_id: Option<i64>,
+        position: Option<i32>,
+    ) -> Result<AssetsModifyResponse, ClientError> {
+        if id == 0 {
+            return Err(ClientError::InvalidArgument("id must be non-zero".into()));
+        }
+        if prev_id.unwrap_or(0) <= 0 && position.unwrap_or(-1) < 0 {
+            return Err(ClientError::InvalidArgument(
+                "prev_id or position must be set".into(),
+            ));
+        }
+        let req = AssetsMoveRequest {
+            asset_type: asset_type.into(),
+            id,
+            prev_id: prev_id.filter(|&p| p > 0),
+            position: if prev_id.unwrap_or(0) > 0 {
+                None
+            } else {
+                position
+            },
+        };
+        self.client.raw_rpc(Opcode::AssetsMove, &req).await
+    }
+
+    /// Replace/reorder an asset list via `ASSETS_LIST_MODIFY (261)` (`w60.java:32`).
+    pub async fn modify_asset_list(
+        &self,
+        asset_type: impl Into<String>,
+        ids: Vec<i64>,
+        update_time: Option<i64>,
+    ) -> Result<AssetsModifyResponse, ClientError> {
+        let req = AssetsListModifyRequest {
+            asset_type: asset_type.into(),
+            ids,
+            update_time,
+        };
+        self.client.raw_rpc(Opcode::AssetsListModify, &req).await
     }
 }
 

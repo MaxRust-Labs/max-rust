@@ -1549,6 +1549,9 @@ async fn handle_session_event(
                 }));
             }
         }
+        SessionEvent::AssetsUpdated(notif) => {
+            drop(rt.shared.updates_tx.send(Update::AssetsUpdated(notif)));
+        }
         SessionEvent::PresenceUpdate(notif) => {
             rt.shared.cache.write().unwrap().apply_presence(&notif);
             let _ = rt.shared.updates_tx.send(Update::Presence(notif));

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.17.0
+
+- **ST01 (`211`/`212`):** Added `StoriesGetStatsRequest`/`Response`, `StoriesGetDetailedStatsRequest`/`Response` (`t1h.java:228`, `t1h.java:277`), `StoriesApi::get_stats`, and `StoriesApi::get_detailed_stats`.
+- **ST02 (`219`):** Added `StoriesHistoryRequest` (defaults `count = 30`, no unconfirmed `owner` field, `t1h.java:175`) and `StoriesApi::history`.
+- **ST03 (`217`):** Added `StoriesEditRequest` (distinguishing omitted `blacklist_ids: None` from `Some(vec![])`, `t1h.java:247`) and `StoriesApi::edit_settings`.
+- **SET01 (`30`/`150`):** Added `AssetsSyncRequest`/`Response` (`i2e.java:230`), `NotifAssetsUpdate` (`yqd.java:37`), `SessionEvent::AssetsUpdated`, `Update::AssetsUpdated`, and `StickersApi::sync`.
+- **SET02 (`29`, `259`–`261`):** Added `AssetsAddRequest`, `AssetsRemoveRequest`, `AssetsMoveRequest`, `AssetsListModifyRequest`, `AssetsModifyResponse` (`i2e.java:170`, `i2e.java:205`, `y60.java:35`, `w60.java:32`), and `StickersApi::{add_asset, remove_assets, move_asset, modify_asset_list}`.
+- **Compatibility & rollback:** SQLite schema stays at v7. Roll back by restoring `release/0.16.0` and lockfile.
+
 ## 0.16.0
 
 - **POLL01 (`305`):** Added `VotersListByAnswerRequest` (`m4g.java:12`), `PollVoter` (`fyf.java`, `inp.java`), `VotersListByAnswerResponse` (`u01.java:877`), and `PollsApi::voters_by_answer` (no participant persistence).
