@@ -54,11 +54,11 @@ Applications · [MaxCLI](https://github.com/MaxRust-Labs/max-cli) · [MaxGram / 
 
 ### Use the SDK
 
-[MaxRust 0.29.0](CHANGELOG.md) covers [geolocation read events and privacy guards (`NOTIF_LOCATION (147)`, `NOTIF_LOCATION_REQUEST (148)`)](docs/roadmap/0.29.0.md). The example pins the SDK revision so it also works before the release tag is published.
+[MaxRust 0.30.0](CHANGELOG.md) covers [explicit geolocation stop (`LOCATION_STOP (124)`), TTL/revocation guards, and coordinate canary checks](docs/roadmap/0.30.0.md). The example pins the SDK revision so it also works before the release tag is published.
 
 ```toml
 [dependencies]
-max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.29.0", rev = "b2079e5" }
+max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.30.0", rev = "8785c65" }
 tokio = { version = "1", features = ["full"] }
 ```
 

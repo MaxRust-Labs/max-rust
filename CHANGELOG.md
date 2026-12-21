@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.30.0
+
+- **GEO-04–GEO-07 (`124`, `125`):** Added `LocationStopRequest { chat_id, message_id }` (`b7b.java:166-171`) in `max-proto` and `MessagesApi::stop_location` in `max-client`. Outgoing request constructor for `LOCATION_SEND (125)` remains unconfirmed in `decompiled/26.45.0` / `26.44.1`, so no speculative send struct was added.
+- Added `rel_300` tests verifying explicit `LOCATION_STOP (124)`, deterministic `Clock`-based TTL expiry and permission revocation (no restart resumption), and coordinate canary redaction in `Debug` (no SQLite/outbox storage).
+- **Compatibility & rollback:** SQLite schema stays at v7. Roll back by restoring `release/0.29.0` (`8785c65`) and lockfile.
+
 ## 0.29.0
 
 - **GEO-01–GEO-03 (`147`, `148`):** Added `LocationPoint` (with WGS84/NaN/accuracy validation via `is_valid()` and redacted `Debug`), `NotifLocation` (`nsd.java:4-30`, `s6b.java:13-53`), and separate `NotifLocationRequest` (`xmh.java:373`) in `max-proto`.
