@@ -1868,6 +1868,14 @@ pub struct Chat {
         skip_serializing_if = "Option::is_none"
     )]
     pub last_message: Option<Message>,
+    /// Last mention message ID in this chat (`ap3.java:238`, `26.44.1 no3.java:236`).
+    /// Defaults to `0` when omitted or null.
+    #[serde(
+        rename = "lastMentionMessageId",
+        default,
+        deserialize_with = "lenient::i64_lenient"
+    )]
+    pub last_mention_message_id: i64,
     #[serde(
         rename = "lastEventTime",
         default,

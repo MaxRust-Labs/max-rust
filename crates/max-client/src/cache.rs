@@ -916,6 +916,9 @@ impl ClientCache {
             if incoming.last_message.is_none() && existing.last_message.is_some() {
                 incoming.last_message = existing.last_message.clone();
             }
+            if incoming.last_mention_message_id == 0 && existing.last_mention_message_id != 0 {
+                incoming.last_mention_message_id = existing.last_mention_message_id;
+            }
             if incoming.participants_count == 0 && existing.participants_count > 0 {
                 incoming.participants_count = existing.participants_count;
             }

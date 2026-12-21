@@ -16,12 +16,12 @@ pub use auth::{
 pub use error::{ApiErrorKind, TamError};
 pub use messaging::{
     ChatHistoryRequest, ChatHistoryResponse, ChatMarkRequest, ChatMarkResponse, ContactInfoRequest,
-    ContactInfoResponse, LinkInfoRequest, LinkInfoResponse, LoginResponse, MsgDeleteRequest,
-    MsgDeleteResponse, MsgEditRequest, MsgEditResponse, MsgGetRequest, MsgGetResponse,
-    MsgSendCallbackRequest, MsgSendCallbackResponse, MsgSendRequest, MsgSendResponse,
-    MsgTypingRequest, NotifAttach, NotifCallbackAnswer, NotifChat, NotifMark, NotifMessage,
-    NotifMessageAck, NotifMsgDelayed, NotifMsgDelete, NotifMsgDeleteRange, NotifTyping,
-    OutgoingMessage, OutgoingMessageLink,
+    ContactInfoResponse, GetLastMentionsResponse, LinkInfoRequest, LinkInfoResponse, LoginResponse,
+    MsgDeleteRequest, MsgDeleteResponse, MsgEditRequest, MsgEditResponse, MsgGetRequest,
+    MsgGetResponse, MsgSendCallbackRequest, MsgSendCallbackResponse, MsgSendRequest,
+    MsgSendResponse, MsgTypingRequest, NotifAttach, NotifCallbackAnswer, NotifChat, NotifMark,
+    NotifMessage, NotifMessageAck, NotifMsgDelayed, NotifMsgDelete, NotifMsgDeleteRange,
+    NotifTyping, OutgoingMessage, OutgoingMessageLink,
 };
 pub use session::{
     DevicePreset, PingRequest, SessionInitRequest, SessionInitResponse, UserAgent,
