@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.20.0 (Draft)
+
+- **STORE01 (`BM-10` harness):** Added standalone `benchmarks/harness/src/bin/bm10_cold_open.rs` (`required-features = ["sqlite"]`) comparing legacy SQLite v1→v7 migration opens vs current v7 opens on alternating fresh copies of 1,000 synthetic messages (raw samples, p50/p95, ID reconciliation, outbox, deleted ranges `140`, pinned states `243`), plus interrupted-migration recovery and two-account DB isolation checks.
+- **LOAD02 (`BM-12` 72h profile):** Reuses `benchmarks/harness/src/bin/soak_runner.rs --profile 72h`; the continuous 72-hour run remains an open manual release gate.
+- **SDK02 (Compatibility & rollback):** Verified `max-client` feature-mode compilation (`--no-default-features`, default `json-store`, `--no-default-features --features sqlite`). Consumer repos (`max-android`, `max-cli`) remain untouched at their pinned revisions.
+- **Open manual gates:** Continuous 72-hour `LOAD02` soak and full `verify.py --full` / consumer integration matrix are deferred to release time.
+- **Compatibility & rollback:** SQLite schema stays at v7. Roll back by restoring `release/0.19.0` and lockfile.
+
 ## 0.19.0 (Draft)
 
 - **CALL04 (`163`/`79`/`165`):** Added `CallHistorySyncRequest`/`Response` (`i2e.java:215`) and `CallsApi::sync_history` keeping the `callHistorySync` cursor isolated from `VIDEO_CHAT_HISTORY (79)` and persisting it to `sync_markers`.
