@@ -938,6 +938,68 @@ impl ClientCache {
         self.chats.insert(chat_id, incoming);
     }
 
+    /// Merge a brief `Chat` representation (such as from `commonChats` / opcode `198`)
+    /// without overwriting populated fields of an existing full local `Chat` model.
+    pub fn merge_chat_summary(&mut self, mut incoming: Chat) {
+        incoming.new_messages = incoming.new_messages.max(0);
+        let chat_id = incoming.id;
+        if self.left_chats.contains(&chat_id) {
+            return;
+        }
+        let Some(existing) = self.chats.get_mut(&chat_id) else {
+            self.upsert_chat(incoming);
+            return;
+        };
+        if existing.chat_type.is_empty() && !incoming.chat_type.is_empty() {
+            existing.chat_type = incoming.chat_type;
+        }
+        if existing.status.is_none() {
+            existing.status = incoming.status;
+        }
+        if existing.owner.is_none() {
+            existing.owner = incoming.owner;
+        }
+        if existing.title.is_none() {
+            existing.title = incoming.title;
+        }
+        if existing.participants.is_empty() && !incoming.participants.is_empty() {
+            existing.participants = incoming.participants;
+        }
+        if existing.participants_count == 0 && incoming.participants_count > 0 {
+            existing.participants_count = incoming.participants_count;
+        }
+        if existing.last_mention_message_id == 0 && incoming.last_mention_message_id != 0 {
+            existing.last_mention_message_id = incoming.last_mention_message_id;
+        }
+        if existing.last_event_time == 0 && incoming.last_event_time != 0 {
+            existing.last_event_time = incoming.last_event_time;
+        }
+        if existing.modified == 0 && incoming.modified != 0 {
+            existing.modified = incoming.modified;
+        }
+        if existing.prev_message_id.is_none() {
+            existing.prev_message_id = incoming.prev_message_id;
+        }
+        if existing.cid.is_none() {
+            existing.cid = incoming.cid;
+        }
+        if existing.description.is_none() {
+            existing.description = incoming.description;
+        }
+        if existing.base_icon_url.is_none() {
+            existing.base_icon_url = incoming.base_icon_url;
+        }
+        if existing.base_raw_icon_url.is_none() {
+            existing.base_raw_icon_url = incoming.base_raw_icon_url;
+        }
+        if existing.icon.is_none() {
+            existing.icon = incoming.icon;
+        }
+        if existing.options.is_empty() && !incoming.options.is_empty() {
+            existing.options = incoming.options;
+        }
+    }
+
     pub(crate) fn mark_chat_left(&mut self, chat_id: i64) {
         self.left_chats.insert(chat_id);
         self.chats.remove(&chat_id);

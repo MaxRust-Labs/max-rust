@@ -11,7 +11,7 @@ pub mod update;
 
 pub use api::auth::{AuthApi, AuthOutcome};
 pub use api::calls::{CallMediaEngine, CallsApi};
-pub use api::chats::{ChatsApi, SearchLimits};
+pub use api::chats::{ChatsApi, CommonChatsResult, SearchLimits};
 pub use api::contacts::ContactsApi;
 pub use api::folders::FoldersApi;
 pub use api::media::{

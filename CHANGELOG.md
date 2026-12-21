@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.22.0
+
+- **COMMON-01 (`198`):** Verified `CHAT_SEARCH_COMMON_PARTICIPANTS = 198` request (`hr3.java:280-290`, case 20: `userIds`, `count` defaulting to `50`, optional `marker`) and response (`yf4.java:85-204`: `commonChats`, `hasMore`, `marker` with negative values normalized to `None`).
+- **COMMON-02:** Added `CommonParticipantsRequest`, `CommonParticipantsResponse`, and `DEFAULT_COMMON_CHATS_COUNT` in `max-proto` (re-exported from `payload/mod.rs`) with synthetic MessagePack fixtures covering pagination, negative marker normalization, empty maps, nulls, and unknown fields. Added `ClientCache::merge_chat_summary` so brief `commonChats` entries never overwrite populated fields of an existing full local `Chat`.
+- **COMMON-03 / COMMON-04:** Added `ChatsApi::common_chats_page`, `ChatsApi::common_chats_all`, and `CommonChatsResult` (re-exported from `max-client`) with first-seen order preservation, deduplication by `chat.id`, cursor-loop guards (`hasMore = true` with missing/repeating `marker` terminates with `stopped_reason`), and `rel_220` tests covering overlapping pages, access denied, empty input, and two-profile isolation.
+- **Compatibility & rollback:** SQLite schema stays at v7. Roll back by restoring `release/0.21.0` (`9ec7588`) and lockfile.
+
 ## 0.21.0
 
 - **MEN-01 (`127`):** Verified `GET_LAST_MENTIONS = 127` (`cqe.java:165` in `26.45.0`, `vve.java:165` in `26.44.1`) and `lastMentionMessageId` (`ap3.java:238` / `no3.java:236`). Outgoing request constructor for opcode `127` remains unconfirmed, so no speculative RPC request struct was added.
