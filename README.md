@@ -54,11 +54,11 @@ Applications · [MaxCLI](https://github.com/MaxRust-Labs/max-cli) · [MaxGram / 
 
 ### Use the SDK
 
-[MaxRust 0.26.0](CHANGELOG.md) covers [livestream metadata (`CHAT_LIVESTREAM_INFO (62)`)](docs/roadmap/0.26.0.md). The example pins the SDK revision so it also works before the release tag is published.
+[MaxRust 0.27.0](CHANGELOG.md) covers [banners sync and push routing (`BANNERS_GET (302)`, `NOTIF_BANNERS (292)`)](docs/roadmap/0.27.0.md). The example pins the SDK revision so it also works before the release tag is published.
 
 ```toml
 [dependencies]
-max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.26.0", rev = "279554d" }
+max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.27.0", rev = "ddb61c0" }
 tokio = { version = "1", features = ["full"] }
 ```
 

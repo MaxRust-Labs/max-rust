@@ -7,12 +7,12 @@ use max_proto::payload::{
     AuthResponse, Chat, ChatHistoryRequest, ChatHistoryResponse, ChatMarkRequest, ChatMarkResponse,
     Contact, ContactInfoRequest, ContactInfoResponse, LoginRequest, LoginResponse,
     MsgDeleteRequest, MsgDeleteResponse, MsgEditRequest, MsgEditResponse, MsgSendRequest,
-    MsgSendResponse, MsgTypingRequest, NotifAssetsUpdate, NotifAttach, NotifCallHistory,
-    NotifCallStart, NotifCallbackAnswer, NotifChat, NotifContact, NotifFolders, NotifMark,
-    NotifMessage, NotifMsgDelayed, NotifMsgDelete, NotifMsgDeleteRange, NotifMsgReactionsChanged,
-    NotifMsgYouReacted, NotifPresence, NotifProfile, NotifStoriesUpdate, NotifTranscription,
-    NotifTyping, PingRequest, PinnedMessagesStateEnvelope, SessionInitRequest, SessionInitResponse,
-    TamError,
+    MsgSendResponse, MsgTypingRequest, NotifAssetsUpdate, NotifAttach, NotifBanners,
+    NotifCallHistory, NotifCallStart, NotifCallbackAnswer, NotifChat, NotifContact, NotifFolders,
+    NotifMark, NotifMessage, NotifMsgDelayed, NotifMsgDelete, NotifMsgDeleteRange,
+    NotifMsgReactionsChanged, NotifMsgYouReacted, NotifPresence, NotifProfile, NotifStoriesUpdate,
+    NotifTranscription, NotifTyping, PingRequest, PinnedMessagesStateEnvelope, SessionInitRequest,
+    SessionInitResponse, TamError,
 };
 use max_proto::{Opcode, Packet, PacketCmd};
 
@@ -95,6 +95,7 @@ pub enum SessionEvent {
     CallbackAnswer(NotifCallbackAnswer),
     DelayedMessageUpdated(Box<NotifMsgDelayed>),
     TranscriptionUpdated(NotifTranscription),
+    BannersUpdated(NotifBanners),
     RpcResponse {
         seq: u16,
         opcode: Opcode,
@@ -781,6 +782,12 @@ impl MobileSession {
                 Ok(vec![SessionAction::Event(
                     SessionEvent::TranscriptionUpdated(notif),
                 )])
+            }
+            Opcode::NotifBanners => {
+                let notif: NotifBanners = packet.decode_msgpack()?;
+                Ok(vec![SessionAction::Event(SessionEvent::BannersUpdated(
+                    notif,
+                ))])
             }
             Opcode::Reconnect => {
                 self.on_disconnected();
