@@ -10,10 +10,11 @@ use max_proto::payload::{
     MsgDeleteRangeResponse, MsgDeleteRequest, MsgDeleteResponse, MsgDeleteUserRequest,
     MsgEditRequest, MsgEditResponse, MsgGetDetailedReactionsRequest,
     MsgGetDetailedReactionsResponse, MsgGetReactionsRequest, MsgGetReactionsResponse,
-    MsgGetRequest, MsgGetResponse, MsgReactionRequest, MsgReactionResponse, MsgSearchRequest,
-    MsgSearchResponse, MsgSendCallbackRequest, MsgSendCallbackResponse, MsgSendRequest,
-    MsgSendResponse, MsgSharePreviewRequest, MsgSharePreviewResponse, MsgTypingRequest,
-    OutgoingAttach, TranscribeMediaRequest, TranscribeMediaResponse,
+    MsgGetRequest, MsgGetResponse, MsgGetStatRequest, MsgGetStatResponse, MsgReactionRequest,
+    MsgReactionResponse, MsgSearchRequest, MsgSearchResponse, MsgSendCallbackRequest,
+    MsgSendCallbackResponse, MsgSendRequest, MsgSendResponse, MsgSharePreviewRequest,
+    MsgSharePreviewResponse, MsgTypingRequest, OutgoingAttach, TranscribeMediaRequest,
+    TranscribeMediaResponse,
 };
 use max_proto::Opcode;
 
@@ -910,5 +911,24 @@ impl<'a> MessagesApi<'a> {
             message_id,
         };
         self.client.raw_rpc_unit(Opcode::MsgDeleteUser, &req).await
+    }
+
+    /// Fetch message view/forward statistics via `MSG_GET_STAT (74)` (`ys5.java:133-143`).
+    ///
+    /// Distinctly represents zero counters (`Some(MessageStatCounters { views: 0, forwards: 0 })`),
+    /// absent/empty entries (`None` or missing key), and access errors (`Err(...)`).
+    /// Kept separate from `StoryStats`, reactions, and read marks.
+    pub async fn get_stats(
+        &self,
+        chat_id: i64,
+        message_ids: Vec<i64>,
+    ) -> Result<MsgGetStatResponse, ClientError> {
+        if message_ids.is_empty() {
+            return Err(ClientError::InvalidArgument(
+                "message_ids must not be empty".into(),
+            ));
+        }
+        let req = MsgGetStatRequest::new(chat_id, message_ids);
+        self.client.raw_rpc(Opcode::MsgGetStat, &req).await
     }
 }

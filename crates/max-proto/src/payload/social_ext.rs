@@ -1763,3 +1763,204 @@ mod common_chats_tests {
         assert_eq!(nulls.marker, None);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Message Statistics (74)
+// ---------------------------------------------------------------------------
+
+/// Request payload for `MSG_GET_STAT (74)` (`ys5.java:133-143`, case 18).
+///
+/// Kept strictly separate from `StoryStats`, reactions, and read marks.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MsgGetStatRequest {
+    #[serde(rename = "chatId", default, skip_serializing_if = "is_zero_i64")]
+    pub chat_id: i64,
+    #[serde(rename = "messageIds", default, skip_serializing_if = "Vec::is_empty")]
+    pub message_ids: Vec<i64>,
+}
+
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
+impl MsgGetStatRequest {
+    pub fn new(chat_id: i64, message_ids: Vec<i64>) -> Self {
+        Self {
+            chat_id,
+            message_ids,
+        }
+    }
+}
+
+/// View and forward counters for a single message (`wgc.java:6-35`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MessageStatCounters {
+    #[serde(default, deserialize_with = "lenient::null_default")]
+    pub views: i32,
+    #[serde(default, deserialize_with = "lenient::null_default")]
+    pub forwards: i32,
+}
+
+fn deserialize_msg_stats_map<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<i64, Option<MessageStatCounters>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = rmpv::Value::deserialize(deserializer)?;
+    let mut out = BTreeMap::new();
+    let Some(entries) = val.as_map() else {
+        return Ok(out);
+    };
+    for (k, v) in entries {
+        let key = k
+            .as_i64()
+            .or_else(|| k.as_u64().and_then(|u| i64::try_from(u).ok()))
+            .or_else(|| k.as_str().and_then(|s| s.parse::<i64>().ok()));
+        let Some(msg_id) = key else {
+            continue;
+        };
+        let counters = match v {
+            rmpv::Value::Nil => None,
+            rmpv::Value::Map(fields) if fields.is_empty() => None,
+            rmpv::Value::Map(fields) => {
+                let mut views = 0i32;
+                let mut forwards = 0i32;
+                for (fk, fv) in fields {
+                    match fk.as_str() {
+                        Some("views") => {
+                            if let Some(n) = fv.as_i64().and_then(|x| i32::try_from(x).ok()) {
+                                views = n;
+                            }
+                        }
+                        Some("forwards") => {
+                            if let Some(n) = fv.as_i64().and_then(|x| i32::try_from(x).ok()) {
+                                forwards = n;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Some(MessageStatCounters { views, forwards })
+            }
+            _ => None,
+        };
+        out.insert(msg_id, counters);
+    }
+    Ok(out)
+}
+
+/// Response payload for `MSG_GET_STAT (74)` (`v7d.java:19-30`, `wgc.java:15-34`).
+///
+/// Empty objects `{}` and explicit `null` values decode as `None`, distinct from
+/// explicit zero counters `Some(MessageStatCounters { views: 0, forwards: 0 })`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MsgGetStatResponse {
+    #[serde(default, deserialize_with = "deserialize_msg_stats_map")]
+    pub stats: BTreeMap<i64, Option<MessageStatCounters>>,
+}
+
+#[cfg(test)]
+mod msg_stat_tests {
+    use super::*;
+
+    #[test]
+    fn msg_get_stat_request_omits_zero_chat_and_empty_ids() {
+        let req = MsgGetStatRequest::new(0, vec![]);
+        let bytes = rmp_serde::to_vec_named(&req).unwrap();
+        let val = rmpv::decode::read_value(&mut bytes.as_slice()).unwrap();
+        assert!(val.as_map().unwrap().is_empty());
+
+        let req = MsgGetStatRequest::new(55, vec![101, 102]);
+        let bytes = rmp_serde::to_vec_named(&req).unwrap();
+        let val = rmpv::decode::read_value(&mut bytes.as_slice()).unwrap();
+        let map = val.as_map().unwrap();
+        assert!(map
+            .iter()
+            .any(|(k, v)| k.as_str() == Some("chatId") && v.as_i64() == Some(55)));
+        assert!(map.iter().any(|(k, _)| k.as_str() == Some("messageIds")));
+    }
+
+    #[test]
+    fn msg_get_stat_response_distinguishes_zero_empty_null_partial_and_unknown() {
+        let fixture = rmpv::Value::Map(vec![
+            (
+                rmpv::Value::String("stats".into()),
+                rmpv::Value::Map(vec![
+                    // Explicit zeros
+                    (
+                        rmpv::Value::Integer(1.into()),
+                        rmpv::Value::Map(vec![
+                            (
+                                rmpv::Value::String("views".into()),
+                                rmpv::Value::Integer(0.into()),
+                            ),
+                            (
+                                rmpv::Value::String("forwards".into()),
+                                rmpv::Value::Integer(0.into()),
+                            ),
+                        ]),
+                    ),
+                    // Empty map -> None (matches wgc.java:17-19)
+                    (rmpv::Value::Integer(2.into()), rmpv::Value::Map(vec![])),
+                    // Partial + unknown field
+                    (
+                        rmpv::Value::Integer(3.into()),
+                        rmpv::Value::Map(vec![
+                            (
+                                rmpv::Value::String("views".into()),
+                                rmpv::Value::Integer(42.into()),
+                            ),
+                            (
+                                rmpv::Value::String("extraMetric".into()),
+                                rmpv::Value::Integer(999.into()),
+                            ),
+                        ]),
+                    ),
+                    // Explicit null
+                    (rmpv::Value::Integer(4.into()), rmpv::Value::Nil),
+                    // Stringified key (JSON / lenient compatibility)
+                    (
+                        rmpv::Value::String("5".into()),
+                        rmpv::Value::Map(vec![(
+                            rmpv::Value::String("forwards".into()),
+                            rmpv::Value::Integer(7.into()),
+                        )]),
+                    ),
+                ]),
+            ),
+            (
+                rmpv::Value::String("unknownTop".into()),
+                rmpv::Value::Boolean(true),
+            ),
+        ]);
+        let decoded: MsgGetStatResponse = rmpv::ext::from_value(fixture).unwrap();
+        assert_eq!(
+            decoded.stats.get(&1),
+            Some(&Some(MessageStatCounters {
+                views: 0,
+                forwards: 0
+            }))
+        );
+        assert_eq!(decoded.stats.get(&2), Some(&None));
+        assert_eq!(
+            decoded.stats.get(&3),
+            Some(&Some(MessageStatCounters {
+                views: 42,
+                forwards: 0
+            }))
+        );
+        assert_eq!(decoded.stats.get(&4), Some(&None));
+        assert_eq!(
+            decoded.stats.get(&5),
+            Some(&Some(MessageStatCounters {
+                views: 0,
+                forwards: 7
+            }))
+        );
+        assert_eq!(decoded.stats.get(&6), None);
+
+        let missing: MsgGetStatResponse = rmpv::ext::from_value(rmpv::Value::Map(vec![])).unwrap();
+        assert!(missing.stats.is_empty());
+    }
+}

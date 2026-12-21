@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.23.0
+
+- **STAT-01 (`74`):** Verified `MSG_GET_STAT = 74` request (`ys5.java:133-143`, case 18: optional `chatId` when non-zero, optional `messageIds` when non-empty) and response (`v7d.java:19-30`, `wgc.java:15-34`).
+- **STAT-02 / STAT-03:** Added `MsgGetStatRequest`, `MessageStatCounters { views, forwards }`, and `MsgGetStatResponse { stats: BTreeMap<i64, Option<MessageStatCounters>> }` in `max-proto` (re-exported from `payload/mod.rs`). Distinguishes explicit zero counters, empty `{}`/`null` entries (`None`), missing keys, partial fields, stringified/integer keys, and unknown fields. Kept strictly separate from `StoryStats`, reactions, and read marks.
+- **STAT-04 / STAT-05:** Added `MessagesApi::get_stats` and `rel_230` mock-client tests covering empty input rejection, out-of-order concurrent replies, same `message_id` across chats, zero vs absent vs empty, and access denied errors.
+- **Compatibility & rollback:** SQLite schema stays at v7. Roll back by restoring `release/0.22.0` (`8dc2c16`) and lockfile.
+
 ## 0.22.0
 
 - **COMMON-01 (`198`):** Verified `CHAT_SEARCH_COMMON_PARTICIPANTS = 198` request (`hr3.java:280-290`, case 20: `userIds`, `count` defaulting to `50`, optional `marker`) and response (`yf4.java:85-204`: `commonChats`, `hasMore`, `marker` with negative values normalized to `None`).
