@@ -1,16 +1,18 @@
 use max_proto::payload::{
-    ChatCheckLinkRequest, ChatCheckLinkType, ChatClearRequest, ChatDeleteRequest, ChatIdRef,
-    ChatInfoRequest, ChatInfoResponse, ChatJoinRequest, ChatJoinResponse, ChatLeaveRequest,
-    ChatLinkCreateRequest, ChatLinkCreateResponse, ChatLinkDeleteRequest, ChatLinksListRequest,
-    ChatLinksListResponse, ChatMediaRequest, ChatMediaResponse, ChatMembersRequest,
-    ChatMembersResponse, ChatMembersUpdateRequest, ChatMembersUpdateResponse,
-    ChatPinSetVisibilityRequest, ChatReactionsSettingsSetRequest, ChatReactionsSettingsSetResponse,
-    ChatSearchRequest, ChatSearchResponse, ChatSubscribeRequest, ChatUpdateRequest,
-    ChatUpdateResponse, ChatsListRequest, ChatsListResponse, GetCommentsUpdatesRequest,
-    GetCommentsUpdatesResponse, GetPinnedMessageStatesRequest, GetPinnedMessageStatesResponse,
-    LinkInfoRequest, LinkInfoResponse, PinnedAction, PinnedMessageUpdateV2Request,
-    PinnedMessagesGetRequest, PinnedMessagesGetResponse, PinnedMessagesStateEnvelope,
-    PublicSearchRequest, PublicSearchResponse,
+    BotInfoRequest, BotInfoResponse, ChatBotCommandsRequest, ChatBotCommandsResponse,
+    ChatCheckLinkRequest, ChatCheckLinkType, ChatClearRequest, ChatDeleteRequest, ChatHideRequest,
+    ChatIdRef, ChatInfoRequest, ChatInfoResponse, ChatJoinRequest, ChatJoinResponse,
+    ChatLeaveRequest, ChatLinkCreateRequest, ChatLinkCreateResponse, ChatLinkDeleteRequest,
+    ChatLinksListRequest, ChatLinksListResponse, ChatMediaRequest, ChatMediaResponse,
+    ChatMembersRequest, ChatMembersResponse, ChatMembersUpdateRequest, ChatMembersUpdateResponse,
+    ChatPersonalConfigRequest, ChatPinSetVisibilityRequest, ChatReactionsSettingsSetRequest,
+    ChatReactionsSettingsSetResponse, ChatSearchRequest, ChatSearchResponse, ChatSubscribeRequest,
+    ChatSuggestRequest, ChatSuggestResponse, ChatUpdateRequest, ChatUpdateResponse,
+    ChatsListRequest, ChatsListResponse, GetCommentsUpdatesRequest, GetCommentsUpdatesResponse,
+    GetPinnedMessageStatesRequest, GetPinnedMessageStatesResponse, LinkInfoRequest,
+    LinkInfoResponse, PinnedAction, PinnedMessageUpdateV2Request, PinnedMessagesGetRequest,
+    PinnedMessagesGetResponse, PinnedMessagesStateEnvelope, PublicSearchRequest,
+    PublicSearchResponse,
 };
 use max_proto::Opcode;
 
@@ -548,6 +550,55 @@ impl<'a> ChatsApi<'a> {
         self.client
             .raw_rpc_unit(Opcode::ChatPinSetVisibility, &req)
             .await
+    }
+
+    /// Update per-chat personal config via `CHAT_PERSONAL_CONFIG (61)` (`g74.java:55`).
+    pub async fn set_personal_config(
+        &self,
+        chat_id: i64,
+        hide_non_contact_bar: bool,
+    ) -> Result<(), ClientError> {
+        let req = ChatPersonalConfigRequest {
+            chat_id,
+            hide_non_contact_bar,
+        };
+        self.client
+            .raw_rpc_unit(Opcode::ChatPersonalConfig, &req)
+            .await
+    }
+
+    /// Hide a chat via `CHAT_HIDE (196)` (`ru3.java:102`) without deleting message history.
+    pub async fn hide(&self, chat_id: i64) -> Result<(), ClientError> {
+        let req = ChatHideRequest { chat_id };
+        self.client.raw_rpc_unit(Opcode::ChatHide, &req).await
+    }
+
+    /// Fetch recommended chats via `CHAT_SUGGEST (300)` (`hr3.java:319`).
+    pub async fn suggest(
+        &self,
+        chat_id: Option<i64>,
+        folder_id: Option<String>,
+        user_chat_ids: Vec<i64>,
+    ) -> Result<ChatSuggestResponse, ClientError> {
+        let req = ChatSuggestRequest {
+            chat_id,
+            folder_id: folder_id.filter(|f| !f.is_empty()),
+            user_chat_ids,
+        };
+        self.client.raw_rpc(Opcode::ChatSuggest, &req).await
+    }
+
+    /// Read bot command menu via `CHAT_BOT_COMMANDS (144)` (`o1k.java:464`).
+    /// Never triggers any button callback.
+    pub async fn bot_commands(&self, chat_id: i64) -> Result<ChatBotCommandsResponse, ClientError> {
+        let req = ChatBotCommandsRequest { chat_id };
+        self.client.raw_rpc(Opcode::ChatBotCommands, &req).await
+    }
+
+    /// Fetch bot metadata via `BOT_INFO (145)` (`lc1.java:66`).
+    pub async fn bot_info(&self, bot_id: i64) -> Result<BotInfoResponse, ClientError> {
+        let req = BotInfoRequest { bot_id };
+        self.client.raw_rpc(Opcode::BotInfo, &req).await
     }
 
     /// Update chat reaction settings via `CHAT_REACTIONS_SETTINGS_SET (257)` (`dg4.java:169`).

@@ -1552,6 +1552,19 @@ async fn handle_session_event(
         SessionEvent::AssetsUpdated(notif) => {
             drop(rt.shared.updates_tx.send(Update::AssetsUpdated(notif)));
         }
+        SessionEvent::ContactUpdated(notif) => {
+            if let Some(contact) = &notif.contact {
+                rt.shared
+                    .cache
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .apply_contacts(vec![contact.clone()]);
+            }
+            drop(rt.shared.updates_tx.send(Update::ContactUpdated(notif)));
+        }
+        SessionEvent::ContactSortUpdated => {
+            drop(rt.shared.updates_tx.send(Update::ContactSortUpdated));
+        }
         SessionEvent::PresenceUpdate(notif) => {
             rt.shared.cache.write().unwrap().apply_presence(&notif);
             let _ = rt.shared.updates_tx.send(Update::Presence(notif));
