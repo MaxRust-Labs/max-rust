@@ -8,11 +8,11 @@ use max_proto::payload::{
     ChatPersonalConfigRequest, ChatPinSetVisibilityRequest, ChatReactionsSettingsSetRequest,
     ChatReactionsSettingsSetResponse, ChatSearchRequest, ChatSearchResponse, ChatSubscribeRequest,
     ChatSuggestRequest, ChatSuggestResponse, ChatUpdateRequest, ChatUpdateResponse,
-    ChatsListRequest, ChatsListResponse, GetCommentsUpdatesRequest, GetCommentsUpdatesResponse,
-    GetPinnedMessageStatesRequest, GetPinnedMessageStatesResponse, LinkInfoRequest,
-    LinkInfoResponse, PinnedAction, PinnedMessageUpdateV2Request, PinnedMessagesGetRequest,
-    PinnedMessagesGetResponse, PinnedMessagesStateEnvelope, PublicSearchRequest,
-    PublicSearchResponse,
+    ChatsListRequest, ChatsListResponse, CommonParticipantsRequest, CommonParticipantsResponse,
+    GetCommentsUpdatesRequest, GetCommentsUpdatesResponse, GetPinnedMessageStatesRequest,
+    GetPinnedMessageStatesResponse, LinkInfoRequest, LinkInfoResponse, PinnedAction,
+    PinnedMessageUpdateV2Request, PinnedMessagesGetRequest, PinnedMessagesGetResponse,
+    PinnedMessagesStateEnvelope, PublicSearchRequest, PublicSearchResponse,
 };
 use max_proto::Opcode;
 
@@ -700,4 +700,122 @@ impl<'a> ChatsApi<'a> {
         }
         Ok(resp)
     }
+
+    /// Fetch a single page of common chats via `CHAT_SEARCH_COMMON_PARTICIPANTS (198)`.
+    ///
+    /// Brief chat entries are merged via `ClientCache::merge_chat_summary` so existing
+    /// full local `Chat` fields are never overwritten.
+    pub async fn common_chats_page(
+        &self,
+        user_ids: Vec<i64>,
+        count: Option<i32>,
+        marker: Option<i64>,
+    ) -> Result<CommonParticipantsResponse, ClientError> {
+        if user_ids.is_empty() {
+            return Err(ClientError::InvalidArgument(
+                "user_ids must not be empty".into(),
+            ));
+        }
+        let req = CommonParticipantsRequest::new(user_ids, count, marker);
+        let resp: CommonParticipantsResponse = self
+            .client
+            .raw_rpc(Opcode::ChatSearchCommonParticipants, &req)
+            .await?;
+        {
+            let mut cache = self
+                .client
+                .shared
+                .cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            for chat in &resp.common_chats {
+                cache.merge_chat_summary(chat.clone());
+            }
+        }
+        Ok(resp)
+    }
+
+    /// Collect pages of common chats via `CHAT_SEARCH_COMMON_PARTICIPANTS (198)`,
+    /// preserving first-seen order, deduplicating by `chat.id`, and stopping with a
+    /// diagnostic if `has_more == true` with a missing or repeating `marker`.
+    pub async fn common_chats_all(
+        &self,
+        user_ids: Vec<i64>,
+        count: Option<i32>,
+        max_pages: usize,
+    ) -> Result<CommonChatsResult, ClientError> {
+        if user_ids.is_empty() {
+            return Err(ClientError::InvalidArgument(
+                "user_ids must not be empty".into(),
+            ));
+        }
+        let mut chats = Vec::new();
+        let mut seen_chat_ids = std::collections::HashSet::new();
+        let mut seen_markers = std::collections::HashSet::new();
+        let mut marker: Option<i64> = None;
+        let mut pages_fetched = 0usize;
+        let mut has_more = false;
+        let mut stopped_reason = None;
+
+        while pages_fetched < max_pages {
+            let page = self
+                .common_chats_page(user_ids.clone(), count, marker)
+                .await?;
+            pages_fetched += 1;
+            has_more = page.has_more;
+
+            for chat in page.common_chats {
+                if seen_chat_ids.insert(chat.id) {
+                    chats.push(chat);
+                }
+            }
+
+            if !has_more {
+                marker = page.marker;
+                break;
+            }
+
+            match page.marker {
+                None => {
+                    stopped_reason = Some(
+                        "common_chats pagination stopped: hasMore=true with missing marker".into(),
+                    );
+                    marker = None;
+                    break;
+                }
+                Some(next) => {
+                    if marker == Some(next) || !seen_markers.insert(next) {
+                        stopped_reason = Some(format!(
+                            "common_chats pagination stopped: repeating marker {next}"
+                        ));
+                        marker = Some(next);
+                        break;
+                    }
+                    marker = Some(next);
+                }
+            }
+        }
+
+        if has_more && stopped_reason.is_none() && pages_fetched >= max_pages {
+            stopped_reason = Some(format!(
+                "common_chats pagination stopped: reached max_pages ({max_pages})"
+            ));
+        }
+
+        Ok(CommonChatsResult {
+            chats,
+            has_more,
+            next_marker: marker,
+            stopped_reason,
+        })
+    }
+}
+
+/// Aggregated result of paginated `CHAT_SEARCH_COMMON_PARTICIPANTS (198)` traversal.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CommonChatsResult {
+    pub chats: Vec<max_proto::payload::Chat>,
+    pub has_more: bool,
+    pub next_marker: Option<i64>,
+    pub stopped_reason: Option<String>,
 }

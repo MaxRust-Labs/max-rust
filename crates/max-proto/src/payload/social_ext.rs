@@ -1599,3 +1599,167 @@ impl NotifTranscription {
             .and_then(TranscriptionStatus::from_i32)
     }
 }
+
+// ---------------------------------------------------------------------------
+// Common Chats (198)
+// ---------------------------------------------------------------------------
+
+/// Default page size used by Android MAX `hr3.java:283` for `CHAT_SEARCH_COMMON_PARTICIPANTS (198)`.
+pub const DEFAULT_COMMON_CHATS_COUNT: i32 = 50;
+
+/// Request payload for `CHAT_SEARCH_COMMON_PARTICIPANTS (198)` (`hr3.java:280-290`, case 20).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommonParticipantsRequest {
+    #[serde(rename = "userIds")]
+    pub user_ids: Vec<i64>,
+    pub count: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker: Option<i64>,
+}
+
+impl CommonParticipantsRequest {
+    pub fn new(user_ids: Vec<i64>, count: Option<i32>, marker: Option<i64>) -> Self {
+        Self {
+            user_ids,
+            count: count.unwrap_or(DEFAULT_COMMON_CHATS_COUNT).max(1),
+            marker,
+        }
+    }
+}
+
+fn deserialize_non_negative_opt_i64<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = lenient::opt_i64_lenient(deserializer)?;
+    Ok(raw.filter(|&v| v >= 0))
+}
+
+/// Response payload for `CHAT_SEARCH_COMMON_PARTICIPANTS (198)` (`yf4.java:85-204`).
+///
+/// Negative `marker` values are normalized to `None` to match Android `yf4.java:170-175`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct CommonParticipantsResponse {
+    #[serde(
+        rename = "commonChats",
+        default,
+        deserialize_with = "lenient::vec_skip_invalid"
+    )]
+    pub common_chats: Vec<Chat>,
+    #[serde(
+        rename = "hasMore",
+        default,
+        deserialize_with = "lenient::null_default"
+    )]
+    pub has_more: bool,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_non_negative_opt_i64",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub marker: Option<i64>,
+}
+
+#[cfg(test)]
+mod common_chats_tests {
+    use super::*;
+
+    #[test]
+    fn common_participants_request_encodes_expected_wire_keys() {
+        let req = CommonParticipantsRequest::new(vec![101, 202], None, None);
+        let bytes = rmp_serde::to_vec_named(&req).unwrap();
+        let val = rmpv::decode::read_value(&mut bytes.as_slice()).unwrap();
+        let map = val.as_map().unwrap();
+        assert!(map.iter().any(|(k, _)| k.as_str() == Some("userIds")));
+        assert!(map
+            .iter()
+            .any(|(k, v)| k.as_str() == Some("count") && v.as_i64() == Some(50)));
+        assert!(!map.iter().any(|(k, _)| k.as_str() == Some("marker")));
+
+        let paged = CommonParticipantsRequest::new(vec![101], Some(20), Some(999));
+        let bytes = rmp_serde::to_vec_named(&paged).unwrap();
+        let val = rmpv::decode::read_value(&mut bytes.as_slice()).unwrap();
+        let map = val.as_map().unwrap();
+        assert!(map
+            .iter()
+            .any(|(k, v)| k.as_str() == Some("count") && v.as_i64() == Some(20)));
+        assert!(map
+            .iter()
+            .any(|(k, v)| k.as_str() == Some("marker") && v.as_i64() == Some(999)));
+    }
+
+    #[test]
+    fn common_participants_response_decodes_pages_and_normalizes_negative_marker() {
+        let fixture = rmpv::Value::Map(vec![
+            (
+                rmpv::Value::String("commonChats".into()),
+                rmpv::Value::Array(vec![rmpv::Value::Map(vec![
+                    (
+                        rmpv::Value::String("id".into()),
+                        rmpv::Value::Integer(10.into()),
+                    ),
+                    (
+                        rmpv::Value::String("title".into()),
+                        rmpv::Value::String("Team".into()),
+                    ),
+                ])]),
+            ),
+            (
+                rmpv::Value::String("hasMore".into()),
+                rmpv::Value::Boolean(true),
+            ),
+            (
+                rmpv::Value::String("marker".into()),
+                rmpv::Value::Integer(555.into()),
+            ),
+            (
+                rmpv::Value::String("unknownField".into()),
+                rmpv::Value::String("ignored".into()),
+            ),
+        ]);
+        let decoded: CommonParticipantsResponse = rmpv::ext::from_value(fixture).unwrap();
+        assert_eq!(decoded.common_chats.len(), 1);
+        assert_eq!(decoded.common_chats[0].id, 10);
+        assert_eq!(decoded.common_chats[0].title.as_deref(), Some("Team"));
+        assert!(decoded.has_more);
+        assert_eq!(decoded.marker, Some(555));
+
+        let neg_marker = rmpv::Value::Map(vec![
+            (
+                rmpv::Value::String("commonChats".into()),
+                rmpv::Value::Array(vec![]),
+            ),
+            (
+                rmpv::Value::String("hasMore".into()),
+                rmpv::Value::Boolean(false),
+            ),
+            (
+                rmpv::Value::String("marker".into()),
+                rmpv::Value::Integer((-1).into()),
+            ),
+        ]);
+        let decoded_neg: CommonParticipantsResponse = rmpv::ext::from_value(neg_marker).unwrap();
+        assert!(decoded_neg.common_chats.is_empty());
+        assert!(!decoded_neg.has_more);
+        assert_eq!(decoded_neg.marker, None);
+    }
+
+    #[test]
+    fn common_participants_response_handles_empty_map_and_null_fields() {
+        let empty: CommonParticipantsResponse =
+            rmpv::ext::from_value(rmpv::Value::Map(vec![])).unwrap();
+        assert!(empty.common_chats.is_empty());
+        assert!(!empty.has_more);
+        assert_eq!(empty.marker, None);
+
+        let nulls: CommonParticipantsResponse = rmpv::ext::from_value(rmpv::Value::Map(vec![
+            (rmpv::Value::String("commonChats".into()), rmpv::Value::Nil),
+            (rmpv::Value::String("hasMore".into()), rmpv::Value::Nil),
+            (rmpv::Value::String("marker".into()), rmpv::Value::Nil),
+        ]))
+        .unwrap();
+        assert!(nulls.common_chats.is_empty());
+        assert!(!nulls.has_more);
+        assert_eq!(nulls.marker, None);
+    }
+}

@@ -54,11 +54,11 @@ Applications · [MaxCLI](https://github.com/MaxRust-Labs/max-cli) · [MaxGram / 
 
 ### Use the SDK
 
-[MaxRust 0.21.0](CHANGELOG.md) covers [mentions model and `GET_LAST_MENTIONS (127)` response decoder](docs/roadmap/0.21.0.md). The example pins the SDK revision so it also works before the release tag is published.
+[MaxRust 0.22.0](CHANGELOG.md) covers [common chats pagination (`CHAT_SEARCH_COMMON_PARTICIPANTS (198)`) and non-destructive `Chat` summary merging](docs/roadmap/0.22.0.md). The example pins the SDK revision so it also works before the release tag is published.
 
 ```toml
 [dependencies]
-max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.21.0", rev = "64aecfd1a13f591779c077d2d24e6d6287bd7b25" }
+max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.22.0", rev = "9ec7588a5d89be3038148cfef759cf26e97d42c3" }
 tokio = { version = "1", features = ["full"] }
 ```
 

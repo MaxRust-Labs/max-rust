@@ -64,9 +64,10 @@ pub use social_ext::{
     AssetsSyncRequest, AssetsSyncResponse, CallHistoryClearRequest, CallHistoryEntry,
     CallHistorySyncRequest, CallHistorySyncResponse, ChatLink, ChatLinkCreateRequest,
     ChatLinkCreateResponse, ChatLinkDeleteRequest, ChatLinksListRequest, ChatLinksListResponse,
-    FoldersDeleteRequest, FoldersReorderRequest, FoldersUpdateRequest, FoldersUpdateResponse,
-    LottieAsset, NotifAssetsUpdate, NotifCallHistory, NotifCallStart, NotifStoriesUpdate,
-    NotifTranscription, OwnerStoriesRequest, OwnerStoryRequest, PeerStories, StickerCreateRequest,
+    CommonParticipantsRequest, CommonParticipantsResponse, FoldersDeleteRequest,
+    FoldersReorderRequest, FoldersUpdateRequest, FoldersUpdateResponse, LottieAsset,
+    NotifAssetsUpdate, NotifCallHistory, NotifCallStart, NotifStoriesUpdate, NotifTranscription,
+    OwnerStoriesRequest, OwnerStoryRequest, PeerStories, StickerCreateRequest,
     StickerCreateResponse, StickerInfo, StickerSet, StickerSuggestRequest, StickerSuggestResponse,
     StickerUploadInfo, StickerUploadRequest, StickerUploadResponse, StoriesBatchRequest,
     StoriesBatchResponse, StoriesByOwnersRequest, StoriesByOwnersResponse, StoriesDeleteRequest,
@@ -81,7 +82,7 @@ pub use social_ext::{
     VideoChatHistoryRequest, VideoChatHistoryResponse, VideoChatJoinRequest, VideoChatMember,
     VideoChatMembersRequest, VideoChatMembersResponse, VideoChatStartActiveRequest,
     VideoChatStartRequest, VideoChatStartResponse, VideoUploadInfo, VideoUploadRequest,
-    VideoUploadResponse,
+    VideoUploadResponse, DEFAULT_COMMON_CHATS_COUNT,
 };
 pub use types::{
     Chat, ChatMember, Contact, ContactName, DelayedAttributes, Folder, FolderFilter, FolderOption,

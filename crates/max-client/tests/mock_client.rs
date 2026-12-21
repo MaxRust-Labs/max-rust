@@ -3630,3 +3630,6 @@ mod rel_190;
 
 #[path = "mock_client/rel_210.rs"]
 mod rel_210;
+
+#[path = "mock_client/rel_220.rs"]
+mod rel_220;
