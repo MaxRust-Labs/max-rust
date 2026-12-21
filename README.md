@@ -54,11 +54,11 @@ Applications · [MaxCLI](https://github.com/MaxRust-Labs/max-cli) · [MaxGram / 
 
 ### Use the SDK
 
-[MaxRust 0.25.0](CHANGELOG.md) covers [organization cards and chat links (`ORG_INFO (256)`, `ENTITY_ORG_INFO (308)`)](docs/roadmap/0.25.0.md). The example pins the SDK revision so it also works before the release tag is published.
+[MaxRust 0.26.0](CHANGELOG.md) covers [livestream metadata (`CHAT_LIVESTREAM_INFO (62)`)](docs/roadmap/0.26.0.md). The example pins the SDK revision so it also works before the release tag is published.
 
 ```toml
 [dependencies]
-max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.25.0", rev = "803df05" }
+max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.26.0", rev = "279554d" }
 tokio = { version = "1", features = ["full"] }
 ```
 
