@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.27.0
+
+- **BAN-01–BAN-03 (`302`, `292`):** Added `BannersGetRequest`, `BannerItem` (preserving unknown types via `extra`), `BannersGetResponse` with `is_due(now_ms)`, and `NotifBanners` in `max-proto` (`q9b.java:29`, `s01.java:8`, `crd.java:6-15`, `xmh.java:415`).
+- Wired `Opcode::NotifBanners` → `SessionEvent::BannersUpdated` (`max-core`) → `Update::BannersUpdated` (`max-client`). No automatic link opening or impression ack is performed.
+- Added `rel_270` tests covering `NOTIF_BANNERS` routing, unknown banner types, cursor progression via `BANNERS_GET (302)`, and deterministic `Clock` show-time evaluation.
+- **Compatibility & rollback:** SQLite schema stays at v7. Roll back by restoring `release/0.26.0` (`ddb61c0`) and lockfile.
+
 ## 0.26.0
 
 - **LIVE-01–LIVE-04 (`62`):** Added `LIVESTREAM_INFO_BATCH_SIZE = 40`, `ChatLivestreamInfoRequest`, `LiveStreamInfo`, and `ChatLivestreamInfoResponse` with `merge_monotonic` in `max-proto` (`py3.java:19,33-43`, `n2b.java:4-18`, `fk6.java:1016,1042`). Added `ChatsApi::livestream_info` with dedup, empty-input short-circuit, chunking at `40`, and `rel_260` tests.

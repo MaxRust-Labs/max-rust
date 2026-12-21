@@ -1,11 +1,11 @@
 use std::time::Duration;
 
 use max_proto::payload::{
-    Chat, LoginResponse, NotifAssetsUpdate, NotifAttach, NotifCallHistory, NotifCallStart,
-    NotifCallbackAnswer, NotifContact, NotifFolders, NotifMark, NotifMessage, NotifMsgDelayed,
-    NotifMsgDelete, NotifMsgDeleteRange, NotifMsgReactionsChanged, NotifMsgYouReacted,
-    NotifPresence, NotifProfile, NotifStoriesUpdate, NotifTranscription, NotifTyping,
-    PinnedMessagesState, TamError,
+    Chat, LoginResponse, NotifAssetsUpdate, NotifAttach, NotifBanners, NotifCallHistory,
+    NotifCallStart, NotifCallbackAnswer, NotifContact, NotifFolders, NotifMark, NotifMessage,
+    NotifMsgDelayed, NotifMsgDelete, NotifMsgDeleteRange, NotifMsgReactionsChanged,
+    NotifMsgYouReacted, NotifPresence, NotifProfile, NotifStoriesUpdate, NotifTranscription,
+    NotifTyping, PinnedMessagesState, TamError,
 };
 use max_proto::Opcode;
 use serde::Serialize;
@@ -54,6 +54,7 @@ pub enum Update {
     CallbackAnswer(NotifCallbackAnswer),
     DelayedMessageUpdated(Box<NotifMsgDelayed>),
     TranscriptionUpdated(NotifTranscription),
+    BannersUpdated(NotifBanners),
     OutboxConfirmed {
         chat_id: i64,
         cid: i64,

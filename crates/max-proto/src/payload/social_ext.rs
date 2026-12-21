@@ -2293,3 +2293,121 @@ mod livestream_tests {
         assert_eq!(map.get(&10).unwrap().update_time, 200);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Banners (302, 292)
+// ---------------------------------------------------------------------------
+
+/// Request payload for `BANNERS_GET (302)` (`q9b.java:29`, `s01.java:8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BannersGetRequest {
+    #[serde(
+        rename = "bannersSync",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub banners_sync: Option<i64>,
+}
+
+/// Tolerant banner item preserving unknown future fields (`BAN-02`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct BannerItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub banner_type: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, rmpv::Value>,
+}
+
+/// Response payload for `BANNERS_GET (302)` (`crd.java:6-15`).
+///
+/// The SDK never opens banner links or acknowledges impressions automatically (`BAN-03`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct BannersGetResponse {
+    #[serde(
+        rename = "showTime",
+        default,
+        deserialize_with = "lenient::i64_lenient"
+    )]
+    pub show_time: i64,
+    #[serde(default, deserialize_with = "lenient::vec_skip_invalid")]
+    pub banners: Vec<BannerItem>,
+    #[serde(
+        rename = "updateTime",
+        default,
+        deserialize_with = "lenient::i64_lenient"
+    )]
+    pub update_time: i64,
+}
+
+impl BannersGetResponse {
+    /// Returns true if `now_ms` has reached or passed `show_time` (`BAN-03`).
+    pub fn is_due(&self, now_ms: i64) -> bool {
+        self.show_time <= now_ms
+    }
+}
+
+/// Server push payload for `NOTIF_BANNERS (292)` (`xmh.java:415`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct NotifBanners {
+    #[serde(
+        rename = "showTime",
+        default,
+        deserialize_with = "lenient::i64_lenient"
+    )]
+    pub show_time: i64,
+    #[serde(default, deserialize_with = "lenient::vec_skip_invalid")]
+    pub banners: Vec<BannerItem>,
+    #[serde(
+        rename = "updateTime",
+        default,
+        deserialize_with = "lenient::i64_lenient"
+    )]
+    pub update_time: i64,
+}
+
+#[cfg(test)]
+mod banner_tests {
+    use super::*;
+
+    #[test]
+    fn banners_decode_unknown_types_and_check_show_time() {
+        let raw = rmpv::Value::Map(vec![
+            (
+                rmpv::Value::String("showTime".into()),
+                rmpv::Value::Integer(5_000.into()),
+            ),
+            (
+                rmpv::Value::String("updateTime".into()),
+                rmpv::Value::Integer(4_000.into()),
+            ),
+            (
+                rmpv::Value::String("banners".into()),
+                rmpv::Value::Array(vec![rmpv::Value::Map(vec![
+                    (
+                        rmpv::Value::String("id".into()),
+                        rmpv::Value::String("b1".into()),
+                    ),
+                    (
+                        rmpv::Value::String("type".into()),
+                        rmpv::Value::String("FUTURE_KIND".into()),
+                    ),
+                    (
+                        rmpv::Value::String("payload".into()),
+                        rmpv::Value::Boolean(true),
+                    ),
+                ])]),
+            ),
+        ]);
+        let decoded: BannersGetResponse = rmpv::ext::from_value(raw).unwrap();
+        assert_eq!(decoded.banners.len(), 1);
+        assert_eq!(
+            decoded.banners[0].banner_type.as_deref(),
+            Some("FUTURE_KIND")
+        );
+        assert!(decoded.banners[0].extra.contains_key("payload"));
+        assert!(!decoded.is_due(4_999));
+        assert!(decoded.is_due(5_000));
+    }
+}

@@ -39,11 +39,11 @@
 
 ### Подключение SDK
 
-В [MaxRust 0.26.0](../CHANGELOG.md) реализованы [сведения о трансляциях (`CHAT_LIVESTREAM_INFO (62)`)](roadmap/0.26.0.ru.md). В примере для `Cargo.toml` закреплён коммит SDK, доступный до публикации тега.
+В [MaxRust 0.27.0](../CHANGELOG.md) реализованы [синхронизация и события баннеров (`BANNERS_GET (302)`, `NOTIF_BANNERS (292)`)](roadmap/0.27.0.ru.md). В примере для `Cargo.toml` закреплён коммит SDK, доступный до публикации тега.
 
 ```toml
 [dependencies]
-max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.26.0", rev = "279554d" } # по умолчанию включена фича `json-store`
+max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.27.0", rev = "ddb61c0" } # по умолчанию включена фича `json-store`
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -135,12 +135,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | Документ | Что внутри |
 | :--- | :--- |
 | [cookbook.md](./cookbook.md) | **Практические рецепты SDK:** авторизация из кода (SMS/2FA/регистрация), профили ресурсов и приватность, сообщения/отложенные, streaming-медиа/альбомы/голосовые/кружки, события и lag-реконсиляция, SQLite, E2EE, `raw_rpc`, обработка ошибок. |
-| [architecture.md](./architecture.md) | **Архитектура и внутреннее устройство:** граф 5 крейтов, Cargo features, `ResourceProfile`, поток данных `sans-I/O` ↔ `ActorRuntime`, гарантии надёжности `0.2.0–0.26.0`, схема SQLite v7, доменные API и обновление под новые APK. |
+| [architecture.md](./architecture.md) | **Архитектура и внутреннее устройство:** граф 5 крейтов, Cargo features, `ResourceProfile`, поток данных `sans-I/O` ↔ `ActorRuntime`, гарантии надёжности `0.2.0–0.27.0`, схема SQLite v7, доменные API и обновление под новые APK. |
 | [protocol.md](./protocol.md) | **Спецификация протокола MAX (`ver = 10`):** TLS и корневые сертификаты, 10-байтовый бинарный заголовок, LZ4/Zstd, MessagePack `bin`-нюансы и UTF-16 `MessageElement`, поток авторизации, `UserAgent`, ошибки `TamError`, все **192 опкода** и diff `26.44.0`. |
 | [INTEGRITY_NOTES.md](./INTEGRITY_NOTES.md) | **Аттестация `libmax.so`:** разбор `CallsSdkInitializer.initializeSessionSeed`, точный псевдокод 96-байтного блоба и эталонные хэши для `26.43.0`, `26.44.0`, `26.44.1` и `26.45.0`. |
 | [max-26.45.md](./max-26.45.md) | **Примеры для MAX `26.45.0`:** истории по владельцу (`StoryOwner`, `send_batch`), `SearchLimits`, `get_reactions` и `UploadRetryPolicy`. |
 | [sdk-0.2.md](./sdk-0.2.md) | **Лимиты рантайма и миграция с `0.1.x`:** таблица `ResourceProfile`, таймауты, reconnect/shutdown контракты. |
-| [CHANGELOG.md](../CHANGELOG.md) | **История релизов SDK** (до `0.26.0`) и ссылки на [этапы roadmap](./roadmap/0.26.0.ru.md). |
+| [CHANGELOG.md](../CHANGELOG.md) | **История релизов SDK** (до `0.27.0`) и ссылки на [этапы roadmap](./roadmap/0.27.0.ru.md). |
 
 ---
 
