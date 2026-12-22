@@ -2754,3 +2754,227 @@ mod geo_stop_tests {
             .any(|(k, v)| k.as_str() == Some("messageId") && v.as_i64() == Some(999)));
     }
 }
+
+// ---------------------------------------------------------------------------
+// 0.31.0 · Mini-Apps & WebApp Callbacks (160, 106, 105)
+// ---------------------------------------------------------------------------
+
+/// Validates that a launch or callback URL uses the `https://` scheme,
+/// has a non-empty host, and contains no ASCII whitespace or control chars.
+/// Returns `false` for missing, empty, or non-HTTPS URLs (`javascript:`, `http://`, `file://`, etc.).
+pub fn is_valid_https_webapp_url(url: &str) -> bool {
+    if url.is_empty() || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !authority.is_empty() && !authority.starts_with('@') && !authority.contains('\\')
+}
+
+/// Request payload for `WEB_APP_INIT_DATA (160)`.
+///
+/// Request fields match `references/rumax/src/api/bots.rs:79-97`;
+/// `Debug` redacts `start_param` so launch parameters never leak into logs (`APP-04`).
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WebAppInitDataRequest {
+    #[serde(rename = "botId")]
+    pub bot_id: i64,
+    #[serde(
+        rename = "startParam",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub start_param: Option<String>,
+    #[serde(rename = "chatId", default, skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<i64>,
+}
+
+impl std::fmt::Debug for WebAppInitDataRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebAppInitDataRequest")
+            .field("bot_id", &self.bot_id)
+            .field(
+                "start_param",
+                &self.start_param.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("chat_id", &self.chat_id)
+            .finish()
+    }
+}
+
+/// Response payload for `WEB_APP_INIT_DATA (160)` (`fk6.java:1079-1216`, `fjn.java:4-35`).
+///
+/// Tolerates unknown fields. `Debug` redacts both `url` and `query_id` (`APP-04`).
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WebAppInitDataResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_id: Option<String>,
+}
+
+impl std::fmt::Debug for WebAppInitDataResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebAppInitDataResponse")
+            .field("url", &self.url.as_ref().map(|_| "[REDACTED]"))
+            .field("query_id", &self.query_id.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+impl WebAppInitDataResponse {
+    /// Returns the launch URL if present and valid (`https://` with non-empty host).
+    pub fn validated_url(&self) -> Option<&str> {
+        self.url.as_deref().filter(|u| is_valid_https_webapp_url(u))
+    }
+}
+
+/// Request payload for `PHONE_WEBAPP_SHARE (106)` (`references/rumax/src/api/bots.rs:99-104`).
+///
+/// Calling `106` must only happen after explicit user consent (`APP-05`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhoneWebappShareRequest {
+    #[serde(rename = "botId")]
+    pub bot_id: i64,
+}
+
+/// Response payload for `PHONE_WEBAPP_SHARE (106)` (`m4d.java:889-1042`, `otn.java:4-37`).
+///
+/// `Debug` redacts `phone` and `hash` (`APP-04` / `APP-05`).
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PhoneWebappShareResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+    #[serde(
+        rename = "authDate",
+        default,
+        deserialize_with = "lenient::i64_lenient"
+    )]
+    pub auth_date: i64,
+}
+
+impl std::fmt::Debug for PhoneWebappShareResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PhoneWebappShareResponse")
+            .field("phone", &self.phone.as_ref().map(|_| "[REDACTED]"))
+            .field("hash", &self.hash.as_ref().map(|_| "[REDACTED]"))
+            .field("auth_date", &self.auth_date)
+            .finish()
+    }
+}
+
+/// Request payload for `EXTERNAL_CALLBACK (105)` (`references/rumax/src/api/bots.rs:106-111`).
+///
+/// Distinct from inline button callbacks (`MSG_SEND_CALLBACK (118)`) and phone sharing (`106`).
+/// `Debug` redacts `url` so tokens embedded in query strings never leak into logs.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalCallbackRequest {
+    pub url: String,
+}
+
+impl std::fmt::Debug for ExternalCallbackRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalCallbackRequest")
+            .field("url", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod webapp_tests {
+    use super::*;
+
+    #[test]
+    fn webapp_url_validation_accepts_only_clean_https() {
+        assert!(is_valid_https_webapp_url(
+            "https://mini.example.org/app?start=1#frag"
+        ));
+        assert!(!is_valid_https_webapp_url(""));
+        assert!(!is_valid_https_webapp_url("https://"));
+        assert!(!is_valid_https_webapp_url("http://mini.example.org/app"));
+        assert!(!is_valid_https_webapp_url("javascript:alert(1)"));
+        assert!(!is_valid_https_webapp_url("file:///etc/passwd"));
+        assert!(!is_valid_https_webapp_url("data:text/html,hi"));
+        assert!(!is_valid_https_webapp_url("https://mini.example.org/a b"));
+        assert!(!is_valid_https_webapp_url("https://mini.example.org/a\nb"));
+    }
+
+    #[test]
+    fn webapp_payloads_tolerate_unknown_fields_and_redact_debug() {
+        let init_req = WebAppInitDataRequest {
+            bot_id: 123,
+            start_param: Some("canary_start_91a".into()),
+            chat_id: Some(456),
+        };
+        let req_dbg = format!("{init_req:?}");
+        assert!(!req_dbg.contains("canary_start_91a"));
+        assert!(req_dbg.contains("[REDACTED]"));
+
+        let bytes = rmp_serde::to_vec_named(&init_req).unwrap();
+        let val = rmpv::decode::read_value(&mut bytes.as_slice()).unwrap();
+        let map = val.as_map().unwrap();
+        assert!(map
+            .iter()
+            .any(|(k, v)| k.as_str() == Some("botId") && v.as_i64() == Some(123)));
+        assert!(map.iter().any(
+            |(k, v)| k.as_str() == Some("startParam") && v.as_str() == Some("canary_start_91a")
+        ));
+        assert!(map
+            .iter()
+            .any(|(k, v)| k.as_str() == Some("chatId") && v.as_i64() == Some(456)));
+
+        let init_raw = rmpv::Value::Map(vec![
+            (
+                rmpv::Value::String("url".into()),
+                rmpv::Value::String("https://mini.example.org/launch?tok=canary_url_77".into()),
+            ),
+            (
+                rmpv::Value::String("query_id".into()),
+                rmpv::Value::String("canary_qid_88".into()),
+            ),
+            (
+                rmpv::Value::String("extraServerField".into()),
+                rmpv::Value::Boolean(true),
+            ),
+        ]);
+        let init_resp: WebAppInitDataResponse = rmpv::ext::from_value(init_raw).unwrap();
+        assert!(init_resp.validated_url().is_some());
+        let resp_dbg = format!("{init_resp:?}");
+        assert!(!resp_dbg.contains("canary_url_77"));
+        assert!(!resp_dbg.contains("canary_qid_88"));
+        assert!(resp_dbg.contains("[REDACTED]"));
+
+        let phone_raw = rmpv::Value::Map(vec![
+            (
+                rmpv::Value::String("phone".into()),
+                rmpv::Value::String("+79990001234".into()),
+            ),
+            (
+                rmpv::Value::String("hash".into()),
+                rmpv::Value::String("canary_hash_55".into()),
+            ),
+            (
+                rmpv::Value::String("authDate".into()),
+                rmpv::Value::Integer(1_700_000_000.into()),
+            ),
+            (
+                rmpv::Value::String("unknown".into()),
+                rmpv::Value::Integer(1.into()),
+            ),
+        ]);
+        let phone_resp: PhoneWebappShareResponse = rmpv::ext::from_value(phone_raw).unwrap();
+        assert_eq!(phone_resp.auth_date, 1_700_000_000);
+        let phone_dbg = format!("{phone_resp:?}");
+        assert!(!phone_dbg.contains("+79990001234"));
+        assert!(!phone_dbg.contains("canary_hash_55"));
+
+        let ext_req = ExternalCallbackRequest {
+            url: "https://cb.example.org/hook?secret=canary_ext_42".into(),
+        };
+        assert!(!format!("{ext_req:?}").contains("canary_ext_42"));
+    }
+}

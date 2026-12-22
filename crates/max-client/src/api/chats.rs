@@ -866,6 +866,83 @@ impl<'a> ChatsApi<'a> {
             live_streams: merged.into_values().collect(),
         })
     }
+
+    /// Prepare a mini-app launch via `WEB_APP_INIT_DATA (160)` (`fk6.java:1079-1216`, `fjn.java`).
+    ///
+    /// Isolates concurrent launches per caller and discards late responses if `session_epoch`
+    /// changes while the RPC is in flight (`APP-04`). Validates that the returned URL uses
+    /// `https://` with a non-empty host (`APP-06`). Never opens a WebView, persists launch data,
+    /// or triggers phone sharing (`106`).
+    pub async fn prepare_web_app(
+        &self,
+        bot_id: i64,
+        start_param: Option<String>,
+        chat_id: Option<i64>,
+    ) -> Result<max_proto::payload::WebAppInitDataResponse, ClientError> {
+        let normalized_start = start_param.filter(|s| !s.trim().is_empty());
+        let origin_epoch = self.client.session_epoch();
+        let req = max_proto::payload::WebAppInitDataRequest {
+            bot_id,
+            start_param: normalized_start,
+            chat_id,
+        };
+        let resp: max_proto::payload::WebAppInitDataResponse =
+            self.client.raw_rpc(Opcode::WebAppInitData, &req).await?;
+        if self.client.session_epoch() != origin_epoch {
+            return Err(ClientError::Disconnected);
+        }
+        if resp.validated_url().is_none() {
+            return Err(ClientError::InvalidArgument(
+                "mini-app launch URL is missing or uses an unsupported scheme".into(),
+            ));
+        }
+        Ok(resp)
+    }
+
+    /// Share the user's phone number with a mini-app via `PHONE_WEBAPP_SHARE (106)` (`m4d.java:889-1042`).
+    ///
+    /// Refuses immediately without network I/O unless `user_consented` is explicitly `true`
+    /// (`APP-05`). Discards late responses if `session_epoch` changes while in flight.
+    pub async fn share_phone_with_webapp(
+        &self,
+        bot_id: i64,
+        user_consented: bool,
+    ) -> Result<max_proto::payload::PhoneWebappShareResponse, ClientError> {
+        if !user_consented {
+            return Err(ClientError::InvalidArgument(
+                "explicit user consent is required before sharing phone number".into(),
+            ));
+        }
+        let origin_epoch = self.client.session_epoch();
+        let req = max_proto::payload::PhoneWebappShareRequest { bot_id };
+        let resp: max_proto::payload::PhoneWebappShareResponse =
+            self.client.raw_rpc(Opcode::PhoneWebappShare, &req).await?;
+        if self.client.session_epoch() != origin_epoch {
+            return Err(ClientError::Disconnected);
+        }
+        Ok(resp)
+    }
+
+    /// Submit an external callback URL via `EXTERNAL_CALLBACK (105)` (`references/rumax/src/api/bots.rs:106-111`).
+    ///
+    /// Validates `https://` before sending and never includes the raw URL in error messages.
+    /// Kept separate from inline button callbacks (`MessagesApi::send_callback`, `118`) and
+    /// phone sharing (`106`).
+    pub async fn submit_external_callback(
+        &self,
+        url: impl Into<String>,
+    ) -> Result<(), ClientError> {
+        let url = url.into();
+        if !max_proto::payload::is_valid_https_webapp_url(&url) {
+            return Err(ClientError::InvalidArgument(
+                "external callback URL is missing or uses an unsupported scheme".into(),
+            ));
+        }
+        let req = max_proto::payload::ExternalCallbackRequest { url };
+        self.client
+            .raw_rpc_unit(Opcode::ExternalCallback, &req)
+            .await
+    }
 }
 
 /// Aggregated result of paginated `CHAT_SEARCH_COMMON_PARTICIPANTS (198)` traversal.
