@@ -7,11 +7,14 @@ pub mod social_ext;
 pub mod types;
 
 pub use auth::{
-    AuthCheckCodeRequest, AuthConfirmRequest, AuthConfirmResponse, AuthCreateTrackRequest,
+    AuthCheckCodeRequest, AuthCheckEmailRequest, AuthCheckEmailResponse, AuthCheckPasswordRequest,
+    AuthCheckPasswordResponse, AuthConfirmRequest, AuthConfirmResponse, AuthCreateTrackRequest,
     AuthCreateTrackResponse, AuthLoginCheckPasswordRequest, AuthLoginCheckPasswordResponse,
     AuthRequest, AuthRequestResponse, AuthRequestType, AuthResponse, AuthSetTwoFaRequest,
-    AuthTwoFaDetailsRequest, AuthTwoFaDetailsResponse, AuthTwoFaPasswordInfo, LoginExperiments,
-    LoginRequest, PasswordChallenge, TokenAttr, TwoFaCapability,
+    AuthTwoFaDetailsRequest, AuthTwoFaDetailsResponse, AuthTwoFaPasswordInfo,
+    AuthValidateHintRequest, AuthValidatePasswordRequest, AuthVerifyEmailRequest,
+    AuthVerifyEmailResponse, LoginExperiments, LoginRequest, PasswordChallenge, TokenAttr,
+    TwoFaCapability,
 };
 pub use error::{ApiErrorKind, TamError};
 pub use messaging::{

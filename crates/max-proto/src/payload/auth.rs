@@ -467,6 +467,201 @@ impl AuthSetTwoFaRequest {
             expected_capabilities: vec![TwoFaCapability::Remove2Fa.as_u8()],
         }
     }
+
+    /// Add `TwoFaCapability::Email (4)` to `expected_capabilities` when a recovery email
+    /// has been verified on the same track (`references/rumax/src/api/two_factor.rs:173-183`).
+    pub fn with_email_verified(mut self) -> Self {
+        let cap = TwoFaCapability::Email.as_u8();
+        if !self.expected_capabilities.contains(&cap) {
+            self.expected_capabilities.push(cap);
+        }
+        self
+    }
+}
+
+/// Request payload for `AUTH_VALIDATE_PASSWORD (107)` (`references/rumax/src/api/two_factor.rs:29-40`).
+///
+/// `Debug` redacts `track_id` and `password` (`2FA-04`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthValidatePasswordRequest {
+    #[serde(rename = "trackId")]
+    pub track_id: String,
+    pub password: String,
+}
+
+impl fmt::Debug for AuthValidatePasswordRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthValidatePasswordRequest")
+            .field("track_id", &"[REDACTED]")
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Request payload for `AUTH_VALIDATE_HINT (108)` (`references/rumax/src/api/two_factor.rs:42-53`).
+///
+/// `Debug` redacts `track_id` (`2FA-04`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthValidateHintRequest {
+    #[serde(rename = "trackId")]
+    pub track_id: String,
+    pub hint: String,
+}
+
+impl fmt::Debug for AuthValidateHintRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthValidateHintRequest")
+            .field("track_id", &"[REDACTED]")
+            .field("hint", &self.hint)
+            .finish()
+    }
+}
+
+/// Request payload for `AUTH_VERIFY_EMAIL (109)` (`references/rumax/src/api/two_factor.rs:55-66`).
+///
+/// `Debug` redacts `track_id` and `email` (`2FA-04`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthVerifyEmailRequest {
+    #[serde(rename = "trackId")]
+    pub track_id: String,
+    pub email: String,
+}
+
+impl fmt::Debug for AuthVerifyEmailRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthVerifyEmailRequest")
+            .field("track_id", &"[REDACTED]")
+            .field("email", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Response payload for `AUTH_VERIFY_EMAIL (109)` (`decompiled/26.45.0` `m4d.java:673-827`, `np0`).
+///
+/// `Debug` redacts `track_id` (`2FA-04`).
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AuthVerifyEmailResponse {
+    #[serde(rename = "trackId", default)]
+    pub track_id: String,
+    #[serde(rename = "codeLength", default)]
+    pub code_length: i32,
+    #[serde(rename = "blockingDuration", default)]
+    pub blocking_duration: i32,
+}
+
+impl fmt::Debug for AuthVerifyEmailResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthVerifyEmailResponse")
+            .field(
+                "track_id",
+                &if self.track_id.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field("code_length", &self.code_length)
+            .field("blocking_duration", &self.blocking_duration)
+            .finish()
+    }
+}
+
+/// Request payload for `AUTH_CHECK_EMAIL (110)` (`references/rumax/src/api/two_factor.rs:68-79`).
+///
+/// `Debug` redacts `track_id` and `verify_code` (`2FA-04`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthCheckEmailRequest {
+    #[serde(rename = "trackId")]
+    pub track_id: String,
+    #[serde(rename = "verifyCode")]
+    pub verify_code: String,
+}
+
+impl fmt::Debug for AuthCheckEmailRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthCheckEmailRequest")
+            .field("track_id", &"[REDACTED]")
+            .field("verify_code", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Response payload for `AUTH_CHECK_EMAIL (110)` (`decompiled/26.45.0` `dif.java:1011-1132`, `eo0`).
+///
+/// `Debug` redacts `track_id` and `email` (`2FA-04`).
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AuthCheckEmailResponse {
+    #[serde(rename = "trackId", default)]
+    pub track_id: String,
+    #[serde(default)]
+    pub email: String,
+}
+
+impl fmt::Debug for AuthCheckEmailResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthCheckEmailResponse")
+            .field(
+                "track_id",
+                &if self.track_id.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field(
+                "email",
+                &if self.email.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .finish()
+    }
+}
+
+/// Request payload for `AUTH_CHECK_PASSWORD (113)` (`references/rumax/src/api/two_factor.rs:89-100`).
+///
+/// Used to verify the current 2FA password inside an authenticated management track before
+/// changing or removing protection. Distinct from `AUTH_LOGIN_CHECK_PASSWORD (115)` (`2FA-04`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthCheckPasswordRequest {
+    #[serde(rename = "trackId")]
+    pub track_id: String,
+    pub password: String,
+}
+
+impl fmt::Debug for AuthCheckPasswordRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthCheckPasswordRequest")
+            .field("track_id", &"[REDACTED]")
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Response payload for `AUTH_CHECK_PASSWORD (113)` (`decompiled/26.45.0` `uqj.java:1139-1234`, `fo0`).
+///
+/// `Debug` redacts `track_id` (`2FA-04`).
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AuthCheckPasswordResponse {
+    #[serde(rename = "trackId", default)]
+    pub track_id: String,
+}
+
+impl fmt::Debug for AuthCheckPasswordResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthCheckPasswordResponse")
+            .field(
+                "track_id",
+                &if self.track_id.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .finish()
+    }
 }
 
 impl AuthResponse {
@@ -852,5 +1047,89 @@ mod tests {
             pkt.decode_msgpack::<AuthTwoFaDetailsResponse>().unwrap(),
             details
         );
+    }
+
+    #[test]
+    fn two_fa_management_payloads_roundtrip_and_redact_canaries() {
+        const CANARY_TRACK: &str = "canary_2fa_track_a1b2";
+        const CANARY_PASS: &str = "canary_2fa_pass_c3d4";
+        const CANARY_EMAIL: &str = "canary.user@example.invalid";
+        const CANARY_CODE: &str = "canary_code_987654";
+
+        let vp = AuthValidatePasswordRequest {
+            track_id: CANARY_TRACK.into(),
+            password: CANARY_PASS.into(),
+        };
+        assert!(!format!("{vp:?}").contains(CANARY_TRACK));
+        assert!(!format!("{vp:?}").contains(CANARY_PASS));
+
+        let vh = AuthValidateHintRequest {
+            track_id: CANARY_TRACK.into(),
+            hint: "hint_ok".into(),
+        };
+        assert!(!format!("{vh:?}").contains(CANARY_TRACK));
+
+        let ve_req = AuthVerifyEmailRequest {
+            track_id: CANARY_TRACK.into(),
+            email: CANARY_EMAIL.into(),
+        };
+        assert!(!format!("{ve_req:?}").contains(CANARY_TRACK));
+        assert!(!format!("{ve_req:?}").contains(CANARY_EMAIL));
+
+        let ve_raw = rmpv::Value::Map(vec![
+            (
+                rmpv::Value::String("trackId".into()),
+                rmpv::Value::String(CANARY_TRACK.into()),
+            ),
+            (
+                rmpv::Value::String("codeLength".into()),
+                rmpv::Value::Integer(6.into()),
+            ),
+            (
+                rmpv::Value::String("blockingDuration".into()),
+                rmpv::Value::Integer(60.into()),
+            ),
+            (
+                rmpv::Value::String("extraField".into()),
+                rmpv::Value::Boolean(true),
+            ),
+        ]);
+        let ve_resp: AuthVerifyEmailResponse = rmpv::ext::from_value(ve_raw).unwrap();
+        assert_eq!(ve_resp.code_length, 6);
+        assert_eq!(ve_resp.blocking_duration, 60);
+        assert!(!format!("{ve_resp:?}").contains(CANARY_TRACK));
+
+        let ce_req = AuthCheckEmailRequest {
+            track_id: CANARY_TRACK.into(),
+            verify_code: CANARY_CODE.into(),
+        };
+        assert!(!format!("{ce_req:?}").contains(CANARY_TRACK));
+        assert!(!format!("{ce_req:?}").contains(CANARY_CODE));
+
+        let ce_resp = AuthCheckEmailResponse {
+            track_id: CANARY_TRACK.into(),
+            email: CANARY_EMAIL.into(),
+        };
+        assert!(!format!("{ce_resp:?}").contains(CANARY_TRACK));
+        assert!(!format!("{ce_resp:?}").contains(CANARY_EMAIL));
+
+        let cp_req = AuthCheckPasswordRequest {
+            track_id: CANARY_TRACK.into(),
+            password: CANARY_PASS.into(),
+        };
+        assert!(!format!("{cp_req:?}").contains(CANARY_TRACK));
+        assert!(!format!("{cp_req:?}").contains(CANARY_PASS));
+
+        let cp_resp = AuthCheckPasswordResponse {
+            track_id: CANARY_TRACK.into(),
+        };
+        assert!(!format!("{cp_resp:?}").contains(CANARY_TRACK));
+
+        let set_with_email =
+            AuthSetTwoFaRequest::set_password(CANARY_TRACK, CANARY_PASS, Some("my hint".into()))
+                .with_email_verified();
+        assert_eq!(set_with_email.expected_capabilities, vec![0, 3, 4]);
+        let set_with_email = set_with_email.with_email_verified();
+        assert_eq!(set_with_email.expected_capabilities, vec![0, 3, 4]);
     }
 }
