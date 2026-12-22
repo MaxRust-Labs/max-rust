@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.33.0
+
+- **NET-01–NET-05:** Added `normalize_bypass_pattern`, `ProxyBypassPolicy`, `ProxyMode::{Direct, Proxy}`, `RouteDecision`, `ProxyRoutePolicy` (including shared `resolve_url` across TCP/TLS, WS, and auxiliary HTTP), and `connect_tcp_with_policy` in `max-transport-native/src/proxy.rs`. Existing `ProxyConfig::{Socks5, HttpConnect}` remains backwards-compatible with redacted `Debug`.
+- Added optional feature-gated `max-transport-native::ws` (`ws = ["dep:serde", "dep:serde_json"]`, no new external crates, zero GPL-3.0 code) defining distinct `WsTransportProfile::BinaryMsgPackLz4` (`wss://api.oneme.ru/websocket`, `ver = 10`, QR status `BlockedPendingLiveVerification` — `AUTHX-01` blocked pending live check) and `WsTransportProfile::JsonTextV11` (`wss://ws-api.oneme.ru/websocket`, `ver = 11`, QR status `CandidateUnverified`). No automatic profile switching or session transfer.
+- Enforced strict frame-kind and protocol-version validation (`decode_ws_frame`), clean `Close` handling during QR wait, shared `resolve_ws_route`, and clean build both with and without `ws`. `max-core` stays pure sans-I/O.
+- **Compatibility & rollback:** SQLite schema stays at v7. Roll back by restoring `release/0.32.0` (`b568c87`) and lockfile.
+
 ## 0.32.0
 
 - **2FA-01–2FA-06 (`104`, `107`–`113`, `115`):** Added `AuthValidatePasswordRequest` (`107`), `AuthValidateHintRequest` (`108`), `AuthVerifyEmailRequest`/`Response` (`109`, response verified in `decompiled/26.45.0` `m4d.java:673-827`), `AuthCheckEmailRequest`/`Response` (`110`, response verified in `dif.java:1011-1132`), `AuthCheckPasswordRequest`/`Response` (`113`, response verified in `uqj.java:1139-1234`), and `AuthSetTwoFaRequest::with_email_verified()` (`expectedCapabilities` + `4`) in `max-proto`. Request shapes follow `references/rumax/src/api/two_factor.rs`. All secret fields (`track_id`, `password`, `email`, `verify_code`) are redacted in `Debug`.
