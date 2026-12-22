@@ -389,6 +389,284 @@ fn encode_base64(input: &[u8]) -> String {
     out
 }
 
+/// Strip an optional port suffix while preserving unbracketed IPv6 literals and CIDRs.
+fn strip_host_port(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.contains('/') {
+        return trimmed;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return &rest[..end];
+        }
+        return rest.trim_end_matches(']');
+    }
+    if let Some(idx) = trimmed.rfind(':') {
+        if trimmed.find(':') == Some(idx) {
+            return &trimmed[..idx];
+        }
+    }
+    trimmed
+}
+
+/// Normalize a single `bypass_hosts` rule into lowercase canonical form.
+///
+/// Rejects empty rules, comma-joined lists, bare `.`, and bare `*.` wildcards.
+/// Supports exact domains, `*.example.org` / `.example.org` subdomain rules,
+/// IPv4/IPv6 addresses (optionally bracketed and with ports), CIDRs, and `*`.
+pub fn normalize_bypass_pattern(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(',') || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if trimmed == "*" {
+        return Some("*".to_owned());
+    }
+    let without_port = strip_host_port(trimmed);
+    let stripped = without_port
+        .strip_prefix("*.")
+        .or_else(|| without_port.strip_prefix('.'))
+        .unwrap_or(without_port)
+        .trim_end_matches('.')
+        .trim();
+    if stripped.is_empty() || stripped == "*" || stripped.starts_with('.') {
+        return None;
+    }
+    if let Some((addr, prefix)) = stripped.split_once('/') {
+        let parsed_ip = addr.trim().parse::<IpAddr>().ok()?;
+        let bits = prefix.trim().parse::<u32>().ok()?;
+        let max_bits = match parsed_ip {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        };
+        if bits > max_bits {
+            return None;
+        }
+        return Some(format!("{parsed_ip}/{bits}"));
+    }
+    Some(stripped.to_ascii_lowercase())
+}
+
+fn matches_cidr(target_ip: IpAddr, cidr: &str) -> bool {
+    let Some((addr_str, prefix_str)) = cidr.split_once('/') else {
+        return false;
+    };
+    let Ok(net_ip) = addr_str.trim().parse::<IpAddr>() else {
+        return false;
+    };
+    let Ok(prefix) = prefix_str.trim().parse::<u32>() else {
+        return false;
+    };
+    match (target_ip, net_ip) {
+        (IpAddr::V4(t), IpAddr::V4(n)) if prefix <= 32 => {
+            let mask = if prefix == 0 {
+                0u32
+            } else {
+                !0u32 << (32 - prefix)
+            };
+            (u32::from(t) & mask) == (u32::from(n) & mask)
+        }
+        (IpAddr::V6(t), IpAddr::V6(n)) if prefix <= 128 => {
+            let mask = if prefix == 0 {
+                0u128
+            } else {
+                !0u128 << (128 - prefix)
+            };
+            (u128::from(t) & mask) == (u128::from(n) & mask)
+        }
+        _ => false,
+    }
+}
+
+/// Normalized proxy bypass list shared across TCP/TLS, WebSocket, and auxiliary HTTP requests
+/// (`NET-01`, `NET-04`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProxyBypassPolicy {
+    patterns: Vec<String>,
+}
+
+impl ProxyBypassPolicy {
+    pub fn from_raw<I, S>(entries: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut patterns = Vec::new();
+        for entry in entries {
+            if let Some(norm) = normalize_bypass_pattern(entry.as_ref()) {
+                if !patterns.contains(&norm) {
+                    patterns.push(norm);
+                }
+            }
+        }
+        Self { patterns }
+    }
+
+    pub fn patterns(&self) -> &[String] {
+        &self.patterns
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.patterns.is_empty()
+    }
+
+    pub fn bypasses_all(&self) -> bool {
+        self.patterns.iter().any(|p| p == "*")
+    }
+
+    /// Check whether `target_host` (domain, IPv4, IPv6, optionally bracketed with `:port`)
+    /// should bypass the proxy.
+    pub fn should_bypass(&self, target_host: &str) -> bool {
+        let target = strip_host_port(target_host)
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if target.is_empty() {
+            return false;
+        }
+        let target_ip = target.parse::<IpAddr>().ok();
+
+        for pattern in &self.patterns {
+            if pattern == "*" {
+                return true;
+            }
+            if target == *pattern {
+                return true;
+            }
+            if let Some(ip) = target_ip {
+                if let Ok(pat_ip) = pattern.parse::<IpAddr>() {
+                    if ip == pat_ip {
+                        return true;
+                    }
+                }
+                if matches_cidr(ip, pattern) {
+                    return true;
+                }
+            }
+            if target.ends_with(&format!(".{pattern}")) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Format normalized entries as a comma-separated `NO_PROXY` list for auxiliary HTTP clients.
+    pub fn no_proxy_csv(&self) -> Option<String> {
+        (!self.patterns.is_empty()).then(|| self.patterns.join(","))
+    }
+}
+
+/// Explicit routing mode keeping `ProxyConfig` backwards-compatible (`NET-02`).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub enum ProxyMode {
+    #[default]
+    Direct,
+    Proxy(ProxyConfig),
+}
+
+impl fmt::Debug for ProxyMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Direct => f.write_str("Direct"),
+            Self::Proxy(cfg) => f.debug_tuple("Proxy").field(cfg).finish(),
+        }
+    }
+}
+
+/// Outcome of evaluating a [`ProxyRoutePolicy`] for a given target host or URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteDecision<'a> {
+    Direct,
+    ViaProxy(&'a ProxyConfig),
+}
+
+/// Shared routing policy applied consistently to TCP/TLS, WebSocket, and auxiliary HTTP requests.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProxyRoutePolicy {
+    pub mode: ProxyMode,
+    pub bypass: ProxyBypassPolicy,
+}
+
+impl ProxyRoutePolicy {
+    pub fn direct() -> Self {
+        Self {
+            mode: ProxyMode::Direct,
+            bypass: ProxyBypassPolicy::default(),
+        }
+    }
+
+    pub fn via_proxy(proxy: ProxyConfig, bypass: ProxyBypassPolicy) -> Self {
+        Self {
+            mode: ProxyMode::Proxy(proxy),
+            bypass,
+        }
+    }
+
+    pub fn resolve(&self, target_host_or_hostport: &str) -> RouteDecision<'_> {
+        match &self.mode {
+            ProxyMode::Direct => RouteDecision::Direct,
+            ProxyMode::Proxy(cfg) => {
+                if self.bypass.should_bypass(target_host_or_hostport) {
+                    RouteDecision::Direct
+                } else {
+                    RouteDecision::ViaProxy(cfg)
+                }
+            }
+        }
+    }
+
+    /// Resolve routing for an `http://`, `https://`, `ws://`, or `wss://` URL using the same
+    /// proxy and bypass rules as TCP/TLS (`NET-04`).
+    pub fn resolve_url(&self, raw_url: &str) -> Result<RouteDecision<'_>, TransportError> {
+        let host = extract_url_host(raw_url)?;
+        Ok(self.resolve(host))
+    }
+}
+
+/// Extract the host portion (without scheme, path, query, fragment, userinfo, or port)
+/// from an `http(s)://` or `ws(s)://` URL.
+pub(crate) fn extract_url_host(raw_url: &str) -> Result<&str, TransportError> {
+    let trimmed = raw_url.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| trimmed.strip_prefix("wss://"))
+        .or_else(|| trimmed.strip_prefix("ws://"))
+        .ok_or_else(|| {
+            TransportError::Proxy(
+                "unsupported URL scheme (expected http://, https://, ws://, or wss://)".to_owned(),
+            )
+        })?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let host = strip_host_port(hostport);
+    if host.is_empty() {
+        return Err(TransportError::Proxy("URL host is empty".to_owned()));
+    }
+    Ok(host)
+}
+
+/// Establish a TCP stream to `endpoint` honoring explicit `Direct` mode and `bypass_hosts`.
+pub async fn connect_tcp_with_policy(
+    endpoint: &Endpoint,
+    policy: &ProxyRoutePolicy,
+) -> Result<TcpStream, TransportError> {
+    match policy.resolve(&endpoint.host) {
+        RouteDecision::Direct => {
+            let addr = if endpoint.host.contains(':') && !endpoint.host.starts_with('[') {
+                format!("[{}]:{}", endpoint.host, endpoint.port)
+            } else {
+                format!("{}:{}", endpoint.host, endpoint.port)
+            };
+            let stream = tokio::time::timeout(endpoint.connect_timeout, TcpStream::connect(addr))
+                .await
+                .map_err(|_| TransportError::Timeout(endpoint.connect_timeout))??;
+            stream.set_nodelay(true)?;
+            Ok(stream)
+        }
+        RouteDecision::ViaProxy(cfg) => connect_tcp_through_proxy(endpoint, cfg).await,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -713,5 +991,110 @@ mod tests {
             assert!(!ev.contains(CANARY_USER), "tracing leaked user: {ev}");
             assert!(!ev.contains(CANARY_PASS), "tracing leaked pass: {ev}");
         }
+    }
+
+    #[test]
+    fn rel_330_bypass_normalization_matching_direct_and_redaction() {
+        // Malformed/empty rules are ignored cleanly.
+        let bypass = ProxyBypassPolicy::from_raw([
+            "",
+            "   ",
+            "a.example,b.example",
+            "*.",
+            ".",
+            "*.oneme.ru",
+            ".internal.local:8443",
+            "api.exact.test:443",
+            "[::1]:8080",
+            "10.0.0.0/8",
+            "2001:db8::/32",
+            "192.0.2.99/99", // invalid CIDR prefix -> ignored
+        ]);
+        assert_eq!(
+            bypass.patterns(),
+            &[
+                "oneme.ru",
+                "internal.local",
+                "api.exact.test",
+                "::1",
+                "10.0.0.0/8",
+                "2001:db8::/32",
+            ]
+        );
+
+        // Exact & wildcard matches.
+        assert!(bypass.should_bypass("oneme.ru"));
+        assert!(bypass.should_bypass("api.oneme.ru:443"));
+        assert!(bypass.should_bypass("sub.api.ONEME.RU"));
+        // Wildcard false-positive protection.
+        assert!(!bypass.should_bypass("notoneme.ru"));
+        assert!(!bypass.should_bypass("evil-oneme.ru"));
+        assert!(!bypass.should_bypass(""));
+
+        // Leading-dot, IPv6/port, and CIDR rules.
+        assert!(bypass.should_bypass("svc.internal.local"));
+        assert!(bypass.should_bypass("api.exact.test"));
+        assert!(bypass.should_bypass("[::1]:443"));
+        assert!(bypass.should_bypass("::1"));
+        assert!(bypass.should_bypass("10.42.0.7:443"));
+        assert!(!bypass.should_bypass("11.0.0.1"));
+        assert!(bypass.should_bypass("2001:db8::1"));
+        assert!(!bypass.should_bypass("2001:db9::1"));
+
+        // Bypass-all wildcard.
+        let all = ProxyBypassPolicy::from_raw(["*"]);
+        assert!(all.bypasses_all());
+        assert!(all.should_bypass("anything.example.org"));
+
+        // Empty bypass list never bypasses.
+        let empty = ProxyBypassPolicy::default();
+        assert!(empty.is_empty());
+        assert!(!empty.should_bypass("api.oneme.ru"));
+        assert_eq!(empty.no_proxy_csv(), None);
+
+        // Explicit Direct mode always routes directly regardless of bypass rules.
+        let direct = ProxyRoutePolicy::direct();
+        assert_eq!(
+            direct.resolve("external.example.org"),
+            RouteDecision::Direct
+        );
+        assert_eq!(
+            direct.resolve_url("wss://api.oneme.ru/websocket").unwrap(),
+            RouteDecision::Direct
+        );
+
+        // Shared policy across TCP, WS, and auxiliary HTTP URLs (`NET-04`).
+        let proxy = ProxyConfig::Socks5 {
+            addr: "127.0.0.1:1080".into(),
+            username: Some("canary_u_330".into()),
+            password: Some("canary_p_330".into()),
+        };
+        let policy = ProxyRoutePolicy::via_proxy(proxy.clone(), bypass);
+        assert_eq!(policy.resolve("api.oneme.ru"), RouteDecision::Direct);
+        assert_eq!(
+            policy.resolve_url("wss://api.oneme.ru/websocket").unwrap(),
+            RouteDecision::Direct
+        );
+        assert_eq!(
+            policy.resolve_url("https://api.oneme.ru/upload").unwrap(),
+            RouteDecision::Direct
+        );
+        assert_eq!(
+            policy.resolve_url("wss://ws.external.test/socket").unwrap(),
+            RouteDecision::ViaProxy(&proxy)
+        );
+        assert_eq!(
+            policy
+                .resolve_url("https://cdn.external.test/file")
+                .unwrap(),
+            RouteDecision::ViaProxy(&proxy)
+        );
+        assert!(policy.resolve_url("ftp://example.org").is_err());
+
+        // Debug redaction is preserved on ProxyMode and ProxyRoutePolicy (`NET-02`).
+        let dbg = format!("{policy:?}");
+        assert!(!dbg.contains("canary_u_330"));
+        assert!(!dbg.contains("canary_p_330"));
+        assert!(dbg.contains("[REDACTED]"));
     }
 }
