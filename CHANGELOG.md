@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.31.0
+
+- **APP-01–APP-06 (`160`, `106`, `105`):** Added `WebAppInitDataRequest`, `WebAppInitDataResponse` (`fk6.java:1079-1216`, `fjn.java:4-35`), `PhoneWebappShareRequest`, `PhoneWebappShareResponse` (`m4d.java:889-1042`, `otn.java:4-37`), `ExternalCallbackRequest`, and `is_valid_https_webapp_url` in `max-proto`. Outgoing request keys for `160`, `106`, and `105` match `references/rumax/src/api/bots.rs`; all sensitive fields (`start_param`, `url`, `query_id`, `phone`, `hash`) are redacted in `Debug`.
+- Added `ChatsApi::prepare_web_app` (cancellable by dropping the future, checks `session_epoch` to reject stale late responses, validates `https://` URL, never opens a WebView or persists launch data), `ChatsApi::share_phone_with_webapp` (refuses without network I/O unless `user_consented == true`), and `ChatsApi::submit_external_callback` (separate from `MessagesApi::send_callback (118)`).
+- Added `rel_310` mock tests covering concurrent out-of-order isolation, missing/invalid/non-HTTPS URL rejection, phone-share refusal, `session_epoch` invalidation, cancellation, headless no-WebView usage, and canary redaction.
+- **Compatibility & rollback:** SQLite schema stays at v7. Roll back by restoring `release/0.30.0` (`67e285a`) and lockfile.
+
 ## 0.30.0
 
 - **GEO-04–GEO-07 (`124`, `125`):** Added `LocationStopRequest { chat_id, message_id }` (`b7b.java:166-171`) in `max-proto` and `MessagesApi::stop_location` in `max-client`. Outgoing request constructor for `LOCATION_SEND (125)` remains unconfirmed in `decompiled/26.45.0` / `26.44.1`, so no speculative send struct was added.
