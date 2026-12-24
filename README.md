@@ -54,11 +54,11 @@ Applications · [MaxCLI](https://github.com/MaxRust-Labs/max-cli) · [MaxGram / 
 
 ### Use the SDK
 
-[MaxRust 0.33.0](CHANGELOG.md) covers [proxy `bypass_hosts` normalization, explicit `Direct` routing mode, shared TCP/WS/HTTP route resolution, and feature-gated WebSocket transport profiles (`ws`)](docs/roadmap/0.33.0.md). The example pins the SDK revision so it also works before the release tag is published.
+[MaxRust 0.37.0](CHANGELOG.md) covers [0.35.0 protocol/security hardening (`SEC-01–SEC-08`), 0.36.0 groups/channels/admins/join requests/complaints/comments (`CHATX-01–CHATX-07`), and 0.37.0 WS QR-login state machine, callout tracks, avatar registration, preset avatars, and profile delete (`AUTHX-01–AUTHX-07`)](docs/roadmap/0.37.0.md). The example pins the SDK revision so it also works before the release tag is published.
 
 ```toml
 [dependencies]
-max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.33.0", rev = "4f4109a" }
+max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.37.0", rev = "5e8fd42" }
 tokio = { version = "1", features = ["full"] }
 ```
 

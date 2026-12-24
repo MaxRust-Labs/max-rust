@@ -594,6 +594,14 @@ impl Opcode {
         }
     }
 
+    /// Returns `true` for server-initiated push-only opcodes (`128..=159`) excluding
+    /// confirmed client RPC exceptions (`144 CHAT_BOT_COMMANDS`, `145 BOT_INFO`, `158 OK_TOKEN`)
+    /// (`SEC-03`).
+    pub const fn is_push_only(self) -> bool {
+        let code = self.as_u16();
+        matches!(code, 128..=159) && !matches!(code, 144 | 145 | 158)
+    }
+
     pub const fn wire_name(self) -> Option<&'static str> {
         match self {
             Self::Ping => Some("PING"),

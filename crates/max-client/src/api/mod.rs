@@ -109,6 +109,28 @@ impl MaxClient {
         self.shared.session_epoch.load(Ordering::SeqCst)
     }
 
+    /// Monotonic transport generation counter incremented on each new socket connection (`SEC-05`).
+    pub fn transport_generation(&self) -> u64 {
+        self.shared.transport_generation.load(Ordering::SeqCst)
+    }
+
+    /// Probe socket liveness with a `PING (1)` using a caller-specified short timeout (`SEC-05`).
+    pub async fn probe_liveness(&self, timeout: std::time::Duration) -> Result<u16, ClientError> {
+        let (tx, rx) = oneshot::channel();
+        self.shared.enqueue(ActorCommand::Ping {
+            interactive: Some(false),
+            reply: tx,
+            timeout,
+        })?;
+        tokio::time::timeout(timeout, rx)
+            .await
+            .map_err(|_| ClientError::Timeout {
+                opcode: Opcode::Ping,
+                duration: timeout,
+            })?
+            .map_err(|_| ClientError::Disconnected)?
+    }
+
     /// Send a `PING (1)` frame and await the matching `Pong` sequence number.
     pub async fn ping(&self, interactive: Option<bool>) -> Result<u16, ClientError> {
         let timeout = self.shared.request_timeout;

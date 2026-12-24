@@ -1,8 +1,10 @@
+pub mod net_guard;
 pub mod proxy;
 pub mod tls;
 #[cfg(feature = "ws")]
 pub mod ws;
 
+pub use net_guard::{is_non_public_ip, CidrAllowRule, SsrfSafeResolver};
 pub use proxy::{
     connect_tcp_through_proxy, connect_tcp_with_policy, ProxyBypassPolicy, ProxyConfig, ProxyMode,
     ProxyRoutePolicy, RouteDecision,

@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.37.0
+
+- **AUTHX-01–AUTHX-07 (`288`/`289`, `294`/`291`, `23`, `16`, `25`, `116`, `LOGIN2`):** Added feature-gated Web/WS QR-login state machine (`WsQrSession`, `WsQrPollStatus`, `WsQrLoginState`, `WsQrNextAction`, `WsQrLoginMachine`) in `max-transport-native::ws` preventing duplicate `291` completion on repeated `289` polls (while keeping mobile `AUTH_QR_APPROVE = 290` strictly separate).
+- Added `CallTrackId`, `AuthTrackRequest`/`Response`, `AuthRegisterWithAvatarRequest`, `SetProfilePhotoRequest`, `PresetAvatarsResponse`, `AuthLoginProfileDeleteRequest`/`Response` (verified in `decompiled/26.45.0` `lkc.java:246`), `needs_login2`, and `merge_login2_if_same_connection` in `max-proto::payload::auth`. All track IDs, tokens, and secrets are redacted in `Debug`.
+- Added `AuthApi::{check_call_status, auth_by_call_track, register_with_avatar, set_profile_photo, preset_avatars, login_profile_delete}`, pure provider traits (`SmsCodeProvider`, `PasswordProvider`, `EmailCodeProvider`, `QrHandler`), and bounded `ReloginPolicy`. Unconfirmed opcodes `98`/`99`, `101`, `199`, `200` remain unmodeled without speculative payloads.
+- Added `rel_370` offline mock tests. SQLite schema stays at v7.
+
+## 0.36.0
+
+- **CHATX-01–CHATX-07 (`64`, `55`, `59`, `77`, `22`, `162`, `161`, `117`, `49`):** Added `ChatAdminPermission` (separate `55` wire names vs `77` bitmask, no cross-opcode auto-retry), `CreateChatRequest` (`CHAT`/`CHANNEL`), `ChatAdminMembersUpdateRequest`, `JoinRequestsUpdateRequest`, `ConfigCategory` + `merge_config_category` (`error.push.wrong.category` isolation), `ComplaintReasonsRequest`/`Response`, `ComplaintRequest` (`hr3.java:293-310`), `ChatComplainRequest`, and `CommentThreadHistoryRequest`. Extended `ChatUpdateRequest` with optional `revokePrivateLink`, `link`, `changeOwnerId`, and `adminParticipants`.
+- Added `ChatsApi::{create_group, create_channel, set_description, set_chat_photo, set_chat_access, refresh_invite_link, assign_admin, assign_admin_with_history, revoke_admin, transfer_channel_ownership, get_join_requests, confirm_join_requests, decline_join_requests, set_channel_comments, set_channel_options, block_comment_author, set_chat_mute, update_user_settings, get_complaint_reasons, send_complaint, chat_complain, get_comment_thread_history, reply_comment}`.
+- Added `rel_360` offline mock tests covering admin denial cache preservation, join requests, complaints, config category isolation, and isolated comment threads. SQLite schema stays at v7.
+
+## 0.35.0
+
+- **SEC-01–SEC-08:** Capped Zstd (`cof = -1` / `0xFF`) decompression in `max-proto/src/frame.rs` at `MAX_DECOMPRESSED_LEN = 5 MiB` with `checked_add`, trailing-byte rejection, truncation rejection, and checksum verification. Verified LZ4 threshold (31/32/33 bytes) and coefficient bounds (never emitting `0xFF` for LZ4).
+- Added `max-proto::msgpack_guard` enforcing `bin` encoding for confirmed binary fields (`wave`, `chatCacheFingerprint`, `chatsCountGroups`, `previewData`), nesting/node limits, and opaque `Ext` preservation.
+- Added `Opcode::is_push_only` (`128..=159` excluding `144`, `145`, `158`) enforced inside `MobileSession::build_rpc_request` and `build_raw_rpc_packet`.
+- Added fail-closed `ProxyMode::Blackhole`, `RouteDecision::Blocked`, and `ProxyRoutePolicy::from_proxy_url_fail_closed` preventing silent direct IP fallback on invalid proxy config while keeping explicit `Direct` available.
+- Added `max-transport-native::net_guard` (`SsrfSafeResolver`, `CidrAllowRule`, `is_non_public_ip`) blocking loopback/private/link-local/CGNAT/reserved/v4-mapped IP ranges across DNS hops and redirects.
+- Added `max-core::redact` (recursive `redact_msgpack`, `redact_str`, `is_sensitive_key`) and `max-core::keepalive` (`DeadSocketTracker` with monotonic `first_send_since_recv`, `LoginRateLimiter`). Wired `transport_generation`, `probe_liveness`, and `DeadSocketTracker` into `max-client`.
+- Added cascade-delete guard `MessagesApi::is_cascade_delete_risky` and `MessagesApi::delete_checked` blocking `MSG_DELETE (66)` with `forMe=false` after `MSG_DELETE_RANGE (92)` on the same chat.
+- Added `rel_350` offline mock tests. **Compatibility & rollback:** SQLite schema stays at v7. Roll back by restoring `release/0.33.0` (`5e8fd42`) and lockfile.
+
 ## 0.33.0
 
 - **NET-01–NET-05:** Added `normalize_bypass_pattern`, `ProxyBypassPolicy`, `ProxyMode::{Direct, Proxy}`, `RouteDecision`, `ProxyRoutePolicy` (including shared `resolve_url` across TCP/TLS, WS, and auxiliary HTTP), and `connect_tcp_with_policy` in `max-transport-native/src/proxy.rs`. Existing `ProxyConfig::{Socks5, HttpConnect}` remains backwards-compatible with redacted `Debug`.

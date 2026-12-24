@@ -433,6 +433,26 @@ pub struct ChatUpdateRequest {
     pub photo_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<String>,
+    #[serde(
+        rename = "revokePrivateLink",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub revoke_private_link: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    #[serde(
+        rename = "changeOwnerId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub change_owner_id: Option<i64>,
+    #[serde(
+        rename = "adminParticipants",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub admin_participants: Option<BTreeMap<String, rmpv::Value>>,
 }
 
 impl ChatUpdateRequest {
@@ -440,6 +460,84 @@ impl ChatUpdateRequest {
         Self {
             chat_id,
             theme: Some(title.into()),
+            ..Default::default()
+        }
+    }
+
+    pub fn set_description(chat_id: i64, description: impl Into<String>) -> Self {
+        Self {
+            chat_id,
+            description: Some(description.into()),
+            ..Default::default()
+        }
+    }
+
+    pub fn set_photo_token(chat_id: i64, photo_token: impl Into<String>) -> Self {
+        Self {
+            chat_id,
+            photo_token: Some(photo_token.into()),
+            ..Default::default()
+        }
+    }
+
+    pub fn set_access(chat_id: i64, access: impl Into<String>, link: Option<String>) -> Self {
+        Self {
+            chat_id,
+            access: Some(access.into()),
+            link: link.filter(|s| !s.trim().is_empty()),
+            ..Default::default()
+        }
+    }
+
+    pub fn refresh_invite_link(chat_id: i64) -> Self {
+        Self {
+            chat_id,
+            revoke_private_link: Some(true),
+            ..Default::default()
+        }
+    }
+
+    pub fn transfer_ownership(chat_id: i64, new_owner_id: i64) -> Self {
+        Self {
+            chat_id,
+            change_owner_id: Some(new_owner_id),
+            ..Default::default()
+        }
+    }
+
+    /// Build a `CHAT_UPDATE (55)` admin assignment request (distinct from `77` bitmask form).
+    pub fn assign_admin_55(
+        chat_id: i64,
+        user_id: i64,
+        permissions: Vec<String>,
+        alias: Option<String>,
+    ) -> Self {
+        let mut entry = vec![(
+            rmpv::Value::from("permissions"),
+            rmpv::Value::Array(permissions.into_iter().map(rmpv::Value::from).collect()),
+        )];
+        if let Some(a) = alias {
+            let trimmed = a.trim();
+            if !trimmed.is_empty() {
+                entry.push((rmpv::Value::from("alias"), rmpv::Value::from(trimmed)));
+            }
+        }
+        let mut admin_participants = BTreeMap::new();
+        admin_participants.insert(user_id.to_string(), rmpv::Value::Map(entry));
+        Self {
+            chat_id,
+            admin_participants: Some(admin_participants),
+            ..Default::default()
+        }
+    }
+
+    /// Build a `CHAT_UPDATE (55)` admin revocation request (sets user entry to `Null`).
+    pub fn revoke_admin_55(chat_id: i64, user_id: i64) -> Self {
+        let mut admin_participants = BTreeMap::new();
+        admin_participants.insert(user_id.to_string(), rmpv::Value::Nil);
+        Self {
+            chat_id,
+            admin_participants: Some(admin_participants),
             ..Default::default()
         }
     }

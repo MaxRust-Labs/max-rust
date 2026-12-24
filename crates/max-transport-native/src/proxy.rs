@@ -555,12 +555,17 @@ impl ProxyBypassPolicy {
     }
 }
 
-/// Explicit routing mode keeping `ProxyConfig` backwards-compatible (`NET-02`).
+/// Explicit routing mode keeping `ProxyConfig` backwards-compatible (`NET-02`, `SEC-02`).
 #[derive(Clone, Default, PartialEq, Eq)]
 pub enum ProxyMode {
     #[default]
     Direct,
     Proxy(ProxyConfig),
+    /// Fail-closed mode engaged when proxy configuration is invalid; blocks all outbound TCP
+    /// connections instead of silently falling back to a direct IP (`SEC-02`).
+    Blackhole {
+        reason: String,
+    },
 }
 
 impl fmt::Debug for ProxyMode {
@@ -568,15 +573,20 @@ impl fmt::Debug for ProxyMode {
         match self {
             Self::Direct => f.write_str("Direct"),
             Self::Proxy(cfg) => f.debug_tuple("Proxy").field(cfg).finish(),
+            Self::Blackhole { reason } => {
+                f.debug_struct("Blackhole").field("reason", reason).finish()
+            }
         }
     }
 }
 
 /// Outcome of evaluating a [`ProxyRoutePolicy`] for a given target host or URL.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouteDecision<'a> {
     Direct,
     ViaProxy(&'a ProxyConfig),
+    /// Outbound connection blocked by fail-closed blackhole policy (`SEC-02`).
+    Blocked(&'a str),
 }
 
 /// Shared routing policy applied consistently to TCP/TLS, WebSocket, and auxiliary HTTP requests.
@@ -601,9 +611,29 @@ impl ProxyRoutePolicy {
         }
     }
 
+    /// Fail-closed blackhole policy: rejects every outbound connection (`SEC-02`).
+    pub fn blackhole(reason: impl Into<String>) -> Self {
+        Self {
+            mode: ProxyMode::Blackhole {
+                reason: reason.into(),
+            },
+            bypass: ProxyBypassPolicy::default(),
+        }
+    }
+
+    /// Parse a proxy URL into a policy, entering [`ProxyMode::Blackhole`] if invalid so no
+    /// connection silently falls back to direct IP (`SEC-02`).
+    pub fn from_proxy_url_fail_closed(raw: &str, bypass: ProxyBypassPolicy) -> Self {
+        match ProxyConfig::from_url(raw) {
+            Ok(cfg) => Self::via_proxy(cfg, bypass),
+            Err(err) => Self::blackhole(format!("invalid proxy configuration: {err}")),
+        }
+    }
+
     pub fn resolve(&self, target_host_or_hostport: &str) -> RouteDecision<'_> {
         match &self.mode {
             ProxyMode::Direct => RouteDecision::Direct,
+            ProxyMode::Blackhole { reason } => RouteDecision::Blocked(reason.as_str()),
             ProxyMode::Proxy(cfg) => {
                 if self.bypass.should_bypass(target_host_or_hostport) {
                     RouteDecision::Direct
@@ -664,6 +694,9 @@ pub async fn connect_tcp_with_policy(
             Ok(stream)
         }
         RouteDecision::ViaProxy(cfg) => connect_tcp_through_proxy(endpoint, cfg).await,
+        RouteDecision::Blocked(reason) => Err(TransportError::Proxy(format!(
+            "connection blocked by fail-closed blackhole policy: {reason}"
+        ))),
     }
 }
 
@@ -697,6 +730,42 @@ mod tests {
                 password: None,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn invalid_proxy_url_enters_fail_closed_blackhole_without_direct_connect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let policy = ProxyRoutePolicy::from_proxy_url_fail_closed(
+            "ftp://invalid-proxy.example:21",
+            ProxyBypassPolicy::from_raw(["127.0.0.1", "*"]),
+        );
+        assert!(matches!(policy.mode, ProxyMode::Blackhole { .. }));
+        assert!(matches!(
+            policy.resolve("127.0.0.1"),
+            RouteDecision::Blocked(_)
+        ));
+        let endpoint = Endpoint {
+            host: "127.0.0.1".to_owned(),
+            port: addr.port(),
+            connect_timeout: std::time::Duration::from_millis(200),
+        };
+        let err = connect_tcp_with_policy(&endpoint, &policy).await;
+        assert!(err.is_err());
+
+        // Listener must never receive a direct connection attempt.
+        let accept_res =
+            tokio::time::timeout(std::time::Duration::from_millis(80), listener.accept()).await;
+        assert!(
+            accept_res.is_err(),
+            "blackhole must not fall back to direct TCP"
+        );
+
+        // Explicit Direct mode remains available.
+        let direct = ProxyRoutePolicy::direct();
+        assert_eq!(direct.resolve("127.0.0.1"), RouteDecision::Direct);
+        let stream = connect_tcp_with_policy(&endpoint, &direct).await;
+        assert!(stream.is_ok());
     }
 
     #[tokio::test]

@@ -155,6 +155,8 @@ pub struct MobileSession {
     cached_attestation: Option<(i64, [u8; SESSION_SEED_OUTPUT_LEN])>,
     next_seq: u16,
     in_flight: HashMap<u16, InFlightKind>,
+    login_limiter: crate::keepalive::LoginRateLimiter,
+    clock_tick_ms: u64,
 }
 
 impl MobileSession {
@@ -177,7 +179,20 @@ impl MobileSession {
             cached_attestation: None,
             next_seq: 0,
             in_flight: HashMap::new(),
+            login_limiter: crate::keepalive::LoginRateLimiter::default(),
+            clock_tick_ms: 0,
         }
+    }
+
+    /// Configure the sliding-window rate limiter protecting repeated `LOGIN (19)` attempts
+    /// per token (`SEC-05`).
+    pub fn set_login_rate_limit(&mut self, max_attempts: usize, window_ms: u64) {
+        self.login_limiter = crate::keepalive::LoginRateLimiter::new(max_attempts, window_ms);
+    }
+
+    /// Advance the session's monotonic clock used by `LoginRateLimiter` (`SEC-05`).
+    pub fn set_now_ms(&mut self, now_ms: u64) {
+        self.clock_tick_ms = now_ms;
     }
 
     pub fn state(&self) -> SessionState {
@@ -259,6 +274,11 @@ impl MobileSession {
                 "cannot send RPC while disconnected",
             ));
         }
+        if opcode.is_push_only() {
+            return Err(CoreError::InvalidState(
+                "push-only opcode cannot be sent as a client RPC",
+            ));
+        }
         let seq = self.alloc_seq();
         let pkt = Packet::from_msgpack(PacketCmd::RequestOrNotif, seq, opcode, body)?;
         self.in_flight.insert(seq, InFlightKind::RawRpc(opcode));
@@ -274,6 +294,11 @@ impl MobileSession {
         if self.state == SessionState::Disconnected {
             return Err(CoreError::InvalidState(
                 "cannot send RPC while disconnected",
+            ));
+        }
+        if opcode.is_push_only() {
+            return Err(CoreError::InvalidState(
+                "push-only opcode cannot be sent as a client RPC",
             ));
         }
         let seq = self.alloc_seq();
@@ -467,6 +492,15 @@ impl MobileSession {
             .ok_or(CoreError::MissingCredential(
                 "no login_token in session record",
             ))?;
+        if self.clock_tick_ms > 0
+            && !self
+                .login_limiter
+                .check_and_record(&token, self.clock_tick_ms)
+        {
+            return Err(CoreError::InvalidState(
+                "LOGIN rate limit exceeded for current token",
+            ));
+        }
 
         let mut req = LoginRequest::fresh(token, interactive);
         req.last_login = self.record.last_login_ms;

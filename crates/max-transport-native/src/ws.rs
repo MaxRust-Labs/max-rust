@@ -153,12 +153,220 @@ pub fn encode_ws_json_frame(envelope: &WsJsonEnvelope) -> Result<String, Transpo
     if envelope.ver != WsTransportProfile::JsonTextV11.protocol_version() {
         return Err(TransportError::Proxy(format!(
             "invalid WS JSON protocol version: {}",
-            envelope.ver
+            env_ver_safe(envelope.ver)
         )));
     }
     serde_json::to_string(envelope).map_err(|_| {
         TransportError::Proxy("failed to serialize JSON frame for WS v11 profile".to_owned())
     })
+}
+
+const fn env_ver_safe(ver: u8) -> u8 {
+    ver
+}
+
+// ---------------------------------------------------------------------------
+// 0.37.0 · Web/WS QR-login state machine (288 -> 289 -> 291 [-> 115], WS-only)
+// ---------------------------------------------------------------------------
+
+/// Web/WS opcode constants for QR login on a new device (`AUTHX-01`).
+///
+/// NOTE: `288` and `289` are Web/WS-only and absent from the mobile `MAX 26.45.0` opcode table
+/// (which only contains `AUTH_QR_APPROVE = 290` for approving a scan from an existing device).
+pub const WS_OPCODE_QR_REQUEST: u16 = 288;
+pub const WS_OPCODE_QR_POLL: u16 = 289;
+pub const WS_OPCODE_AUTH_BY_TRACK: u16 = 291;
+pub const WS_OPCODE_LOGIN_CHECK_PASSWORD: u16 = 115;
+
+/// Redacted QR login session returned by Web/WS opcode `288` (`AUTHX-01`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsQrSession {
+    #[serde(rename = "trackId")]
+    pub track_id: String,
+    #[serde(rename = "qrLink", default)]
+    pub qr_link: String,
+    #[serde(rename = "pollingInterval", default)]
+    pub polling_interval: i64,
+    #[serde(default)]
+    pub ttl: i64,
+    #[serde(rename = "expiresAt", default)]
+    pub expires_at: i64,
+}
+
+impl std::fmt::Debug for WsQrSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WsQrSession")
+            .field("track_id", &"[REDACTED]")
+            .field("qr_link", &"[REDACTED]")
+            .field("polling_interval", &self.polling_interval)
+            .field("ttl", &self.ttl)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// Poll status returned by Web/WS opcode `289` (`AUTHX-01`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WsQrPollStatus {
+    #[serde(rename = "loginAvailable", default)]
+    pub login_available: bool,
+    #[serde(default)]
+    pub expired: bool,
+    #[serde(default)]
+    pub cancelled: bool,
+    #[serde(default)]
+    pub rejected: bool,
+}
+
+/// State transitions for Web/WS QR login (`288 -> 289 -> 291 [-> 115]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WsQrLoginState {
+    WaitingForScan,
+    ScannedPendingApproval,
+    ReadyToFinalize,
+    Finalizing,
+    NeedsPassword,
+    Completed,
+    Expired,
+    Cancelled,
+    Rejected,
+}
+
+/// Action returned by [`WsQrLoginMachine::on_poll_status`] so repeated `289` polls
+/// never trigger a second `291` completion (`AUTHX-01`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WsQrNextAction {
+    ContinuePolling,
+    FinalizeByTrack,
+    AlreadyFinalized,
+    Stop(WsQrLoginState),
+}
+
+/// Sans-I/O Web/WS QR-login guard ensuring scanning alone is never treated as login
+/// and repeated `289` polls cannot trigger duplicate session creation (`AUTHX-01`).
+#[derive(Debug, Clone)]
+pub struct WsQrLoginMachine {
+    state: WsQrLoginState,
+    finalize_dispatched: bool,
+}
+
+impl Default for WsQrLoginMachine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WsQrLoginMachine {
+    pub fn new() -> Self {
+        Self {
+            state: WsQrLoginState::WaitingForScan,
+            finalize_dispatched: false,
+        }
+    }
+
+    pub fn state(&self) -> WsQrLoginState {
+        self.state
+    }
+
+    /// Process a `289` poll response. Returns `FinalizeByTrack` at most once.
+    pub fn on_poll_status(&mut self, status: &WsQrPollStatus) -> WsQrNextAction {
+        if matches!(
+            self.state,
+            WsQrLoginState::Completed
+                | WsQrLoginState::Expired
+                | WsQrLoginState::Cancelled
+                | WsQrLoginState::Rejected
+        ) {
+            return WsQrNextAction::Stop(self.state);
+        }
+        if status.expired {
+            self.state = WsQrLoginState::Expired;
+            return WsQrNextAction::Stop(self.state);
+        }
+        if status.cancelled {
+            self.state = WsQrLoginState::Cancelled;
+            return WsQrNextAction::Stop(self.state);
+        }
+        if status.rejected {
+            self.state = WsQrLoginState::Rejected;
+            return WsQrNextAction::Stop(self.state);
+        }
+        if status.login_available {
+            if self.finalize_dispatched {
+                return WsQrNextAction::AlreadyFinalized;
+            }
+            self.finalize_dispatched = true;
+            self.state = WsQrLoginState::Finalizing;
+            return WsQrNextAction::FinalizeByTrack;
+        }
+        self.state = WsQrLoginState::ScannedPendingApproval;
+        WsQrNextAction::ContinuePolling
+    }
+
+    pub fn on_track_requires_password(&mut self) {
+        if self.state == WsQrLoginState::Finalizing {
+            self.state = WsQrLoginState::NeedsPassword;
+        }
+    }
+
+    pub fn on_login_completed(&mut self) {
+        if matches!(
+            self.state,
+            WsQrLoginState::Finalizing | WsQrLoginState::NeedsPassword
+        ) {
+            self.state = WsQrLoginState::Completed;
+        }
+    }
+
+    pub fn cancel(&mut self) {
+        if !matches!(self.state, WsQrLoginState::Completed) {
+            self.state = WsQrLoginState::Cancelled;
+        }
+    }
+}
+
+#[cfg(test)]
+mod ws_qr_tests {
+    use super::*;
+
+    #[test]
+    fn qr_state_machine_prevents_double_finalize_and_redacts_secrets() {
+        let s = WsQrSession {
+            track_id: "CANARY_QR_TRACK".into(),
+            qr_link: "https://max.ru/qr/CANARY_QR_LINK".into(),
+            polling_interval: 2000,
+            ttl: 60_000,
+            expires_at: 0,
+        };
+        let dbg = format!("{s:?}");
+        assert!(!dbg.contains("CANARY_QR_TRACK"));
+        assert!(!dbg.contains("CANARY_QR_LINK"));
+
+        let mut m = WsQrLoginMachine::new();
+        assert_eq!(
+            m.on_poll_status(&WsQrPollStatus::default()),
+            WsQrNextAction::ContinuePolling
+        );
+        // Scanning alone is NOT login.
+        assert_eq!(m.state(), WsQrLoginState::ScannedPendingApproval);
+
+        let ready = WsQrPollStatus {
+            login_available: true,
+            ..Default::default()
+        };
+        assert_eq!(m.on_poll_status(&ready), WsQrNextAction::FinalizeByTrack);
+        // Repeated 289 poll must NOT trigger a second 291 completion.
+        assert_eq!(m.on_poll_status(&ready), WsQrNextAction::AlreadyFinalized);
+
+        m.on_track_requires_password();
+        assert_eq!(m.state(), WsQrLoginState::NeedsPassword);
+        m.on_login_completed();
+        assert_eq!(m.state(), WsQrLoginState::Completed);
+        assert_eq!(
+            m.on_poll_status(&ready),
+            WsQrNextAction::Stop(WsQrLoginState::Completed)
+        );
+    }
 }
 
 #[cfg(test)]
