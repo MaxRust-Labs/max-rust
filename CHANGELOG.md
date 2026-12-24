@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.40.0
+
+- **CALLX-01–CALLX-05a (`158`, `103`, `vcp`, `calls.okcdn.ru/fb.do`, WS2):** Added `OkTokenResponse` (redacted `Debug`), `InboundCallsResponse`, `OkcdnConfig` (telemetry `vchat.clientStats` disabled by default, `wt_endpoint` kept strictly separate from WS2), feature-gated (`media`) `OkcdnClient`, strict LZ4 `decode_vcp` decoder (`{rawLen}:{base64(lz4(json))}` capped at 256 KiB with redacted `VcpDecoded`), and sans-I/O `Ws2SignalingMachine` (caller/callee role separation, single callee `accept-call`, raw `"ping"` -> `"pong"`, idempotent `close_once` across native hangup and WS2 close races) in `max-client::api::calls_signaling`.
+- Added `CallsApi::ok_token (158)` and `CallsApi::get_inbound_calls (103)`. Exposed `max_proto::{lz4_compress_raw, lz4_decompress_exact}`. SQLite schema stays at v7.
+
+## 0.39.0
+
+- **BOTX-01–BOTX-06 (`64 botStarted`, `119`, keyboards, `initData`, commands, retry):** Added `max-client::api::bots` with `BotsApi::{send_bot_start, suspend_bot}` (enforcing 128-char `startPayload` limit), typed `InlineKeyboard` / `InlineButton` covering all 7 button kinds (`callback`, `link`, `request_geo_location`, `request_contact`, `message`, `open_app`, `clipboard`), pure-Rust HMAC-SHA256 `verify_init_data` (`"WebAppData"` + constant-time comparison + duplicate-key rejection + TTL expiry + redacted `InitDataClaims`), `parse_bot_command`, `strip_leading_bot_mention`, and `NotReadyRetryPolicy` (20 standard / 30 video attempts, never retrying ambiguous `Unknown` disconnects).
+
+## 0.38.0
+
+- **OP-01–OP-06 (`34`, `39`, `43`, `VersionCatalog`, capability audit):** Added `ContactUpdateRequest::rename` (`action="UPDATE"`), `ContactPhotosRequest`/`Response (39)`, `RemoveContactPhotoRequest (43)`, `ContactsApi::{rename, photos, remove_photo}` (preserving cached contact name on server denial), extensible local `VersionCatalog` / `VersionCatalogEntry` (zero auto network requests), and explicit `OpcodeSupportStatus` / `opcode_audit_status` table separating implemented, decoder-only, unconfirmed, and out-of-scope opcodes.
+- Added `rel_380_400` offline mock tests. **Compatibility & rollback:** SQLite schema stays at v7. Roll back by restoring `release/0.35.0-0.37.0` (`893ba9a`) and lockfile.
+
 ## 0.37.0
 
 - **AUTHX-01–AUTHX-07 (`288`/`289`, `294`/`291`, `23`, `16`, `25`, `116`, `LOGIN2`):** Added feature-gated Web/WS QR-login state machine (`WsQrSession`, `WsQrPollStatus`, `WsQrLoginState`, `WsQrNextAction`, `WsQrLoginMachine`) in `max-transport-native::ws` preventing duplicate `291` completion on repeated `289` polls (while keeping mobile `AUTH_QR_APPROVE = 290` strictly separate).

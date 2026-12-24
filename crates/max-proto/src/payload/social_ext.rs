@@ -3294,3 +3294,123 @@ mod rel_360_proto_tests {
         assert_eq!(decoded.message.attaches[0].event, "new");
     }
 }
+
+// ---------------------------------------------------------------------------
+// 0.38.0 · Contacts photos, VersionCatalog model & Opcode capability status
+// ---------------------------------------------------------------------------
+
+/// Request payload for `CONTACT_PHOTOS (39)` (`OP-01`, `references/rumax/src/api/contacts.rs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactPhotosRequest {
+    #[serde(rename = "contactId")]
+    pub contact_id: i64,
+    pub from: i64,
+    pub count: i64,
+}
+
+/// Response payload for `CONTACT_PHOTOS (39)` (`OP-01`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ContactPhotosResponse {
+    #[serde(default)]
+    pub photos: Vec<rmpv::Value>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, rmpv::Value>,
+}
+
+/// Request payload for `REMOVE_CONTACT_PHOTO (43)` (`OP-01`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveContactPhotoRequest {
+    #[serde(rename = "photoId")]
+    pub photo_id: i64,
+}
+
+/// Explicit implementation status for native/WS opcodes (`OP-04`, `OP-05`, `OP-06`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpcodeSupportStatus {
+    Implemented,
+    DecoderOnly,
+    WsOnly,
+    Reserved,
+    Unconfirmed,
+    OutOfScope,
+}
+
+/// Entry inside a local user-supplied APK version catalog (`OP-03`).
+/// Never fetched automatically over the network by the SDK.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionCatalogEntry {
+    pub app_version: String,
+    pub build_number: i32,
+    #[serde(default)]
+    pub arch: String,
+    #[serde(default)]
+    pub os_version: String,
+}
+
+/// Local extensible catalog of MAX APK version metadata (`OP-03`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct VersionCatalog {
+    #[serde(default)]
+    pub entries: Vec<VersionCatalogEntry>,
+}
+
+impl VersionCatalog {
+    pub fn find(&self, app_version: &str) -> Option<&VersionCatalogEntry> {
+        self.entries.iter().find(|e| e.app_version == app_version)
+    }
+
+    pub fn latest(&self) -> Option<&VersionCatalogEntry> {
+        self.entries.iter().max_by_key(|e| e.build_number)
+    }
+
+    /// Apply a catalog entry onto a [`crate::payload::UserAgent`] without mutating device identity.
+    pub fn apply_to_user_agent(
+        entry: &VersionCatalogEntry,
+        base: crate::payload::UserAgent,
+    ) -> crate::payload::UserAgent {
+        let mut ua = base.with_app_version(entry.app_version.clone(), entry.build_number);
+        if !entry.arch.trim().is_empty() {
+            ua = ua.with_arch(entry.arch.clone());
+        }
+        if !entry.os_version.trim().is_empty() {
+            ua = ua.with_os_version(entry.os_version.clone());
+        }
+        ua
+    }
+}
+
+/// Explicit capability matrix status for OP-01/02/04 opcodes where speculative wire payloads
+/// are intentionally avoided pending verified captures.
+pub fn opcode_audit_status(opcode: crate::Opcode) -> OpcodeSupportStatus {
+    use crate::Opcode;
+    match opcode {
+        Opcode::ContactUpdate
+        | Opcode::ContactPhotos
+        | Opcode::RemoveContactPhoto
+        | Opcode::Config
+        | Opcode::BannersGet
+        | Opcode::OkToken
+        | Opcode::GetInboundCalls
+        | Opcode::SuspendBot
+        | Opcode::ChatComplain
+        | Opcode::Complain
+        | Opcode::ComplainReasonsGet
+        | Opcode::AuthLoginProfileDelete
+        | Opcode::PresetAvatars => OpcodeSupportStatus::Implemented,
+        Opcode::GetLastMentions | Opcode::PhotoUrlRefresh => OpcodeSupportStatus::DecoderOnly,
+        Opcode::LocationSend
+        | Opcode::LocationRequest
+        | Opcode::ContactAdd
+        | Opcode::ContactSearch
+        | Opcode::ContactSort
+        | Opcode::ContactVerify
+        | Opcode::MsgSearchTouch
+        | Opcode::MsgDelivery
+        | Opcode::ReactionsSettingsGetByChatId
+        | Opcode::GetExternalChatRestrictions => OpcodeSupportStatus::Unconfirmed,
+        Opcode::ChatCheckEsia | Opcode::TrustedDeviceCreate | Opcode::TrustedDeviceSet => {
+            OpcodeSupportStatus::OutOfScope
+        }
+        _ => OpcodeSupportStatus::Reserved,
+    }
+}

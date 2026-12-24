@@ -54,11 +54,11 @@ Applications · [MaxCLI](https://github.com/MaxRust-Labs/max-cli) · [MaxGram / 
 
 ### Use the SDK
 
-[MaxRust 0.37.0](CHANGELOG.md) covers [0.35.0 protocol/security hardening (`SEC-01–SEC-08`), 0.36.0 groups/channels/admins/join requests/complaints/comments (`CHATX-01–CHATX-07`), and 0.37.0 WS QR-login state machine, callout tracks, avatar registration, preset avatars, and profile delete (`AUTHX-01–AUTHX-07`)](docs/roadmap/0.37.0.md). The example pins the SDK revision so it also works before the release tag is published.
+[MaxRust 0.40.0](CHANGELOG.md) adds [0.38.0 contact photos/rename, `VersionCatalog`, and opcode audit status (`OP-01–OP-06`), 0.39.0 bots/keyboards/HMAC `initData`/command parser/`NotReadyRetryPolicy` (`BOTX-01–BOTX-06`), and 0.40.0 `OK_TOKEN`, `vcp` LZ4 decoder, `calls.okcdn.ru` client, and sans-I/O WS2 signaling (`CALLX-01–CALLX-05a`)](docs/roadmap/0.40.0.md). The example pins the SDK revision so it also works before the release tag is published.
 
 ```toml
 [dependencies]
-max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.37.0", rev = "5e8fd42" }
+max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.40.0", rev = "893ba9a" }
 tokio = { version = "1", features = ["full"] }
 ```
 
