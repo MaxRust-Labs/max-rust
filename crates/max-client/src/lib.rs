@@ -10,7 +10,16 @@ pub mod transport;
 pub mod update;
 
 pub use api::auth::{AuthApi, AuthOutcome};
+pub use api::bots::{
+    parse_bot_command, strip_leading_bot_mention, verify_init_data, BotsApi, ButtonIntent,
+    InitDataClaims, InitDataError, InlineButton, InlineKeyboard, NotReadyRetryPolicy,
+    ParsedBotCommand, MAX_BOT_START_PAYLOAD_LEN,
+};
 pub use api::calls::{CallMediaEngine, CallsApi};
+pub use api::calls_signaling::{
+    decode_vcp, CallRole, InboundCallsResponse, MediaSettings, OkTokenResponse, OkcdnConfig,
+    VcpDecoded, Ws2Incoming, Ws2SignalingMachine, Ws2SignalingState, MAX_VCP_DECOMPRESSED_LEN,
+};
 pub use api::chats::{ChatsApi, CommonChatsResult, SearchLimits};
 pub use api::contacts::ContactsApi;
 pub use api::folders::FoldersApi;

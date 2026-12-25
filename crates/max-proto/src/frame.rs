@@ -306,6 +306,17 @@ impl Packet {
     }
 }
 
+/// Compress raw bytes using the wire LZ4 block codec (`CALLX-03`).
+pub fn lz4_compress_raw(input: &[u8]) -> Vec<u8> {
+    lz4_flex::block::compress(input)
+}
+
+/// Decompress raw LZ4 block bytes into an exact expected size (`CALLX-03`).
+pub fn lz4_decompress_exact(input: &[u8], expected_len: usize) -> Result<Vec<u8>, ProtoError> {
+    lz4_flex::block::decompress(input, expected_len)
+        .map_err(|e| ProtoError::Lz4Decompress(e.to_string()))
+}
+
 /// Compute XXH64 with seed 0 (used by Zstd RFC 8878 content checksum verification, `SEC-01`).
 fn xxh64_seed0(input: &[u8]) -> u64 {
     const P1: u64 = 0x9E37_79B1_85EB_CA87;

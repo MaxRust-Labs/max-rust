@@ -243,4 +243,58 @@ impl<'a> ContactsApi<'a> {
         }
         Ok(resp)
     }
+
+    // --- 0.38.0 · Contact rename, photos & photo removal (OP-01) ---
+
+    /// Rename an existing contact via `CONTACT_UPDATE (34)` (`action: "UPDATE"`, `OP-01`).
+    /// On RPC error, existing contact name in memory and SQLite is preserved unchanged.
+    pub async fn rename(
+        &self,
+        contact_id: i64,
+        first_name: impl Into<String>,
+        last_name: Option<String>,
+    ) -> Result<ContactUpdateResponse, ClientError> {
+        let req = ContactUpdateRequest::rename(contact_id, first_name, last_name);
+        let resp: ContactUpdateResponse = self.client.raw_rpc(Opcode::ContactUpdate, &req).await?;
+        if let Some(c) = &resp.contact {
+            self.client
+                .shared
+                .cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .apply_contacts(vec![c.clone()]);
+            #[cfg(feature = "sqlite")]
+            if let Some(sqlite) = self.client.shared.sqlite.clone() {
+                crate::runtime::report_storage_error(
+                    &self.client.shared,
+                    "upsert_contact",
+                    sqlite.upsert_contact(c).await,
+                );
+            }
+        }
+        Ok(resp)
+    }
+
+    /// Fetch profile photos of a contact via `CONTACT_PHOTOS (39)` (`OP-01`).
+    pub async fn photos(
+        &self,
+        contact_id: i64,
+        from: i64,
+        count: i64,
+    ) -> Result<max_proto::payload::ContactPhotosResponse, ClientError> {
+        let req = max_proto::payload::ContactPhotosRequest {
+            contact_id,
+            from,
+            count,
+        };
+        self.client.raw_rpc(Opcode::ContactPhotos, &req).await
+    }
+
+    /// Remove a contact/profile photo by ID via `REMOVE_CONTACT_PHOTO (43)` (`OP-01`).
+    pub async fn remove_photo(&self, photo_id: i64) -> Result<(), ClientError> {
+        let req = max_proto::payload::RemoveContactPhotoRequest { photo_id };
+        self.client
+            .raw_rpc_unit(Opcode::RemoveContactPhoto, &req)
+            .await
+    }
 }

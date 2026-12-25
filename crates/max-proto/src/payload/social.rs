@@ -899,6 +899,20 @@ impl ContactUpdateRequest {
         }
     }
 
+    /// Rename an existing contact via `CONTACT_UPDATE (34)` (`action: "UPDATE"`, `OP-01`).
+    pub fn rename(
+        contact_id: i64,
+        first_name: impl Into<String>,
+        last_name: Option<String>,
+    ) -> Self {
+        Self {
+            contact_id,
+            action: "UPDATE".to_owned(),
+            first_name: Some(first_name.into()),
+            last_name: last_name.filter(|s| !s.trim().is_empty()),
+        }
+    }
+
     pub fn remove(contact_id: i64) -> Self {
         Self {
             contact_id,

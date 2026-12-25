@@ -1,5 +1,7 @@
 pub mod auth;
+pub mod bots;
 pub mod calls;
+pub mod calls_signaling;
 pub mod chats;
 pub mod contacts;
 pub mod folders;
@@ -27,6 +29,7 @@ use crate::runtime::{ActorCommand, SharedState};
 use crate::update::{ConnectionState, Update};
 
 use self::auth::AuthApi;
+use self::bots::BotsApi;
 use self::calls::CallsApi;
 use self::chats::ChatsApi;
 use self::contacts::ContactsApi;
@@ -242,6 +245,10 @@ impl MaxClient {
 
     pub fn calls(&self) -> CallsApi<'_> {
         CallsApi::new(self)
+    }
+
+    pub fn bots(&self) -> BotsApi<'_> {
+        BotsApi::new(self)
     }
 
     #[cfg(feature = "sqlite")]

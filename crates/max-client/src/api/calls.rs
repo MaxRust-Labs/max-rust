@@ -205,6 +205,31 @@ impl<'a> CallsApi<'a> {
             .await
     }
 
+    /// Request an OK CDN call token via `OK_TOKEN (158)` (`CALLX-01`).
+    /// Returned token is redacted in `Debug`.
+    pub async fn ok_token(
+        &self,
+    ) -> Result<crate::api::calls_signaling::OkTokenResponse, ClientError> {
+        self.client
+            .raw_rpc(
+                Opcode::OkToken,
+                &max_proto::payload::EmptyRequest::default(),
+            )
+            .await
+    }
+
+    /// Fetch pending inbound calls via `GET_INBOUND_CALLS (103)` (`CALLX-03`).
+    pub async fn get_inbound_calls(
+        &self,
+    ) -> Result<crate::api::calls_signaling::InboundCallsResponse, ClientError> {
+        self.client
+            .raw_rpc(
+                Opcode::GetInboundCalls,
+                &max_proto::payload::EmptyRequest::default(),
+            )
+            .await
+    }
+
     /// Start a call using a `CallMediaEngine` (attaching SDP offer inside `internalParams`).
     /// On RPC or answer failure, closes `engine` before returning the original error.
     pub async fn start_with_engine(
