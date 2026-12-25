@@ -520,6 +520,304 @@ impl NewChatRateLimiter {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 0.63.0 · Forward & permitted copy builder over Outbox DAG (FWD-01..05)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ForwardMode {
+    Forward,
+    Copy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardMediaRef {
+    pub ref_id: String,
+    pub scope_chat_id: i64,
+    pub reusable_across_chats: bool,
+    pub expires_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardSourceMessage {
+    pub source_chat_id: i64,
+    pub message_id: i64,
+    pub album_group_id: Option<i64>,
+    pub text: String,
+    pub has_formatting: bool,
+    pub forward_allowed: bool,
+    pub copy_allowed: bool,
+    pub media_refs: Vec<ForwardMediaRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForwardPairOutcome {
+    Pending { node_id: u64 },
+    Succeeded { node_id: u64 },
+    Failed { node_id: u64, reason: String },
+    Cancelled { node_id: u64 },
+    Unknown { node_id: u64, reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardPlanItem {
+    pub source_message_id: i64,
+    pub target_chat_id: i64,
+    pub mode: ForwardMode,
+    pub album_group_id: Option<i64>,
+    pub has_formatting: bool,
+    pub reused_media_refs: Vec<String>,
+    pub node_id: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ForwardExecutionReport {
+    pub caption: Option<String>,
+    pub items: Vec<ForwardPlanItem>,
+    outcomes: BTreeMap<(i64, i64), ForwardPairOutcome>,
+}
+
+impl ForwardExecutionReport {
+    pub fn outcome(
+        &self,
+        source_message_id: i64,
+        target_chat_id: i64,
+    ) -> Option<&ForwardPairOutcome> {
+        self.outcomes.get(&(source_message_id, target_chat_id))
+    }
+
+    pub fn mark_succeeded(&mut self, source_message_id: i64, target_chat_id: i64) {
+        if let Some(entry) = self.outcomes.get_mut(&(source_message_id, target_chat_id)) {
+            let node_id = match entry {
+                ForwardPairOutcome::Pending { node_id }
+                | ForwardPairOutcome::Succeeded { node_id }
+                | ForwardPairOutcome::Failed { node_id, .. }
+                | ForwardPairOutcome::Cancelled { node_id }
+                | ForwardPairOutcome::Unknown { node_id, .. } => *node_id,
+            };
+            *entry = ForwardPairOutcome::Succeeded { node_id };
+        }
+    }
+
+    pub fn mark_failed(
+        &mut self,
+        source_message_id: i64,
+        target_chat_id: i64,
+        reason: impl Into<String>,
+    ) {
+        if let Some(entry) = self.outcomes.get_mut(&(source_message_id, target_chat_id)) {
+            let node_id = match entry {
+                ForwardPairOutcome::Pending { node_id }
+                | ForwardPairOutcome::Succeeded { node_id }
+                | ForwardPairOutcome::Failed { node_id, .. }
+                | ForwardPairOutcome::Cancelled { node_id }
+                | ForwardPairOutcome::Unknown { node_id, .. } => *node_id,
+            };
+            *entry = ForwardPairOutcome::Failed {
+                node_id,
+                reason: reason.into(),
+            };
+        }
+    }
+
+    pub fn mark_unknown(
+        &mut self,
+        source_message_id: i64,
+        target_chat_id: i64,
+        reason: impl Into<String>,
+    ) {
+        if let Some(entry) = self.outcomes.get_mut(&(source_message_id, target_chat_id)) {
+            let node_id = match entry {
+                ForwardPairOutcome::Pending { node_id }
+                | ForwardPairOutcome::Succeeded { node_id }
+                | ForwardPairOutcome::Failed { node_id, .. }
+                | ForwardPairOutcome::Cancelled { node_id }
+                | ForwardPairOutcome::Unknown { node_id, .. } => *node_id,
+            };
+            *entry = ForwardPairOutcome::Unknown {
+                node_id,
+                reason: reason.into(),
+            };
+        }
+    }
+
+    pub fn cancel_remaining(&mut self, outbox: &mut OutboxDagQueue) -> usize {
+        let mut cancelled = 0usize;
+        for outcome in self.outcomes.values_mut() {
+            if let ForwardPairOutcome::Pending { node_id } = *outcome {
+                if let Some(node) = outbox.nodes.get_mut(&node_id) {
+                    if !node.state.is_terminal() {
+                        node.state = OutboxJobState::Aborted;
+                    }
+                }
+                *outcome = ForwardPairOutcome::Cancelled { node_id };
+                cancelled += 1;
+            }
+        }
+        cancelled
+    }
+
+    /// Pairs eligible for selective continuation (excludes Succeeded and Unknown outcomes).
+    pub fn retryable_pairs(&self) -> Vec<(i64, i64)> {
+        self.outcomes
+            .iter()
+            .filter_map(|(&pair, outcome)| match outcome {
+                ForwardPairOutcome::Failed { .. } | ForwardPairOutcome::Cancelled { .. } => {
+                    Some(pair)
+                }
+                ForwardPairOutcome::Pending { .. }
+                | ForwardPairOutcome::Succeeded { .. }
+                | ForwardPairOutcome::Unknown { .. } => None,
+            })
+            .collect()
+    }
+}
+
+/// Builder for multi-source, multi-recipient forwards and permitted copies (`FWD-01..04`).
+#[derive(Debug, Clone)]
+pub struct ForwardBuilder {
+    mode: ForwardMode,
+    sources: Vec<ForwardSourceMessage>,
+    recipients: Vec<i64>,
+    caption: Option<String>,
+}
+
+impl ForwardBuilder {
+    pub fn new(mode: ForwardMode) -> Self {
+        Self {
+            mode,
+            sources: Vec::new(),
+            recipients: Vec::new(),
+            caption: None,
+        }
+    }
+
+    pub fn source(mut self, src: ForwardSourceMessage) -> Self {
+        self.sources.push(src);
+        self
+    }
+
+    pub fn recipient(mut self, chat_id: i64) -> Self {
+        if !self.recipients.contains(&chat_id) {
+            self.recipients.push(chat_id);
+        }
+        self
+    }
+
+    pub fn recipients(mut self, chat_ids: impl IntoIterator<Item = i64>) -> Self {
+        for id in chat_ids {
+            if !self.recipients.contains(&id) {
+                self.recipients.push(id);
+            }
+        }
+        self
+    }
+
+    pub fn caption(mut self, caption: impl Into<String>) -> Self {
+        self.caption = Some(caption.into());
+        self
+    }
+
+    pub fn build_into_outbox(
+        &self,
+        outbox: &mut OutboxDagQueue,
+        account_id: i64,
+        session_epoch: u64,
+        now_ms: i64,
+        next_cid: &mut i64,
+        retry_budget: u32,
+    ) -> Result<ForwardExecutionReport, ClientError> {
+        if self.sources.is_empty() || self.recipients.is_empty() {
+            return Err(ClientError::InvalidArgument(
+                "forward plan requires at least one source and one recipient".into(),
+            ));
+        }
+
+        // Strict policy: never allow Copy to bypass a forward prohibition.
+        for src in &self.sources {
+            if !src.forward_allowed {
+                return Err(ClientError::InvalidArgument(format!(
+                    "forwarding is forbidden for message {}",
+                    src.message_id
+                )));
+            }
+            if matches!(self.mode, ForwardMode::Copy) && !src.copy_allowed {
+                return Err(ClientError::InvalidArgument(format!(
+                    "copying is forbidden for message {}",
+                    src.message_id
+                )));
+            }
+        }
+
+        let mut items = Vec::with_capacity(self.sources.len() * self.recipients.len());
+        let mut outcomes = BTreeMap::new();
+
+        for &target_chat_id in &self.recipients {
+            let mut prev_album: Option<(i64, u64)> = None;
+            for src in &self.sources {
+                let mut reused_media_refs = Vec::new();
+                for media in &src.media_refs {
+                    let expired = media.expires_at_ms.is_some_and(|exp| exp <= now_ms);
+                    let permitted =
+                        media.scope_chat_id == target_chat_id || media.reusable_across_chats;
+                    if !expired && permitted {
+                        reused_media_refs.push(media.ref_id.clone());
+                    }
+                }
+                let deps = match (src.album_group_id, prev_album) {
+                    (Some(group), Some((prev_group, prev_node))) if group == prev_group => {
+                        vec![prev_node]
+                    }
+                    _ => Vec::new(),
+                };
+                let cid = *next_cid;
+                *next_cid = next_cid.saturating_add(1);
+                let label = match self.mode {
+                    ForwardMode::Forward => {
+                        format!("fwd:{}:{}", src.source_chat_id, src.message_id)
+                    }
+                    ForwardMode::Copy => src.text.clone(),
+                };
+                let node_id = outbox.enqueue(
+                    OutboxScope {
+                        account_id,
+                        session_epoch,
+                        chat_id: target_chat_id,
+                    },
+                    cid,
+                    OutboxJobKind::Text { text: label },
+                    deps,
+                    retry_budget,
+                )?;
+                if let Some(group) = src.album_group_id {
+                    prev_album = Some((group, node_id));
+                } else {
+                    prev_album = None;
+                }
+                items.push(ForwardPlanItem {
+                    source_message_id: src.message_id,
+                    target_chat_id,
+                    mode: self.mode,
+                    album_group_id: src.album_group_id,
+                    has_formatting: src.has_formatting,
+                    reused_media_refs,
+                    node_id,
+                });
+                outcomes.insert(
+                    (src.message_id, target_chat_id),
+                    ForwardPairOutcome::Pending { node_id },
+                );
+            }
+        }
+
+        Ok(ForwardExecutionReport {
+            caption: self.caption.clone(),
+            items,
+            outcomes,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -757,5 +1055,68 @@ mod tests {
         let a2 = q.drain_due(2, i64::MAX);
         assert_eq!(a2.len(), 200);
         assert!(q.per_account.is_empty());
+    }
+
+    #[test]
+    fn fwd_02_05_blocks_copy_bypass_and_supports_selective_continue() {
+        let now = 1_000_i64;
+        let blocked_src = ForwardSourceMessage {
+            source_chat_id: 10,
+            message_id: 1,
+            album_group_id: None,
+            text: "protected".into(),
+            has_formatting: false,
+            forward_allowed: false,
+            copy_allowed: true,
+            media_refs: Vec::new(),
+        };
+        let mut outbox = OutboxDagQueue::new();
+        let mut cid = 100;
+        let res = ForwardBuilder::new(ForwardMode::Copy)
+            .source(blocked_src)
+            .recipient(20)
+            .build_into_outbox(&mut outbox, 7, 1, now, &mut cid, 1);
+        assert!(res.is_err());
+
+        let allowed_src = ForwardSourceMessage {
+            source_chat_id: 10,
+            message_id: 2,
+            album_group_id: Some(99),
+            text: "album".into(),
+            has_formatting: true,
+            forward_allowed: true,
+            copy_allowed: true,
+            media_refs: vec![ForwardMediaRef {
+                ref_id: "m1".into(),
+                scope_chat_id: 10,
+                reusable_across_chats: true,
+                expires_at_ms: Some(5_000),
+            }],
+        };
+        let mut report = ForwardBuilder::new(ForwardMode::Forward)
+            .source(allowed_src)
+            .recipients([20, 30, 40])
+            .caption("see this")
+            .build_into_outbox(&mut outbox, 7, 1, now, &mut cid, 1)
+            .unwrap();
+        assert_eq!(report.items.len(), 3);
+        report.mark_succeeded(2, 20);
+        report.mark_failed(2, 30, "flood");
+        let cancelled = report.cancel_remaining(&mut outbox);
+        assert_eq!(cancelled, 1);
+        assert!(matches!(
+            report.outcome(2, 20),
+            Some(ForwardPairOutcome::Succeeded { .. })
+        ));
+        assert!(matches!(
+            report.outcome(2, 30),
+            Some(ForwardPairOutcome::Failed { .. })
+        ));
+        assert!(matches!(
+            report.outcome(2, 40),
+            Some(ForwardPairOutcome::Cancelled { .. })
+        ));
+        // Only failed/cancelled pairs can be retried; succeeded pair (2, 20) is never resent.
+        assert_eq!(report.retryable_pairs(), vec![(2, 30), (2, 40)]);
     }
 }

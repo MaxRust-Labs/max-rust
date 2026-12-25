@@ -495,6 +495,176 @@ pub fn chunk_ids_for_hydration(ids: &[i64]) -> Vec<&[i64]> {
     ids.chunks(FTS_HYDRATE_CHUNK_SIZE).collect()
 }
 
+// ---------------------------------------------------------------------------
+// 0.65.0 · Privacy management, scope diff, preview & conflicts (PRIV-01..05)
+// ---------------------------------------------------------------------------
+
+/// Explicitly surfaces whether a privacy setting applies to device, account, or server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PrivacyScope {
+    Device,
+    Account,
+    Server,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivacyDiffEntry {
+    pub key: String,
+    pub scope: PrivacyScope,
+    pub local_value: Option<String>,
+    pub server_value: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivacyPreview {
+    pub applicable: Vec<PrivacyDiffEntry>,
+    pub unknown_or_unavailable: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrivacyApplyOutcome {
+    Applied {
+        revision: u64,
+        key: String,
+        value: String,
+    },
+    Conflict {
+        server_revision: u64,
+        key: String,
+        server_value: Option<String>,
+        local_intent: String,
+    },
+    Cancelled,
+}
+
+/// Manages privacy settings, exceptions, diff vs server, and optimistic conflict detection.
+#[derive(Debug, Clone)]
+pub struct PrivacyApi {
+    pub account_id: i64,
+    server_revision: u64,
+    server_values: BTreeMap<String, String>,
+    local_policies: BTreeMap<String, (PrivacyScope, String)>,
+    exceptions: BTreeMap<String, Vec<i64>>,
+    supported_keys: BTreeMap<String, PrivacyScope>,
+}
+
+impl PrivacyApi {
+    pub fn new(
+        account_id: i64,
+        server_revision: u64,
+        server_values: BTreeMap<String, String>,
+    ) -> Self {
+        let mut supported_keys = BTreeMap::new();
+        supported_keys.insert("phone_visibility".to_owned(), PrivacyScope::Server);
+        supported_keys.insert("last_seen".to_owned(), PrivacyScope::Server);
+        supported_keys.insert("calls".to_owned(), PrivacyScope::Server);
+        supported_keys.insert("group_invites".to_owned(), PrivacyScope::Server);
+        supported_keys.insert("ghost_mode".to_owned(), PrivacyScope::Device);
+        supported_keys.insert("anti_read".to_owned(), PrivacyScope::Device);
+        Self {
+            account_id,
+            server_revision,
+            server_values,
+            local_policies: BTreeMap::new(),
+            exceptions: BTreeMap::new(),
+            supported_keys,
+        }
+    }
+
+    pub fn server_revision(&self) -> u64 {
+        self.server_revision
+    }
+
+    pub fn server_value(&self, key: &str) -> Option<&str> {
+        self.server_values.get(key).map(String::as_str)
+    }
+
+    pub fn set_local_policy(
+        &mut self,
+        key: impl Into<String>,
+        value: impl Into<String>,
+        scope: PrivacyScope,
+    ) {
+        self.local_policies
+            .insert(key.into(), (scope, value.into()));
+    }
+
+    pub fn set_exception(&mut self, key: impl Into<String>, user_ids: Vec<i64>) {
+        self.exceptions.insert(key.into(), user_ids);
+    }
+
+    pub fn exceptions(&self, key: &str) -> &[i64] {
+        self.exceptions.get(key).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    pub fn diff_local_vs_server(&self) -> Vec<PrivacyDiffEntry> {
+        let mut diffs = Vec::new();
+        for (key, (scope, local_val)) in &self.local_policies {
+            let server_val = self.server_values.get(key).cloned();
+            if server_val.as_deref() != Some(local_val.as_str()) {
+                diffs.push(PrivacyDiffEntry {
+                    key: key.clone(),
+                    scope: *scope,
+                    local_value: Some(local_val.clone()),
+                    server_value: server_val,
+                });
+            }
+        }
+        diffs
+    }
+
+    pub fn preview_changes(&self, desired: &BTreeMap<String, String>) -> PrivacyPreview {
+        let mut applicable = Vec::new();
+        let mut unknown_or_unavailable = Vec::new();
+        for (key, val) in desired {
+            match self.supported_keys.get(key) {
+                Some(&scope) => applicable.push(PrivacyDiffEntry {
+                    key: key.clone(),
+                    scope,
+                    local_value: Some(val.clone()),
+                    server_value: self.server_values.get(key).cloned(),
+                }),
+                None => unknown_or_unavailable.push(key.clone()),
+            }
+        }
+        PrivacyPreview {
+            applicable,
+            unknown_or_unavailable,
+        }
+    }
+
+    /// Detect concurrent change from another device before overwriting (`PRIV-04`).
+    pub fn apply_server_update(
+        &mut self,
+        incoming_revision: u64,
+        key: impl Into<String>,
+        server_value: impl Into<String>,
+        expected_revision: Option<u64>,
+        local_intent: impl Into<String>,
+    ) -> PrivacyApplyOutcome {
+        let key = key.into();
+        let server_value = server_value.into();
+        let local_intent = local_intent.into();
+        self.server_values.insert(key.clone(), server_value.clone());
+        self.server_revision = self.server_revision.max(incoming_revision);
+        if let Some(expected) = expected_revision {
+            if expected != incoming_revision {
+                return PrivacyApplyOutcome::Conflict {
+                    server_revision: self.server_revision,
+                    key,
+                    server_value: Some(server_value),
+                    local_intent,
+                };
+            }
+        }
+        PrivacyApplyOutcome::Applied {
+            revision: self.server_revision,
+            key,
+            value: server_value,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -661,5 +831,36 @@ mod tests {
         assert_eq!(chunks.len(), 3);
         assert_eq!(chunks[0].len(), 900);
         assert_eq!(chunks[2].len(), 50);
+    }
+
+    #[test]
+    fn priv_01_05_diff_preview_conflict_and_scope_tracking() {
+        let mut server = BTreeMap::new();
+        server.insert("phone_visibility".to_owned(), "contacts".to_owned());
+        server.insert("unknown_flag".to_owned(), "v1".to_owned());
+        let mut api = PrivacyApi::new(7, 1, server);
+        api.set_local_policy("phone_visibility", "nobody", PrivacyScope::Account);
+        api.set_local_policy("ghost_mode", "true", PrivacyScope::Device);
+
+        let diffs = api.diff_local_vs_server();
+        assert!(diffs
+            .iter()
+            .any(|d| d.key == "phone_visibility" && d.scope == PrivacyScope::Account));
+
+        let mut desired = BTreeMap::new();
+        desired.insert("phone_visibility".to_owned(), "nobody".to_owned());
+        desired.insert("unknown_flag".to_owned(), "v2".to_owned());
+        let preview = api.preview_changes(&desired);
+        assert_eq!(preview.applicable.len(), 1);
+        assert_eq!(
+            preview.unknown_or_unavailable,
+            vec!["unknown_flag".to_owned()]
+        );
+
+        // Conflict when server revision changed from another device.
+        let conflict =
+            api.apply_server_update(2, "phone_visibility", "everyone", Some(1), "nobody");
+        assert!(matches!(conflict, PrivacyApplyOutcome::Conflict { .. }));
+        assert_eq!(api.server_value("phone_visibility"), Some("everyone"));
     }
 }

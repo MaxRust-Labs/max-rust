@@ -6,12 +6,13 @@ license.workspace = true
 
 [features]
 default = ["json-store"]
-full = ["json-store", "media", "media-encode", "proxy", "sqlite", "webrtc", "e2ee"]
+full = ["json-store", "media", "media-encode", "proxy", "sqlite", "webrtc", "e2ee", "stories-sequential-upload"]
 json-store = []
 media = ["dep:reqwest", "dep:bytes"]
 media-encode = ["tokio/process"]
 proxy = []
 sqlite = ["dep:sqlx"]
+stories-sequential-upload = []
 webrtc = ["dep:webrtc", "dep:async-trait"]
 e2ee = ["dep:x25519-dalek", "dep:chacha20poly1305", "dep:hkdf", "dep:sha2", "dep:rand_core"]
 

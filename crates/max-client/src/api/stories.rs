@@ -1,13 +1,17 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use max_proto::payload::{
     OwnerStoriesRequest, OwnerStoryRequest, Reaction, StoriesBatchRequest, StoriesBatchResponse,
     StoriesByOwnersRequest, StoriesByOwnersResponse, StoriesDeleteRequest, StoriesEditRequest,
     StoriesGetByStoryIdRequest, StoriesGetByStoryIdResponse, StoriesGetDetailedStatsRequest,
     StoriesGetDetailedStatsResponse, StoriesGetStatsRequest, StoriesGetStatsResponse,
     StoriesHistoryRequest, StoriesListByOwnerIdRequest, StoriesListRequest, StoriesListResponse,
-    StoriesMarkRequest, StoriesReactRequest, StoriesSendRequest, StoriesSendResponse, StoryDraft,
-    StoryOwner, StoryReaction,
+    StoriesMarkRequest, StoriesReactRequest, StoriesSendRequest, StoriesSendResponse, Story,
+    StoryDraft, StoryLayer, StoryOwner, StoryReaction, StoryTtl,
 };
 use max_proto::Opcode;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::error::ClientError;
 use crate::MaxClient;
@@ -229,5 +233,545 @@ impl<'a> StoriesApi<'a> {
             blacklist_ids,
         };
         self.client.raw_rpc_unit(Opcode::StoriesEdit, &req).await
+    }
+
+    /// Build and validate a `STORY_REPLY` envelope for confirmed owner types
+    /// without emitting an unconfirmed wire opcode when unavailable.
+    pub fn prepare_story_reply(
+        &self,
+        draft: StoryReplyDraft,
+    ) -> Result<StoryReplyDraft, StorySegmentError> {
+        draft.validate()?;
+        Ok(draft)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0.62.0 · Story publishing, segments, replies & local feed (STORY-01..05)
+// ---------------------------------------------------------------------------
+
+/// Segment metadata from MAX `26.46.0` `story_publish` migration (`STORY-01`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct StorySegmentSpec {
+    pub is_sequential_upload: bool,
+    pub start_fraction: f32,
+    pub end_fraction: f32,
+}
+
+impl Default for StorySegmentSpec {
+    fn default() -> Self {
+        Self {
+            is_sequential_upload: false,
+            start_fraction: 0.0,
+            end_fraction: 1.0,
+        }
+    }
+}
+
+impl StorySegmentSpec {
+    pub fn validate(&self) -> Result<(), StorySegmentError> {
+        if !self.start_fraction.is_finite()
+            || !self.end_fraction.is_finite()
+            || self.start_fraction < 0.0
+            || self.end_fraction > 1.0
+            || self.start_fraction >= self.end_fraction
+        {
+            return Err(StorySegmentError::InvalidSegments {
+                reason: format!(
+                    "expected 0.0 <= start_fraction ({}) < end_fraction ({}) <= 1.0",
+                    self.start_fraction, self.end_fraction
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Typed story media payload validated before hitting the network (`STORY-01`).
+#[derive(Debug, Clone)]
+pub enum StoryMedia {
+    Photo {
+        media: rmpv::Value,
+    },
+    Video {
+        media: rmpv::Value,
+        segment: StorySegmentSpec,
+    },
+}
+
+impl StoryMedia {
+    pub fn validate(&self) -> Result<(), StorySegmentError> {
+        match self {
+            StoryMedia::Photo { media } => {
+                if media.is_nil() {
+                    return Err(StorySegmentError::Preparation {
+                        reason: "photo media payload is empty".into(),
+                    });
+                }
+                Ok(())
+            }
+            StoryMedia::Video { media, segment } => {
+                if media.is_nil() {
+                    return Err(StorySegmentError::Preparation {
+                        reason: "video media payload is empty".into(),
+                    });
+                }
+                segment.validate()
+            }
+        }
+    }
+
+    pub fn into_value(self) -> rmpv::Value {
+        match self {
+            StoryMedia::Photo { media } | StoryMedia::Video { media, .. } => media,
+        }
+    }
+
+    pub fn segment(&self) -> Option<StorySegmentSpec> {
+        match self {
+            StoryMedia::Photo { .. } => None,
+            StoryMedia::Video { segment, .. } => Some(*segment),
+        }
+    }
+}
+
+/// Story audience settings mapped to Android bit mask + optional blacklist (`STORY-01`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoryAudience {
+    All,
+    Contacts,
+    Except(Vec<i64>),
+    CustomMask {
+        settings: i32,
+        blacklist_ids: Vec<i64>,
+    },
+}
+
+impl StoryAudience {
+    pub fn to_wire(&self) -> (i32, Vec<i64>) {
+        match self {
+            StoryAudience::All => (0, Vec::new()),
+            StoryAudience::Contacts => (1, Vec::new()),
+            StoryAudience::Except(ids) => (2, ids.clone()),
+            StoryAudience::CustomMask {
+                settings,
+                blacklist_ids,
+            } => (*settings, blacklist_ids.clone()),
+        }
+    }
+}
+
+/// Typed segment-upload and story-builder error hierarchy (`STORY-02a`).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum StorySegmentError {
+    #[error("missing story draft")]
+    MissingDraft,
+    #[error("invalid story segments: {reason}")]
+    InvalidSegments { reason: String },
+    #[error("unexpected story status: {status}")]
+    UnexpectedStatus { status: String },
+    #[error("story preparation failed: {reason}")]
+    Preparation { reason: String },
+    #[error("story upload failed at segment {index}: {reason}")]
+    Upload { index: usize, reason: String },
+    #[error("incomplete sequential upload: {completed}/{total} segments finished")]
+    IncompleteUpload { completed: usize, total: usize },
+}
+
+/// Outcome of a single item in a partial batch story publish (`STORY-05`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoryPublishItemResult {
+    Published { cid: i64, story_id: i64 },
+    Failed { cid: i64, error: String },
+}
+
+/// Draft-preserving typed builder for MAX 26.45 `STORIES_SEND` (`STORY-01`, `STORY-02`).
+#[derive(Debug, Clone)]
+pub struct StoryBuilder {
+    pub account_id: i64,
+    pub cid: i64,
+    pub media: Option<StoryMedia>,
+    pub expiration: StoryTtl,
+    pub audience: StoryAudience,
+    pub layers: Vec<StoryLayer>,
+    pub upload_url_expires_at_ms: Option<i64>,
+}
+
+impl StoryBuilder {
+    pub fn new(account_id: i64, cid: i64, expiration: StoryTtl) -> Self {
+        Self {
+            account_id,
+            cid,
+            media: None,
+            expiration,
+            audience: StoryAudience::All,
+            layers: Vec::new(),
+            upload_url_expires_at_ms: None,
+        }
+    }
+
+    pub fn media(mut self, media: StoryMedia) -> Self {
+        self.media = Some(media);
+        self
+    }
+
+    pub fn audience(mut self, audience: StoryAudience) -> Self {
+        self.audience = audience;
+        self
+    }
+
+    pub fn layer(mut self, layer: StoryLayer) -> Self {
+        self.layers.push(layer);
+        self
+    }
+
+    pub fn upload_url_expires_at_ms(mut self, expires_at_ms: i64) -> Self {
+        self.upload_url_expires_at_ms = Some(expires_at_ms);
+        self
+    }
+
+    /// Validate before network I/O; does not consume `self` so drafts survive failures.
+    pub fn validate(&self, now_ms: i64) -> Result<(), StorySegmentError> {
+        let Some(media) = &self.media else {
+            return Err(StorySegmentError::MissingDraft);
+        };
+        media.validate()?;
+        if let Some(exp) = self.upload_url_expires_at_ms {
+            if exp <= now_ms {
+                return Err(StorySegmentError::UnexpectedStatus {
+                    status: "upload_url_expired".into(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Produce a wire `StoryDraft` while keeping this builder intact for retries.
+    pub fn build_draft(&self, now_ms: i64) -> Result<StoryDraft, StorySegmentError> {
+        self.validate(now_ms)?;
+        let Some(media) = &self.media else {
+            return Err(StorySegmentError::MissingDraft);
+        };
+        let (settings, blacklist_ids) = self.audience.to_wire();
+        Ok(StoryDraft {
+            cid: self.cid,
+            settings,
+            media: media.clone().into_value(),
+            expiration: self.expiration,
+            layers: self.layers.clone(),
+            blacklist_ids,
+        })
+    }
+
+    /// Publish via `StoriesApi::send_batch`, keeping the draft on error.
+    pub async fn publish(
+        &self,
+        api: &StoriesApi<'_>,
+        now_ms: i64,
+    ) -> Result<StoriesBatchResponse, ClientError> {
+        let draft = self
+            .build_draft(now_ms)
+            .map_err(|e| ClientError::InvalidArgument(e.to_string()))?;
+        api.send_batch(vec![draft]).await
+    }
+}
+
+/// Sequential segment upload tracker behind `stories-sequential-upload` (`STORY-02a`).
+#[cfg(feature = "stories-sequential-upload")]
+#[derive(Debug, Clone)]
+pub struct SequentialStoryUploadPlan {
+    pub account_id: i64,
+    pub cid: i64,
+    pub segments: Vec<StorySegmentSpec>,
+    completed: BTreeSet<usize>,
+}
+
+#[cfg(feature = "stories-sequential-upload")]
+impl SequentialStoryUploadPlan {
+    pub fn new(
+        account_id: i64,
+        cid: i64,
+        segments: Vec<StorySegmentSpec>,
+    ) -> Result<Self, StorySegmentError> {
+        if segments.is_empty() {
+            return Err(StorySegmentError::InvalidSegments {
+                reason: "segments cannot be empty".into(),
+            });
+        }
+        let mut prev_end = 0.0_f32;
+        for seg in &segments {
+            seg.validate()?;
+            if seg.start_fraction < prev_end - f32::EPSILON {
+                return Err(StorySegmentError::InvalidSegments {
+                    reason: format!(
+                        "overlapping sequential segment: start {} < prev_end {}",
+                        seg.start_fraction, prev_end
+                    ),
+                });
+            }
+            prev_end = seg.end_fraction;
+        }
+        Ok(Self {
+            account_id,
+            cid,
+            segments,
+            completed: BTreeSet::new(),
+        })
+    }
+
+    pub fn completed_count(&self) -> usize {
+        self.completed.len()
+    }
+
+    pub fn remaining_indices(&self) -> Vec<usize> {
+        (0..self.segments.len())
+            .filter(|i| !self.completed.contains(i))
+            .collect()
+    }
+
+    pub fn mark_uploaded(
+        &mut self,
+        active_account_id: i64,
+        index: usize,
+    ) -> Result<(), StorySegmentError> {
+        if active_account_id != self.account_id {
+            return Err(StorySegmentError::UnexpectedStatus {
+                status: "account_switched".into(),
+            });
+        }
+        if index >= self.segments.len() {
+            return Err(StorySegmentError::InvalidSegments {
+                reason: format!("segment index {index} out of range"),
+            });
+        }
+        self.completed.insert(index);
+        Ok(())
+    }
+
+    pub fn rollback(&mut self) {
+        self.completed.clear();
+    }
+
+    pub fn finish(&self, active_account_id: i64) -> Result<(), StorySegmentError> {
+        if active_account_id != self.account_id {
+            return Err(StorySegmentError::UnexpectedStatus {
+                status: "account_switched".into(),
+            });
+        }
+        if self.completed.len() < self.segments.len() {
+            return Err(StorySegmentError::IncompleteUpload {
+                completed: self.completed.len(),
+                total: self.segments.len(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Validated `STORY_REPLY` request for confirmed owner types (`STORY-03`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoryReplyDraft {
+    pub owner: StoryOwner,
+    pub story_id: i64,
+    pub chat_id: i64,
+    pub dialog_available: bool,
+    pub story_closed: bool,
+    pub text: String,
+}
+
+impl StoryReplyDraft {
+    pub fn validate(&self) -> Result<(), StorySegmentError> {
+        if self.story_closed {
+            return Err(StorySegmentError::UnexpectedStatus {
+                status: "story_closed".into(),
+            });
+        }
+        if !self.dialog_available || self.chat_id == 0 {
+            return Err(StorySegmentError::UnexpectedStatus {
+                status: "dialog_unavailable".into(),
+            });
+        }
+        if self.text.trim().is_empty() {
+            return Err(StorySegmentError::Preparation {
+                reason: "reply text cannot be empty".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Account-scoped local story feed aggregating pages and updates (`STORY-04`).
+#[derive(Debug, Default)]
+pub struct StoryFeedStore {
+    stories: BTreeMap<(i64, i64), Story>,
+    deleted: BTreeSet<(i64, i64)>,
+}
+
+impl StoryFeedStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn upsert_page(&mut self, account_id: i64, items: Vec<Story>, now_ms: i64) {
+        for story in items {
+            let key = (account_id, story.id);
+            if self.deleted.contains(&key) {
+                continue;
+            }
+            if story.expire_at.is_some_and(|exp| exp <= now_ms) {
+                self.stories.remove(&key);
+                continue;
+            }
+            self.stories.insert(key, story);
+        }
+    }
+
+    pub fn mark_deleted(&mut self, account_id: i64, story_id: i64) {
+        let key = (account_id, story_id);
+        self.deleted.insert(key);
+        self.stories.remove(&key);
+    }
+
+    pub fn prune_expired(&mut self, now_ms: i64) -> usize {
+        let before = self.stories.len();
+        self.stories
+            .retain(|_, s| s.expire_at.is_none_or(|exp| exp > now_ms));
+        before.saturating_sub(self.stories.len())
+    }
+
+    pub fn active_for_account(&self, account_id: i64, now_ms: i64) -> Vec<&Story> {
+        self.stories
+            .range((account_id, i64::MIN)..=(account_id, i64::MAX))
+            .filter_map(|(_, s)| {
+                if s.expire_at.is_some_and(|exp| exp <= now_ms) {
+                    None
+                } else {
+                    Some(s)
+                }
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_ttl() -> StoryTtl {
+        StoryTtl::Hours24
+    }
+
+    #[test]
+    fn story_01_validates_segment_fractions_and_preserves_draft_on_error() {
+        let bad = StorySegmentSpec {
+            is_sequential_upload: true,
+            start_fraction: 0.7,
+            end_fraction: 0.3,
+        };
+        assert!(matches!(
+            bad.validate(),
+            Err(StorySegmentError::InvalidSegments { .. })
+        ));
+        let nan = StorySegmentSpec {
+            is_sequential_upload: true,
+            start_fraction: f32::NAN,
+            end_fraction: 1.0,
+        };
+        assert!(matches!(
+            nan.validate(),
+            Err(StorySegmentError::InvalidSegments { .. })
+        ));
+
+        let expired = StoryBuilder::new(1, 100, sample_ttl())
+            .media(StoryMedia::Photo {
+                media: rmpv::Value::String("photo_token".into()),
+            })
+            .upload_url_expires_at_ms(500);
+        assert!(matches!(
+            expired.build_draft(500),
+            Err(StorySegmentError::UnexpectedStatus { status }) if status == "upload_url_expired"
+        ));
+        // Draft stays intact after validation failure.
+        assert!(expired.media.is_some());
+        assert_eq!(expired.cid, 100);
+    }
+
+    #[cfg(feature = "stories-sequential-upload")]
+    #[test]
+    fn story_02a_sequential_upload_resumes_and_guards_account_switch() {
+        let segs = vec![
+            StorySegmentSpec {
+                is_sequential_upload: true,
+                start_fraction: 0.0,
+                end_fraction: 0.5,
+            },
+            StorySegmentSpec {
+                is_sequential_upload: true,
+                start_fraction: 0.5,
+                end_fraction: 1.0,
+            },
+        ];
+        let mut plan = SequentialStoryUploadPlan::new(42, 7, segs).unwrap();
+        plan.mark_uploaded(42, 0).unwrap();
+        assert_eq!(plan.remaining_indices(), vec![1]);
+        assert!(matches!(
+            plan.finish(42),
+            Err(StorySegmentError::IncompleteUpload {
+                completed: 1,
+                total: 2
+            })
+        ));
+        assert!(matches!(
+            plan.mark_uploaded(99, 1),
+            Err(StorySegmentError::UnexpectedStatus { status }) if status == "account_switched"
+        ));
+        plan.mark_uploaded(42, 1).unwrap();
+        assert!(plan.finish(42).is_ok());
+    }
+
+    #[test]
+    fn story_03_04_reply_guards_and_feed_expiration() {
+        let closed = StoryReplyDraft {
+            owner: StoryOwner {
+                owner_id: 1,
+                kind: max_proto::payload::StoryOwnerKind::USER,
+            },
+            story_id: 10,
+            chat_id: 20,
+            dialog_available: true,
+            story_closed: true,
+            text: "hi".into(),
+        };
+        assert!(matches!(
+            closed.validate(),
+            Err(StorySegmentError::UnexpectedStatus { status }) if status == "story_closed"
+        ));
+
+        let mut feed = StoryFeedStore::new();
+        let active = Story {
+            id: 1,
+            expire_at: Some(2_000),
+            ..Default::default()
+        };
+        let expired = Story {
+            id: 2,
+            expire_at: Some(1_000),
+            ..Default::default()
+        };
+        feed.upsert_page(7, vec![active, expired], 1_500);
+        assert_eq!(feed.active_for_account(7, 1_500).len(), 1);
+        feed.mark_deleted(7, 1);
+        assert_eq!(feed.active_for_account(7, 1_500).len(), 0);
+        // Late page does not resurrect deleted story.
+        feed.upsert_page(
+            7,
+            vec![Story {
+                id: 1,
+                expire_at: Some(3_000),
+                ..Default::default()
+            }],
+            1_500,
+        );
+        assert_eq!(feed.active_for_account(7, 1_500).len(), 0);
     }
 }
