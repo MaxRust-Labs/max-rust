@@ -409,7 +409,11 @@ impl AttachReadyTracker {
 
     /// Check readiness strictly within `expected_account_id`.
     /// Returns `Some(Ok(()))` if ready, `Some(Err(reason))` if failed, `None` if pending.
-    pub fn poll_status(&self, expected_account_id: i64, attach_id: i64) -> Option<Result<(), String>> {
+    pub fn poll_status(
+        &self,
+        expected_account_id: i64,
+        attach_id: i64,
+    ) -> Option<Result<(), String>> {
         let key = (expected_account_id, attach_id);
         if let Some(err) = self.errors.get(&key) {
             return Some(Err(err.clone()));
@@ -422,7 +426,7 @@ impl AttachReadyTracker {
 
     pub fn clear_account(&mut self, account_id: i64) {
         self.ready.retain(|(acc, _)| *acc != account_id);
-        self.errors.retain(|(acc, _)| *acc != account_id);
+        self.errors.retain(|&(acc, _), _| acc != account_id);
     }
 }
 
@@ -480,11 +484,19 @@ pub fn adaptive_transfer_timeout(
 /// Parsed upload response distinguishing valid tokens from HTTP-200 error bodies (`MEDX-05a`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedUploadToken {
-    Photo { token: String },
-    Video { id: Option<i64>, token: Option<String> },
+    Photo {
+        token: String,
+    },
+    Video {
+        id: Option<i64>,
+        token: Option<String>,
+    },
 }
 
-pub fn parse_upload_response_json(body: &str, is_video: bool) -> Result<ParsedUploadToken, ClientError> {
+pub fn parse_upload_response_json(
+    body: &str,
+    is_video: bool,
+) -> Result<ParsedUploadToken, ClientError> {
     let val: serde_json::Value = serde_json::from_str(body)
         .map_err(|e| ClientError::InvalidArgument(format!("invalid upload JSON: {e}")))?;
     if let Some(err_msg) = val.get("error_msg").and_then(|v| v.as_str()) {
@@ -507,7 +519,10 @@ pub fn parse_upload_response_json(body: &str, is_video: bool) -> Result<ParsedUp
         } else {
             &val
         };
-        let id = obj.get("videoId").or_else(|| obj.get("id")).and_then(|v| v.as_i64());
+        let id = obj
+            .get("videoId")
+            .or_else(|| obj.get("id"))
+            .and_then(|v| v.as_i64());
         let token = obj.get("token").and_then(|v| v.as_str()).map(str::to_owned);
         if id.is_none() && token.as_deref().is_none_or(str::is_empty) {
             return Err(ClientError::InvalidArgument(
@@ -573,15 +588,16 @@ pub fn sanitize_header_param(raw: &str) -> String {
 /// Produce a safe single-segment filename for disk storage, separate from display names.
 pub fn sanitize_disk_filename(display_name: &str) -> String {
     let repaired = repair_latin1_mojibake(display_name);
-    let base = repaired
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("file")
-        .trim();
+    let base = repaired.rsplit(['/', '\\']).next().unwrap_or("file").trim();
     let cleaned: String = base
         .chars()
         .map(|c| {
-            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | ';') {
+            if c.is_control()
+                || matches!(
+                    c,
+                    '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | ';'
+                )
+            {
                 '_'
             } else {
                 c
@@ -747,7 +763,10 @@ mod tests {
         let mut thr = MonotonicProgressThrottle::new(Duration::from_millis(100));
         assert_eq!(thr.record(50, 200, now), Some(50));
         assert_eq!(thr.record(40, 200, now + Duration::from_millis(10)), None);
-        assert_eq!(thr.record(200, 200, now + Duration::from_millis(20)), Some(200));
+        assert_eq!(
+            thr.record(200, 200, now + Duration::from_millis(20)),
+            Some(200)
+        );
     }
 
     #[test]
@@ -795,10 +814,7 @@ mod tests {
         assert_eq!(repair_latin1_mojibake(&mojibake), "привет.txt");
         assert_eq!(repair_latin1_mojibake("привет.txt"), "привет.txt");
 
-        assert_eq!(
-            sanitize_header_param("a\"b\r\nc;d\\e"),
-            "abcde"
-        );
+        assert_eq!(sanitize_header_param("a\"b\r\nc;d\\e"), "abcde");
         assert_eq!(
             sanitize_disk_filename("../../bad:name?.pdf"),
             "bad_name_.pdf"
@@ -819,7 +835,9 @@ mod tests {
         let f2 = dir.join("stale.tmp");
         std::fs::write(&f2, b"abcdef").unwrap();
         let sched = UploadsCleanupScheduler::new(&dir, Duration::ZERO);
-        let rep = sched.sweep(SystemTime::now() + Duration::from_secs(1)).unwrap();
+        let rep = sched
+            .sweep(SystemTime::now() + Duration::from_secs(1))
+            .unwrap();
         assert_eq!(rep.files_removed, 1);
         assert_eq!(rep.bytes_reclaimed, 6);
         let _ = std::fs::remove_dir_all(&dir);

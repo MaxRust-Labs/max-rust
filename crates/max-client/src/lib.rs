@@ -1,6 +1,7 @@
 pub mod api;
 pub mod cache;
 pub mod call_runtime;
+pub mod client_state;
 pub mod config;
 #[cfg(feature = "e2ee")]
 pub mod e2ee;
@@ -52,6 +53,12 @@ pub use call_runtime::{
     NullCallHandle, RelayOnlyPolicy, RelayTransportFactory, SessionJoinOutcome, TurnProxyRelay,
     TurnTransport, TurnUri, VideoFrame, VideoSink, VideoSource,
 };
+pub use client_state::{
+    build_fts5_prefix_query, chunk_ids_for_hydration, should_confirm_remote_delete,
+    should_rank_fts5_query, ChatScrollMemory, DraftKey, DraftRecord, DraftStore, GhostReadEntry,
+    GhostReadStore, ImplicitRevealAction, MessageRanges, PrivacyReadPolicy, ReadGateDecision,
+    ScrollAnchor, TimeRange, FTS_HYDRATE_CHUNK_SIZE, HISTORY_SETTLE_WINDOW_MS, MIN_RANKED_TERM_LEN,
+};
 pub use config::{ClientConfig, MaxClientBuilder, ResourceProfile};
 pub use error::ClientError;
 pub use media_cache::{
@@ -69,7 +76,7 @@ pub use media_pipeline::{
 };
 pub use outbox::{
     classify_send_backpressure, BlastDeadLetter, BlastQueue, NewChatRateLimiter,
-    NewChatWindowLimits, OutboxDagNode, OutboxDagQueue, OutboxJobKind, OutboxJobState,
+    NewChatWindowLimits, OutboxDagNode, OutboxDagQueue, OutboxJobKind, OutboxJobState, OutboxScope,
     OutboxSnapshot, ScheduledSendItem, ScheduledSendQueue, SendBackpressureKind, TerminalOutcome,
 };
 pub use store::{MemoryStore, SessionRecord, SessionStore, StoreError};

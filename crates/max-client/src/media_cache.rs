@@ -28,7 +28,12 @@ pub type StoreBoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub fn deterministic_cache_key(category: CacheCategory, logical_id: &str) -> String {
     let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
     let mut h2: u64 = 0x9e37_79b9_7f4a_7c15;
-    for b in category.dir_name().bytes().chain(std::iter::once(b':')).chain(logical_id.bytes()) {
+    for b in category
+        .dir_name()
+        .bytes()
+        .chain(std::iter::once(b':'))
+        .chain(logical_id.bytes())
+    {
         h1 ^= b as u64;
         h1 = h1.wrapping_mul(0x0100_0000_01b3);
         h2 ^= (b as u64).rotate_left(13);
@@ -158,7 +163,9 @@ impl MediaCache {
     }
 
     fn keep_path(&self, key: &str) -> PathBuf {
-        self.root.join(CacheCategory::KeptMedia.dir_name()).join(format!("keep_{key}"))
+        self.root
+            .join(CacheCategory::KeptMedia.dir_name())
+            .join(format!("keep_{key}"))
     }
 
     /// Look up an existing cached file and bump its LRU access sequence.
@@ -311,7 +318,11 @@ impl MediaCache {
 
     /// Save media for a deleted message in the pinned `keep_` region (`DeletedMediaKeeper`, `MEDX-07`).
     /// Never evicts LRU entries and never fails normal cache operations when full.
-    pub async fn keep_media(&self, logical_id: &str, bytes: &[u8]) -> Result<KeepOutcome, ClientError> {
+    pub async fn keep_media(
+        &self,
+        logical_id: &str,
+        bytes: &[u8],
+    ) -> Result<KeepOutcome, ClientError> {
         let size = bytes.len() as u64;
         if size > self.config.max_single_file_bytes {
             return Ok(KeepOutcome::ExceedsSingleFileLimit);
@@ -319,7 +330,10 @@ impl MediaCache {
         let key = deterministic_cache_key(CacheCategory::KeptMedia, logical_id);
         let mut st = self.state.lock().await;
         let existing_sz = st.kept.get(&key).map(|e| e.size).unwrap_or(0);
-        let projected = st.keep_bytes.saturating_sub(existing_sz).saturating_add(size);
+        let projected = st
+            .keep_bytes
+            .saturating_sub(existing_sz)
+            .saturating_add(size);
         if projected > self.config.max_keep_bytes {
             return Ok(KeepOutcome::RegionFull {
                 used_bytes: st.keep_bytes,
@@ -352,7 +366,10 @@ impl MediaCache {
     pub async fn get_kept(&self, logical_id: &str) -> Option<PathBuf> {
         let key = deterministic_cache_key(CacheCategory::KeptMedia, logical_id);
         let st = self.state.lock().await;
-        st.kept.get(&key).filter(|e| e.path.exists()).map(|e| e.path.clone())
+        st.kept
+            .get(&key)
+            .filter(|e| e.path.exists())
+            .map(|e| e.path.clone())
     }
 
     /// Compute size breakdown across all categories (`CacheJanitor`, `MEDX-08`).
@@ -469,15 +486,16 @@ pub fn validate_resume_response(
     let cr = content_range.ok_or_else(|| {
         ClientError::InvalidArgument("missing Content-Range header on resume".to_owned())
     })?;
-    let rest = cr.trim().strip_prefix("bytes ").ok_or_else(|| {
-        ClientError::InvalidArgument("invalid Content-Range unit".to_owned())
-    })?;
-    let (range_part, _) = rest.split_once('/').ok_or_else(|| {
-        ClientError::InvalidArgument("invalid Content-Range format".to_owned())
-    })?;
-    let (start_s, _) = range_part.split_once('-').ok_or_else(|| {
-        ClientError::InvalidArgument("invalid Content-Range start".to_owned())
-    })?;
+    let rest = cr
+        .trim()
+        .strip_prefix("bytes ")
+        .ok_or_else(|| ClientError::InvalidArgument("invalid Content-Range unit".to_owned()))?;
+    let (range_part, _) = rest
+        .split_once('/')
+        .ok_or_else(|| ClientError::InvalidArgument("invalid Content-Range format".to_owned()))?;
+    let (start_s, _) = range_part
+        .split_once('-')
+        .ok_or_else(|| ClientError::InvalidArgument("invalid Content-Range start".to_owned()))?;
     let start: u64 = start_s.parse().map_err(|_| {
         ClientError::InvalidArgument("invalid Content-Range numeric start".to_owned())
     })?;
@@ -491,7 +509,11 @@ pub fn validate_resume_response(
 
 /// Abstract blob store allowing local disk or optional S3/MinIO/R2 backends (`MEDX-09`).
 pub trait ObjectStore: Send + Sync {
-    fn put<'a>(&'a self, key: &'a str, bytes: &'a [u8]) -> StoreBoxFuture<'a, Result<(), ClientError>>;
+    fn put<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: &'a [u8],
+    ) -> StoreBoxFuture<'a, Result<(), ClientError>>;
     fn get<'a>(&'a self, key: &'a str) -> StoreBoxFuture<'a, Result<Option<Vec<u8>>, ClientError>>;
     fn delete<'a>(&'a self, key: &'a str) -> StoreBoxFuture<'a, Result<(), ClientError>>;
 }
@@ -518,7 +540,11 @@ impl LocalDiskObjectStore {
 }
 
 impl ObjectStore for LocalDiskObjectStore {
-    fn put<'a>(&'a self, key: &'a str, bytes: &'a [u8]) -> StoreBoxFuture<'a, Result<(), ClientError>> {
+    fn put<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: &'a [u8],
+    ) -> StoreBoxFuture<'a, Result<(), ClientError>> {
         Box::pin(async move {
             let target = self.object_path(key)?;
             let tmp = target.with_extension(format!(
@@ -633,10 +659,7 @@ impl CallSoundManifest {
 
     /// Resolve a remote sound key or fall back safely to the bundled local sound name.
     pub fn resolve_or_fallback<'a>(&'a self, key: &'a str) -> &'a str {
-        self.sounds
-            .get(key)
-            .map(|e| e.url.as_str())
-            .unwrap_or(key)
+        self.sounds.get(key).map(|e| e.url.as_str()).unwrap_or(key)
     }
 }
 
@@ -727,15 +750,30 @@ mod tests {
         store.delete("a/b.bin").await.unwrap();
         assert_eq!(store.get("a/b.bin").await.unwrap(), None);
 
-        assert!(validate_resume_response(100, Some("\"e1\""), Some("bytes 100-199/500"), Some("\"e1\"")).is_ok());
-        assert!(validate_resume_response(100, Some("\"e1\""), Some("bytes 100-199/500"), Some("\"e2\"")).is_err());
+        assert!(validate_resume_response(
+            100,
+            Some("\"e1\""),
+            Some("bytes 100-199/500"),
+            Some("\"e1\"")
+        )
+        .is_ok());
+        assert!(validate_resume_response(
+            100,
+            Some("\"e1\""),
+            Some("bytes 100-199/500"),
+            Some("\"e2\"")
+        )
+        .is_err());
 
         let good_sha = "a".repeat(64);
         let manifest_json = format!(
             r#"{{"sounds":{{"finished":{{"url":"https://cdn.example/fin.ogg","sha256":"{good_sha}"}}}}}}"#
         );
         let m = CallSoundManifest::parse_and_validate(&manifest_json).unwrap();
-        assert_eq!(m.resolve_or_fallback("finished"), "https://cdn.example/fin.ogg");
+        assert_eq!(
+            m.resolve_or_fallback("finished"),
+            "https://cdn.example/fin.ogg"
+        );
         assert_eq!(m.resolve_or_fallback("busy"), "busy");
 
         let bad_json = r#"{"sounds":{"busy":{"url":"http://cdn.example/b.ogg","sha256":"abc"}}}"#;

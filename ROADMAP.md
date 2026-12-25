@@ -4,7 +4,7 @@
 
 Standalone Rust SDK for MAX Mobile. MaxGram and MaxCLI use it directly. Official MAX, SDK and application versions change independently.
 
-**[v0.40.0](CHANGELOG.md)** · [0.2.0](docs/sdk-0.2.md) · [MaxGram](https://github.com/MaxRust-Labs/max-android/blob/main/ROADMAP.md)
+**[v0.45.0](CHANGELOG.md)** · [0.2.0](docs/sdk-0.2.md) · [MaxGram](https://github.com/MaxRust-Labs/max-android/blob/main/ROADMAP.md)
 
 A shared topic links related checks. The SDK milestone does not set a minimum dependency version. Test the pinned tag first. MaxGram releases independently. Keep the SDK tag and Cargo.lock unchanged for UI, navigation and local state changes. If Rust already supports the operation, extend the bridge in max-android and rebuild Kotlin bindings and .so from one revision. A new MaxRust tag is needed only for a confirmed SDK gap or defect with no suitable existing tag.
 
@@ -51,6 +51,11 @@ Steps below are planned increments leading to each minor. Tags identify releases
 | 0.38.0 | [0.38.0 · Remaining opcodes and version catalog](docs/roadmap/0.38.0.md) | — |
 | 0.39.0 | [0.39.0 · Native bots and mini-app helpers](docs/roadmap/0.39.0.md) | — |
 | 0.40.0 | [0.40.0 · OK call signaling and WS2 codec](docs/roadmap/0.40.0.md) | — |
+| 0.41.0 | [0.41.0 · MAX 26.46.1 baselines, portable `call-runtime` & TURN-over-proxy](docs/roadmap/0.41.0.md) | — |
+| 0.42.0 | [0.42.0 · Pure-Rust media pipeline](docs/roadmap/0.42.0.md) | — |
+| 0.43.0 | [0.43.0 · Disk LRU `MediaCache` and `ObjectStore`](docs/roadmap/0.43.0.md) | — |
+| 0.44.0 | [0.44.0 · Outbox v2 DAG and send scheduler](docs/roadmap/0.44.0.md) | — |
+| 0.45.0 | [0.45.0 · Client state, privacy read gate and FTS5 helpers](docs/roadmap/0.45.0.md) | — |
 | 0.34.1–0.34.6 | [1.0.0 · Stable public API](docs/roadmap/1.0.0.md) | [1.0.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/1.0.0.md) |
 
 ## Change policy

@@ -452,10 +452,10 @@ impl TurnProxyRelay {
     ) -> Result<Self, ClientError> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
-            .map_err(|e| ClientError::Transport(e.to_string().into()))?;
+            .map_err(|e| ClientError::Transport(max_transport_native::TransportError::Io(e)))?;
         let local_addr = listener
             .local_addr()
-            .map_err(|e| ClientError::Transport(e.to_string().into()))?;
+            .map_err(|e| ClientError::Transport(max_transport_native::TransportError::Io(e)))?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let active_conns = Arc::new(AtomicU64::new(0));
         let conns_ref = Arc::clone(&active_conns);
@@ -476,6 +476,7 @@ impl TurnProxyRelay {
                         let endpoint = Endpoint {
                             host: target.host.clone(),
                             port: target.port,
+                            connect_timeout,
                         };
                         let proxy_clone = proxy.clone();
                         let mut conn_shutdown = rx.clone();
@@ -521,10 +522,10 @@ impl TurnProxyRelay {
         }
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
-            .map_err(|e| ClientError::Transport(e.to_string().into()))?;
+            .map_err(|e| ClientError::Transport(max_transport_native::TransportError::Io(e)))?;
         let local_addr = listener
             .local_addr()
-            .map_err(|e| ClientError::Transport(e.to_string().into()))?;
+            .map_err(|e| ClientError::Transport(max_transport_native::TransportError::Io(e)))?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let active_conns = Arc::new(AtomicU64::new(0));
         let conns_ref = Arc::clone(&active_conns);
@@ -581,7 +582,7 @@ impl TurnProxyRelay {
     }
 
     pub async fn close(mut self) {
-        drop(self.shutdown_tx.send(true));
+        self.shutdown_tx.send_replace(true);
         if let Some(handle) = self.task.take() {
             drop(handle.await);
         }
@@ -590,7 +591,7 @@ impl TurnProxyRelay {
 
 impl Drop for TurnProxyRelay {
     fn drop(&mut self) {
-        drop(self.shutdown_tx.send(true));
+        self.shutdown_tx.send_replace(true);
         if let Some(handle) = self.task.take() {
             handle.abort();
         }
@@ -780,21 +781,16 @@ mod tests {
     #[test]
     fn relay_only_policy_blocks_stun_and_non_relay_candidates() {
         let policy = RelayOnlyPolicy::default();
-        assert_eq!(
-            policy.allow_candidate("candidate:1 1 udp 2122260223 192.0.2.1 5000 typ host"),
-            Ok(false)
-        );
-        assert_eq!(
-            policy.allow_candidate("candidate:2 1 udp 1686052607 198.51.100.2 5001 typ srflx"),
-            Ok(false)
-        );
-        assert_eq!(
-            policy.allow_candidate("candidate:3 1 tcp 41885439 203.0.113.5 3478 typ relay"),
-            Ok(true)
-        );
+        assert!(!policy
+            .allow_candidate("candidate:1 1 udp 2122260223 192.0.2.1 5000 typ host")
+            .unwrap());
+        assert!(!policy
+            .allow_candidate("candidate:2 1 udp 1686052607 198.51.100.2 5001 typ srflx")
+            .unwrap());
         assert!(policy
-            .allow_candidate("candidate:bad-no-typ")
-            .is_err());
+            .allow_candidate("candidate:3 1 tcp 41885439 203.0.113.5 3478 typ relay")
+            .unwrap());
+        assert!(policy.allow_candidate("candidate:bad-no-typ").is_err());
         assert!(policy
             .validate_ice_servers(&["stun:stun.example.com:3478".to_owned()])
             .is_err());

@@ -24,10 +24,16 @@ pub enum OutboxJobKind {
 /// Terminal outcome recorded persistently so disconnected writes are never silently duplicated.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TerminalOutcome {
-    Sent { server_message_id: Option<i64> },
-    Failed { reason: String },
+    Sent {
+        server_message_id: Option<i64>,
+    },
+    Failed {
+        reason: String,
+    },
     /// Socket dropped after bytes were written; caller MUST reconcile instead of auto-retrying.
-    Unknown { reason: String },
+    Unknown {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +53,14 @@ impl OutboxJobState {
     pub fn is_sent(&self) -> bool {
         matches!(self, Self::Completed(TerminalOutcome::Sent { .. }))
     }
+}
+
+/// Target account, session epoch, and chat lane for an outbox DAG node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxScope {
+    pub account_id: i64,
+    pub session_epoch: u64,
+    pub chat_id: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,14 +133,17 @@ impl OutboxDagQueue {
     /// Enqueue a DAG node strictly scoped to `(account_id, session_epoch, chat_id)`.
     pub fn enqueue(
         &mut self,
-        account_id: i64,
-        session_epoch: u64,
-        chat_id: i64,
+        scope: OutboxScope,
         cid: i64,
         kind: OutboxJobKind,
         depends_on: Vec<u64>,
         retry_budget: u32,
     ) -> Result<u64, ClientError> {
+        let OutboxScope {
+            account_id,
+            session_epoch,
+            chat_id,
+        } = scope;
         for &dep in &depends_on {
             let Some(parent) = self.nodes.get(&dep) else {
                 return Err(ClientError::InvalidArgument(format!(
@@ -169,11 +186,9 @@ impl OutboxDagQueue {
                     && n.session_epoch == session_epoch
                     && matches!(n.state, OutboxJobState::Pending)
                     && !self.wedged_chats.contains(&(n.account_id, n.chat_id))
-                    && n.depends_on.iter().all(|dep| {
-                        self.nodes
-                            .get(dep)
-                            .is_some_and(|p| p.state.is_sent())
-                    })
+                    && n.depends_on
+                        .iter()
+                        .all(|dep| self.nodes.get(dep).is_some_and(|p| p.state.is_sent()))
             })
             .map(|n| n.id)?;
         let node = self.nodes.get_mut(&candidate_id)?;
@@ -505,9 +520,11 @@ mod tests {
         let mut q = OutboxDagQueue::new();
         let up = q
             .enqueue(
-                1,
-                10,
-                100,
+                OutboxScope {
+                    account_id: 1,
+                    session_epoch: 10,
+                    chat_id: 100,
+                },
                 1,
                 OutboxJobKind::MediaUpload {
                     local_ref: "photo.jpg".to_owned(),
@@ -518,9 +535,11 @@ mod tests {
             .unwrap();
         let send = q
             .enqueue(
-                1,
-                10,
-                100,
+                OutboxScope {
+                    account_id: 1,
+                    session_epoch: 10,
+                    chat_id: 100,
+                },
                 2,
                 OutboxJobKind::MediaSend {
                     caption: Some("hi".to_owned()),
@@ -531,9 +550,11 @@ mod tests {
             .unwrap();
         let neighbor = q
             .enqueue(
-                1,
-                10,
-                200,
+                OutboxScope {
+                    account_id: 1,
+                    session_epoch: 10,
+                    chat_id: 200,
+                },
                 3,
                 OutboxJobKind::Text {
                     text: "neighbor".to_owned(),
@@ -546,9 +567,11 @@ mod tests {
         // Cross-account dependency rejected.
         assert!(q
             .enqueue(
-                2,
-                10,
-                100,
+                OutboxScope {
+                    account_id: 2,
+                    session_epoch: 10,
+                    chat_id: 100,
+                },
                 4,
                 OutboxJobKind::Text {
                     text: "bad".to_owned()
@@ -582,10 +605,34 @@ mod tests {
     fn wedge_only_blocks_target_chat_and_backpressure_classifies() {
         let mut q = OutboxDagQueue::new();
         let c1 = q
-            .enqueue(1, 1, 10, 1, OutboxJobKind::Text { text: "a".to_owned() }, vec![], 0)
+            .enqueue(
+                OutboxScope {
+                    account_id: 1,
+                    session_epoch: 1,
+                    chat_id: 10,
+                },
+                1,
+                OutboxJobKind::Text {
+                    text: "a".to_owned(),
+                },
+                vec![],
+                0,
+            )
             .unwrap();
         let c2 = q
-            .enqueue(1, 1, 20, 2, OutboxJobKind::Text { text: "b".to_owned() }, vec![], 1)
+            .enqueue(
+                OutboxScope {
+                    account_id: 1,
+                    session_epoch: 1,
+                    chat_id: 20,
+                },
+                2,
+                OutboxJobKind::Text {
+                    text: "b".to_owned(),
+                },
+                vec![],
+                1,
+            )
             .unwrap();
 
         let j1 = q.pop_next_ready(1, 1).unwrap();
@@ -597,7 +644,12 @@ mod tests {
         // Neighbor chat 20 proceeds unaffected.
         let j2 = q.pop_next_ready(1, 1).unwrap();
         assert_eq!(j2.id, c2);
-        q.record_outcome(c2, TerminalOutcome::Sent { server_message_id: Some(99) });
+        q.record_outcome(
+            c2,
+            TerminalOutcome::Sent {
+                server_message_id: Some(99),
+            },
+        );
 
         q.unwedge_chat(1, 10);
         assert!(!q.is_chat_wedged(1, 10));

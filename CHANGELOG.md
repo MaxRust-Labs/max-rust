@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.45.0
+
+- **STATE-01–STATE-05 (`max-client::client_state`):** Added `GhostReadStore` / `PrivacyReadPolicy` separating `ghost_mode` (presence) and `anti_read` (auto `CHAT_MARK 50`), supporting `15 -> 0 -> 3` local unread tracking, explicit `reveal`/`reveal_all`, and `ReadGateDecision::RequireExplicitReveal` for implicit reveals such as poll voting; local-only `DraftStore` isolated by `(account_id, chat_id, post_id)` with deduplication, account switch memory wipe, and account deletion purge (no speculative draft opcodes); deferred `ChatScrollMemory` (`flush_on_close`); `MessageRanges` coverage algebra (`covers_window`, `coverage_of_fetch`, `clip_older`, `clip_newer`, `clip_around`) and `should_confirm_remote_delete` enforcing the 2-minute `HISTORY_SETTLE_WINDOW_MS`; and pure-Rust FTS5 helpers (`build_fts5_prefix_query`, `should_rank_fts5_query` with `MIN_RANKED_TERM_LEN = 3`, `chunk_ids_for_hydration` with `900`). SQLite schema stays at v7.
+
 ## 0.44.0
 
 - **OUTBOX-01–OUTBOX-05 (`max-client::outbox`):** Added account/epoch-isolated `OutboxDagQueue` (DAG dependencies for text, `upload -> send`, edit, delete; persistent `OutboxSnapshot`; in-flight restart recovery to `TerminalOutcome::Unknown` preventing silent duplicates; per-chat `wedge_chat`/`unwedge_chat` and cascading `abort`), `classify_send_backpressure` (`server_packet_queue_overflow` / `not.ready`), `ScheduledSendQueue`, deduplicated `BlastQueue` with cooperative cancel and DLQ `requeue_dlq()`, and rolling 3h/6h/12h/24h `NewChatRateLimiter` with rollback on send failure. SQLite schema stays at v7.
