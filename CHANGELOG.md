@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.45.0
+
+- **STATE-01–STATE-05 (`max-client::client_state`):** Added `GhostReadStore` / `PrivacyReadPolicy` separating `ghost_mode` (presence) and `anti_read` (auto `CHAT_MARK 50`), supporting `15 -> 0 -> 3` local unread tracking, explicit `reveal`/`reveal_all`, and `ReadGateDecision::RequireExplicitReveal` for implicit reveals such as poll voting; local-only `DraftStore` isolated by `(account_id, chat_id, post_id)` with deduplication, account switch memory wipe, and account deletion purge (no speculative draft opcodes); deferred `ChatScrollMemory` (`flush_on_close`); `MessageRanges` coverage algebra (`covers_window`, `coverage_of_fetch`, `clip_older`, `clip_newer`, `clip_around`) and `should_confirm_remote_delete` enforcing the 2-minute `HISTORY_SETTLE_WINDOW_MS`; and pure-Rust FTS5 helpers (`build_fts5_prefix_query`, `should_rank_fts5_query` with `MIN_RANKED_TERM_LEN = 3`, `chunk_ids_for_hydration` with `900`). SQLite schema stays at v7.
+
+## 0.44.0
+
+- **OUTBOX-01–OUTBOX-05 (`max-client::outbox`):** Added account/epoch-isolated `OutboxDagQueue` (DAG dependencies for text, `upload -> send`, edit, delete; persistent `OutboxSnapshot`; in-flight restart recovery to `TerminalOutcome::Unknown` preventing silent duplicates; per-chat `wedge_chat`/`unwedge_chat` and cascading `abort`), `classify_send_backpressure` (`server_packet_queue_overflow` / `not.ready`), `ScheduledSendQueue`, deduplicated `BlastQueue` with cooperative cancel and DLQ `requeue_dlq()`, and rolling 3h/6h/12h/24h `NewChatRateLimiter` with rollback on send failure. SQLite schema stays at v7.
+
+## 0.43.0
+
+- **MEDX-06–MEDX-11 (`max-client::media_cache`):** Added disk LRU `MediaCache` with deterministic hex keys, atomic `tmp -> rename` writes, 20-way single-flight coalescing, and generation-safe `clear()` rejecting stale pre-clear in-flight writes; pinned `keep_` region (`DeletedMediaKeeper` returning explicit `KeepOutcome::RegionFull` without blocking LRU); serialized debounced `CacheJanitor`; `validate_resume_response` (`Content-Range` + `ETag`); portable `ObjectStore` + `LocalDiskObjectStore`; `LinkPreviewLimits`; and `CallSoundManifest` (`CALL_SOUND_KEYS`, strict lowercase SHA-256 hex, HTTPS-only URLs, local fallback). SQLite schema stays at v7.
+
+## 0.42.0
+
+- **MEDX-01–MEDX-05c (`max-client::media_pipeline`):** Added pure-Rust OGG/Opus mono 48 kHz voice validator with CRC32 verification (explicitly rejecting WebM/WAV/MP3), pure-Rust MP4 `edts` -> `free` box sanitizer (no FFmpeg required), sequential/opt-in parallel `RangeUploadPlan` with `MonotonicProgressThrottle`, account-isolated `AttachReadyTracker` (`NOTIF_ATTACH 136`, supporting early pushes), RAII `MediaFileHandle` and `adaptive_transfer_timeout`, strict HTTP-200 JSON parser (`parse_upload_response_json` rejecting `error_msg`/`error_code`), reversible `repair_latin1_mojibake`, `sanitize_header_param` / `sanitize_disk_filename`, `UploadsCleanupScheduler`, and `FdOpeningPolicy` (`Eager`/`Lazy`). SQLite schema stays at v7.
+
+## 0.41.0
+
+- **MAX `26.46.0` / `26.46.1` support (`max-integrity`, `max-proto`):** Added built-in `IntegrityBaseline` entries for MAX Android `26.46.0` (build `6964`) and `26.46.1` (build `6968`) across all 4 ABIs, bumped `LATEST_MAX_VERSION`, `MAX_APP_VERSION = "26.46.1"`, `MAX_BUILD_NUMBER = 6968`, and updated `LEGACY_MOBILE_VERSIONS`.
+- **CALLX-06–CALLX-11 (`max-client::call_runtime`):** Added portable WebRTC-independent call runtime traits (`CallHandle`, `CallEvents`, `AudioSource`/`AudioSink`, `EncodedAudioSource`/`EncodedAudioSink`, `VideoSource`/`VideoSink`, `RelayTransportFactory`, `NullCallHandle`), strict `TurnUri` parser (`turn:`/`turns:`, IPv4 & bracketed IPv6), `RelayOnlyPolicy` (forbids STUN and host/srflx/prflx candidates with no direct fallback), `TurnProxyRelay` (loopback TCP relay over HTTP CONNECT / SOCKS5 behind `proxy` feature and loopback-only test forwarder with clean `Drop`/`close`), `MultiDeviceCallTracker`, `CalloutMode` (`0/1/2`), `CalloutStatus`, `IncomingGroupCallSummary`, and `HoldMicRestoreState`.
+- Added regression test verifying `AuthResponse` decodes MAX `26.46.0` `passwordChallenge` shape with optional `token`/`tokenTypes`/`tokenAttrs`/`profile`. SQLite schema stays at v7.
+
 ## 0.40.0
 
 - **CALLX-01–CALLX-05a (`158`, `103`, `vcp`, `calls.okcdn.ru/fb.do`, WS2):** Added `OkTokenResponse` (redacted `Debug`), `InboundCallsResponse`, `OkcdnConfig` (telemetry `vchat.clientStats` disabled by default, `wt_endpoint` kept strictly separate from WS2), feature-gated (`media`) `OkcdnClient`, strict LZ4 `decode_vcp` decoder (`{rawLen}:{base64(lz4(json))}` capped at 256 KiB with redacted `VcpDecoded`), and sans-I/O `Ws2SignalingMachine` (caller/callee role separation, single callee `accept-call`, raw `"ping"` -> `"pong"`, idempotent `close_once` across native hangup and WS2 close races) in `max-client::api::calls_signaling`.

@@ -1,15 +1,16 @@
 use serde::{Deserialize, Serialize};
 
-/// Default MAX Android `appVersion` sent in `SESSION_INIT (6)` (`e6j.java` / `s7j.java`).
-pub const MAX_APP_VERSION: &str = "26.45.0";
+/// Default MAX Android `appVersion` sent in `SESSION_INIT (6)` (`tbj.java`).
+pub const MAX_APP_VERSION: &str = "26.46.1";
 
-/// Default MAX Android `buildNumber` sent in `SESSION_INIT (6)` (`e6j.java` / `s7j.java`).
-pub const MAX_BUILD_NUMBER: i32 = 6960;
+/// Default MAX Android `buildNumber` sent in `SESSION_INIT (6)` (`tbj.java`).
+pub const MAX_BUILD_NUMBER: i32 = 6968;
 
 /// Stored Mobile versions eligible for automatic migration to the current default.
-pub const LEGACY_MOBILE_VERSIONS: &[&str] = &["26.43.0", "26.44.0", "26.44.1"];
+pub const LEGACY_MOBILE_VERSIONS: &[&str] =
+    &["26.43.0", "26.44.0", "26.44.1", "26.45.0", "26.46.0"];
 
-/// Supported realistic Android device presets matching `MAX` 26.45.0 fingerprints.
+/// Supported realistic Android device presets matching `MAX` 26.46.1 fingerprints.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DevicePreset {
@@ -48,8 +49,8 @@ pub struct UserAgent {
 }
 
 impl UserAgent {
-    /// Default Android client fingerprint matching MAX 26.45.0 (build 6960)
-    /// and exact string formatting from `e6j.java` / `znm.java` / `s7j.java`.
+    /// Default Android client fingerprint matching MAX 26.46.1 (build 6968)
+    /// and exact string formatting from `tbj.java` / `btm.java`.
     pub fn default_android() -> Self {
         Self::from_preset(DevicePreset::Pixel8)
     }

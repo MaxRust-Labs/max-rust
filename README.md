@@ -54,11 +54,11 @@ Applications · [MaxCLI](https://github.com/MaxRust-Labs/max-cli) · [MaxGram / 
 
 ### Use the SDK
 
-[MaxRust 0.40.0](CHANGELOG.md) adds [0.38.0 contact photos/rename, `VersionCatalog`, and opcode audit status (`OP-01–OP-06`), 0.39.0 bots/keyboards/HMAC `initData`/command parser/`NotReadyRetryPolicy` (`BOTX-01–BOTX-06`), and 0.40.0 `OK_TOKEN`, `vcp` LZ4 decoder, `calls.okcdn.ru` client, and sans-I/O WS2 signaling (`CALLX-01–CALLX-05a`)](docs/roadmap/0.40.0.md). The example pins the SDK revision so it also works before the release tag is published.
+[MaxRust 0.45.0](CHANGELOG.md) adds [0.41.0 MAX `26.46.0`/`26.46.1` baselines, portable `call_runtime` & TURN-over-proxy (`CALLX-06–11`), 0.42.0 pure-Rust media pipeline (`MEDX-01–05c`), 0.43.0 disk LRU `MediaCache` & `ObjectStore` (`MEDX-06–11`), 0.44.0 Outbox v2 DAG & scheduler (`OUTBOX-01–05`), and 0.45.0 `GhostRead`, `DraftStore`, `ChatScrollMemory`, `MessageRanges` & FTS5 helpers (`STATE-01–05`)](docs/roadmap/0.45.0.md). The example pins the SDK revision so it also works before the release tag is published.
 
 ```toml
 [dependencies]
-max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.40.0", rev = "893ba9a" }
+max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.45.0", rev = "40cee30" }
 tokio = { version = "1", features = ["full"] }
 ```
 
