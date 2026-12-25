@@ -472,4 +472,217 @@ mod tests {
         assert!(!mask.contains(EventKind::TYPING));
         assert!(EventKind::ALL.contains(EventKind::CALLS));
     }
+
+    #[test]
+    fn link_01_05_parses_max_links_alt_scheme_call_invite_and_rejects_bad_hosts() {
+        let call = parse_max_link("https://max.ru/call/abc?c_invitee=tok123");
+        assert!(matches!(
+            call.target,
+            MaxLinkTarget::CallInvite {
+                ref token,
+                ttl_secs: 60,
+                requires_link_info: true
+            } if token == "tok123"
+        ));
+        assert!(call.requires_confirmation);
+
+        let alt = parse_max_link("messaging-platform://join/xyz789");
+        assert!(matches!(alt.target, MaxLinkTarget::Invite { ref hash } if hash == "xyz789"));
+        assert!(alt.requires_confirmation);
+        assert!(alt.suggested_actions.contains(&LinkAction::ConfirmJoinChat));
+
+        let bad_host = parse_max_link("https://evil.example.com/join/xyz789");
+        assert!(matches!(bad_host.target, MaxLinkTarget::Unsupported { .. }));
+        assert_eq!(bad_host.suggested_actions, vec![LinkAction::None]);
+
+        let double_enc = parse_max_link("https://max.ru/join/%252e%252e");
+        assert!(matches!(double_enc.target, MaxLinkTarget::Unsupported { .. }));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0.69.0 · MAX deep-link & scheme parser without side effects (LINK-01..05)
+// ---------------------------------------------------------------------------
+
+pub const CALL_INVITEE_TTL_SECS: u64 = 60;
+pub const MAX_ALT_APP_SCHEME: &str = "messaging-platform://";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MaxLinkTarget {
+    User { handle: String },
+    Dialog { id: i64 },
+    Post { channel: String, post_id: i64 },
+    Comment { channel: String, post_id: i64, comment_id: i64 },
+    Invite { hash: String },
+    Story { owner_id: i64, story_id: i64 },
+    Bot { handle: String, start: Option<String> },
+    MiniApp { handle: String },
+    CallInvite {
+        token: String,
+        ttl_secs: u64,
+        requires_link_info: bool,
+    },
+    Unsupported { reason: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkAction {
+    OpenProfile,
+    OpenDialog,
+    ConfirmJoinChat,
+    OpenPost,
+    OpenComment,
+    OpenStory,
+    OpenBot,
+    OpenMiniApp,
+    VerifyCallInvite,
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedMaxLink {
+    pub raw: String,
+    pub normalized_scheme: String,
+    pub target: MaxLinkTarget,
+    pub suggested_actions: Vec<LinkAction>,
+    pub requires_confirmation: bool,
+}
+
+/// Pure local parser: never joins a chat, opens an app, or sends phone numbers (`LINK-02`).
+pub fn parse_max_link(raw: &str) -> ParsedMaxLink {
+    let trimmed = raw.trim();
+    if trimmed.contains("%25") {
+        return unsupported(trimmed, "", "double-encoded URL is rejected");
+    }
+
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix(MAX_ALT_APP_SCHEME) {
+        ("messaging-platform", r)
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        let Some((host, path)) = r.split_once('/') else {
+            return unsupported(trimmed, "https", "missing path");
+        };
+        let host_lc = host.to_ascii_lowercase();
+        if host_lc != "max.ru" && host_lc != "web.max.ru" {
+            return unsupported(trimmed, "https", "disallowed host");
+        }
+        ("https", path)
+    } else {
+        return unsupported(trimmed, "", "unsupported scheme");
+    };
+
+    let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let query_param = |key: &str| -> Option<String> {
+        query.split('&').find_map(|kv| {
+            let (k, v) = kv.split_once('=')?;
+            (k == key && !v.is_empty()).then(|| v.to_owned())
+        })
+    };
+
+    if let Some(token) = query_param("c_invitee") {
+        return ParsedMaxLink {
+            raw: trimmed.to_owned(),
+            normalized_scheme: scheme.to_owned(),
+            target: MaxLinkTarget::CallInvite {
+                token,
+                ttl_secs: CALL_INVITEE_TTL_SECS,
+                requires_link_info: true,
+            },
+            suggested_actions: vec![LinkAction::VerifyCallInvite],
+            requires_confirmation: true,
+        };
+    }
+
+    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let (target, actions, confirm) = match parts.as_slice() {
+        ["join", hash] if !hash.is_empty() => (
+            MaxLinkTarget::Invite {
+                hash: (*hash).to_owned(),
+            },
+            vec![LinkAction::ConfirmJoinChat],
+            true,
+        ),
+        ["dialog", id] => match id.parse::<i64>() {
+            Ok(id) => (MaxLinkTarget::Dialog { id }, vec![LinkAction::OpenDialog], false),
+            Err(_) => return unsupported(trimmed, scheme, "invalid dialog id"),
+        },
+        ["story", owner, story] => match (owner.parse::<i64>(), story.parse::<i64>()) {
+            (Ok(owner_id), Ok(story_id)) => (
+                MaxLinkTarget::Story { owner_id, story_id },
+                vec![LinkAction::OpenStory],
+                false,
+            ),
+            _ => return unsupported(trimmed, scheme, "invalid story ids"),
+        },
+        ["app", handle] if !handle.is_empty() => (
+            MaxLinkTarget::MiniApp {
+                handle: (*handle).to_owned(),
+            },
+            vec![LinkAction::OpenMiniApp],
+            true,
+        ),
+        [channel, post_id] => match post_id.parse::<i64>() {
+            Ok(post_id) => (
+                MaxLinkTarget::Post {
+                    channel: (*channel).to_owned(),
+                    post_id,
+                },
+                vec![LinkAction::OpenPost],
+                false,
+            ),
+            Err(_) => return unsupported(trimmed, scheme, "unrecognized two-segment path"),
+        },
+        [channel, post_id, comment_id] => match (post_id.parse::<i64>(), comment_id.parse::<i64>()) {
+            (Ok(post_id), Ok(comment_id)) => (
+                MaxLinkTarget::Comment {
+                    channel: (*channel).to_owned(),
+                    post_id,
+                    comment_id,
+                },
+                vec![LinkAction::OpenComment],
+                false,
+            ),
+            _ => return unsupported(trimmed, scheme, "invalid comment ids"),
+        },
+        [handle] if !handle.is_empty() => {
+            if let Some(start) = query_param("start") {
+                (
+                    MaxLinkTarget::Bot {
+                        handle: (*handle).to_owned(),
+                        start: Some(start),
+                    },
+                    vec![LinkAction::OpenBot],
+                    true,
+                )
+            } else {
+                (
+                    MaxLinkTarget::User {
+                        handle: (*handle).to_owned(),
+                    },
+                    vec![LinkAction::OpenProfile],
+                    false,
+                )
+            }
+        }
+        _ => return unsupported(trimmed, scheme, "unrecognized link format"),
+    };
+
+    ParsedMaxLink {
+        raw: trimmed.to_owned(),
+        normalized_scheme: scheme.to_owned(),
+        target,
+        suggested_actions: actions,
+        requires_confirmation: confirm,
+    }
+}
+
+fn unsupported(raw: &str, scheme: &str, reason: &str) -> ParsedMaxLink {
+    ParsedMaxLink {
+        raw: raw.to_owned(),
+        normalized_scheme: scheme.to_owned(),
+        target: MaxLinkTarget::Unsupported {
+            reason: reason.to_owned(),
+        },
+        suggested_actions: vec![LinkAction::None],
+        requires_confirmation: false,
+    }
 }
