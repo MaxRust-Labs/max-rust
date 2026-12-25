@@ -308,10 +308,7 @@ impl ClientCache {
                 }
             }
             if let Some(cid) = entry.msg.cid {
-                if let Some(pos) = pending_cid_index
-                    .as_mut()
-                    .and_then(|map| map.remove(&cid))
-                {
+                if let Some(pos) = pending_cid_index.as_mut().and_then(|map| map.remove(&cid)) {
                     let old_key = msg_sort_key(&list[pos]);
                     let mut reconciled = entry;
                     let old = &list[pos];
@@ -2369,7 +2366,7 @@ mod semantic_tests {
     #[test]
     fn rel520_batch_history_matches_sequential_prefixes_and_edge_cases() {
         let chat_id = 42;
-        let base_events = vec![
+        let base_events = [
             // Out-of-order equal timestamps, duplicates, edits, no-id pending, and cid confirm
             Message {
                 id: 0,

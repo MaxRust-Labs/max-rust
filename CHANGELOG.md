@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.55.0
+
+- **FTSPERF-01–FTSPERF-05 (`max-client::store::sqlite`):** Selected `chat_id`, `message_id`, and `search_text` during `upsert_message_in_tx` conflict lookup and omitted `search_text` from `UPDATE ... SET` when `(chat_id, message_id, search_text)` are unchanged, skipping SQLite's `AFTER UPDATE OF search_text` trigger (`messages_fts_au`) and eliminating redundant FTS5 delete+insert churn while still persisting metadata updates (`cid`, `status`, reactions, `edit_count`). Verified trigger-skip count = 0 via test audit trigger and multilingual Cyrillic/Latin FTS parity. SQLite schema stays at v7.
+
 ## 0.54.0
 
 - **STARTPERF-01–STARTPERF-05 (`max-client::store::sqlite`):** Eliminated the N+1 per-chat query loop inside `SqliteStore::hydrate_cache` by batching chat message reads into chunked (`64` chats/query) `ROW_NUMBER() OVER (PARTITION BY chat_id ORDER BY time DESC, seq DESC, message_id DESC, COALESCE(cid, 0) DESC)` window queries returning messages in exact chronological order, preserving the `per_chat_messages` cap, equal-timestamp tie-breaking, tombstones, folders, markers, and single-connection safety. SQLite schema stays at v7.

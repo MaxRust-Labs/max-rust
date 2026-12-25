@@ -54,11 +54,11 @@ Applications · [MaxCLI](https://github.com/MaxRust-Labs/max-cli) · [MaxGram / 
 
 ### Use the SDK
 
-[MaxRust 0.50.0](CHANGELOG.md) adds [0.46.0 modular storage traits & `StoreCipher` (`STOREX-01–06`), 0.47.0 optional E2EE v2 ratchet/SAS/SFrame (`E2EEX-01–06`), 0.48.0 Markdown/HTML UTF-16 parsers, vCard, validators & `EventKind` (`TEXT-01–05`), 0.49.0 `IterBuffer`, `Standby`, interceptors, `RetryPolicy`, `AccountManager` & telemetry (`DX-01–06`), and 0.50.0 thread-scoped comment actions (`CMT-01–05`)](docs/roadmap/0.50.0.md). The example pins the SDK revision so it also works before the release tag is published.
+[MaxRust 0.55.0](CHANGELOG.md) adds [0.51.0 baseline profiling (`PERF-01–05`), 0.52.0 indexed batch history merge (`CACHEPERF-01–05`), 0.53.0 bounded batched SQLite writes (`WRITEPERF-01–05`), 0.54.0 batched `hydrate_cache` window queries (`STARTPERF-01–05`), and 0.55.0 FTS5 unchanged-`search_text` trigger skip (`FTSPERF-01–05`)](docs/roadmap/0.55.0.md). The example pins the SDK revision so it also works before the release tag is published.
 
 ```toml
 [dependencies]
-max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.50.0", rev = "5c255ab" }
+max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.55.0", rev = "9ffc766" }
 tokio = { version = "1", features = ["full"] }
 ```
 

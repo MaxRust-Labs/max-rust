@@ -883,7 +883,6 @@ impl SqliteStore {
         chat_id: i64,
         cm: &CachedMessage,
     ) -> Result<(), StoreError> {
-
         let mut final_msg = cm.msg.clone();
         let mut final_deleted_at = cm.deleted_remotely_at;
         let mut final_edit_count = cm.edit_count;
@@ -965,9 +964,11 @@ impl SqliteStore {
         };
         let seq = final_msg.id.max(0);
 
+        let mut existing_fts_key: Option<(i64, i64, String)> = None;
+
         if final_msg.id != 0 {
             if let Some(existing) = sqlx::query(
-                "SELECT status, payload_json, deleted_remotely_at, edit_count, decrypted_text
+                "SELECT chat_id, message_id, status, payload_json, deleted_remotely_at, edit_count, decrypted_text, search_text
                  FROM messages WHERE local_key = ?",
             )
             .bind(&local_key)
@@ -975,6 +976,8 @@ impl SqliteStore {
             .await
             .map_err(map_sqlx_err)?
             {
+                let old_chat_id: i64 = existing.try_get("chat_id").map_err(map_sqlx_err)?;
+                let old_message_id: i64 = existing.try_get("message_id").map_err(map_sqlx_err)?;
                 let old_status: String = existing.try_get("status").map_err(map_sqlx_err)?;
                 let old_json: String = existing.try_get("payload_json").map_err(map_sqlx_err)?;
                 let old_deleted: Option<i64> = existing
@@ -983,6 +986,9 @@ impl SqliteStore {
                 let old_edits: i32 = existing.try_get("edit_count").map_err(map_sqlx_err)?;
                 let old_decrypted: Option<String> =
                     existing.try_get("decrypted_text").map_err(map_sqlx_err)?;
+                let old_search_text: String =
+                    existing.try_get("search_text").map_err(map_sqlx_err)?;
+                existing_fts_key = Some((old_chat_id, old_message_id, old_search_text));
 
                 final_deleted_at = final_deleted_at.or(old_deleted);
                 final_decrypted = final_decrypted.or(old_decrypted);
@@ -1080,38 +1086,74 @@ impl SqliteStore {
             .unwrap_or(&final_msg.text)
             .to_owned();
 
-        sqlx::query(
-            "INSERT INTO messages (local_key, chat_id, message_id, cid, seq, time, sender, status, payload_json, deleted_remotely_at, edit_count, decrypted_text, search_text)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(local_key) DO UPDATE SET
-                message_id = excluded.message_id,
-                cid = excluded.cid,
-                seq = excluded.seq,
-                time = excluded.time,
-                sender = excluded.sender,
-                status = excluded.status,
-                payload_json = excluded.payload_json,
-                deleted_remotely_at = COALESCE(excluded.deleted_remotely_at, messages.deleted_remotely_at),
-                edit_count = excluded.edit_count,
-                decrypted_text = COALESCE(excluded.decrypted_text, messages.decrypted_text),
-                search_text = excluded.search_text",
-        )
-        .bind(local_key)
-        .bind(chat_id)
-        .bind(final_msg.id)
-        .bind(final_msg.cid)
-        .bind(seq)
-        .bind(final_msg.time)
-        .bind(final_msg.sender)
-        .bind(final_status)
-        .bind(payload_json)
-        .bind(final_deleted_at)
-        .bind(final_edit_count)
-        .bind(final_decrypted)
-        .bind(search_text)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?;
+        let fts_unchanged = existing_fts_key.as_ref().is_some_and(|(oc, om, os)| {
+            *oc == chat_id && *om == final_msg.id && os == &search_text
+        });
+
+        if fts_unchanged {
+            // Omit `search_text` from SET so SQLite skips `AFTER UPDATE OF search_text` (FTSPERF-03).
+            sqlx::query(
+                "UPDATE messages SET
+                    message_id = ?,
+                    cid = ?,
+                    seq = ?,
+                    time = ?,
+                    sender = ?,
+                    status = ?,
+                    payload_json = ?,
+                    deleted_remotely_at = COALESCE(?, deleted_remotely_at),
+                    edit_count = ?,
+                    decrypted_text = COALESCE(?, decrypted_text)
+                 WHERE local_key = ?",
+            )
+            .bind(final_msg.id)
+            .bind(final_msg.cid)
+            .bind(seq)
+            .bind(final_msg.time)
+            .bind(final_msg.sender)
+            .bind(final_status)
+            .bind(payload_json)
+            .bind(final_deleted_at)
+            .bind(final_edit_count)
+            .bind(final_decrypted)
+            .bind(local_key)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        } else {
+            sqlx::query(
+                "INSERT INTO messages (local_key, chat_id, message_id, cid, seq, time, sender, status, payload_json, deleted_remotely_at, edit_count, decrypted_text, search_text)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(local_key) DO UPDATE SET
+                    message_id = excluded.message_id,
+                    cid = excluded.cid,
+                    seq = excluded.seq,
+                    time = excluded.time,
+                    sender = excluded.sender,
+                    status = excluded.status,
+                    payload_json = excluded.payload_json,
+                    deleted_remotely_at = COALESCE(excluded.deleted_remotely_at, messages.deleted_remotely_at),
+                    edit_count = excluded.edit_count,
+                    decrypted_text = COALESCE(excluded.decrypted_text, messages.decrypted_text),
+                    search_text = excluded.search_text",
+            )
+            .bind(local_key)
+            .bind(chat_id)
+            .bind(final_msg.id)
+            .bind(final_msg.cid)
+            .bind(seq)
+            .bind(final_msg.time)
+            .bind(final_msg.sender)
+            .bind(final_status)
+            .bind(payload_json)
+            .bind(final_deleted_at)
+            .bind(final_edit_count)
+            .bind(final_decrypted)
+            .bind(search_text)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
 
         Ok(())
     }
@@ -2190,9 +2232,7 @@ impl SqliteStore {
                      WHERE rn <= ",
                 );
                 qb.push_bind(per_chat_messages);
-                qb.push(
-                    " ORDER BY chat_id ASC, time ASC, seq ASC, message_id ASC, cid_ord ASC",
-                );
+                qb.push(" ORDER BY chat_id ASC, time ASC, seq ASC, message_id ASC, cid_ord ASC");
                 let rows = qb
                     .build()
                     .fetch_all(&self.pool)
@@ -3500,6 +3540,115 @@ mod tests {
                 assert_eq!(g.msg.text, e.msg.text);
             }
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rel550_fts_trigger_skipped_when_search_text_unchanged() {
+        let dir = std::env::temp_dir().join(format!(
+            "max_rust_rel550_{}_{}",
+            std::process::id(),
+            SystemClock.now_millis()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("fts_skip.db");
+        let store = SqliteStore::open(&db_path).await.unwrap();
+
+        // Install a test-only audit counter fired strictly on `UPDATE OF search_text`.
+        sqlx::query("CREATE TABLE _fts_audit (hits INTEGER NOT NULL)")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO _fts_audit (hits) VALUES (0)")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER _fts_audit_tr AFTER UPDATE OF search_text ON messages BEGIN
+                UPDATE _fts_audit SET hits = hits + 1;
+            END",
+        )
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+        let chat_id = 33;
+        store
+            .upsert_message(
+                chat_id,
+                &CachedMessage::sent(Message {
+                    id: 1,
+                    cid: None,
+                    time: 1000,
+                    sender: 7,
+                    text: "Привет мир alpha".into(),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+
+        // Upsert with identical search_text but updated cid and status: trigger MUST NOT fire.
+        let mut updated_meta = CachedMessage::sent(Message {
+            id: 1,
+            cid: Some(9001),
+            time: 1000,
+            sender: 7,
+            text: "Привет мир alpha".into(),
+            ..Default::default()
+        });
+        updated_meta.status = crate::cache::SendStatus::Sent;
+        store.upsert_message(chat_id, &updated_meta).await.unwrap();
+
+        let hits_before_edit: i64 = sqlx::query_scalar("SELECT hits FROM _fts_audit")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            hits_before_edit, 0,
+            "AFTER UPDATE OF search_text must not fire when search_text is unchanged"
+        );
+        // Verify metadata update still persisted.
+        let rows = store
+            .list_messages_paginated(chat_id, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(rows[0].msg.cid, Some(9001));
+
+        // Now change text: trigger MUST fire once and FTS index must reflect new term.
+        store
+            .upsert_message(
+                chat_id,
+                &CachedMessage::sent(Message {
+                    id: 1,
+                    cid: Some(9001),
+                    time: 1000,
+                    sender: 7,
+                    text: "Привет мир beta".into(),
+                    update_time: Some(2000),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        let hits_after_edit: i64 = sqlx::query_scalar("SELECT hits FROM _fts_audit")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(hits_after_edit, 1);
+
+        assert!(store
+            .search_messages_fts("alpha", Some(chat_id), 10)
+            .await
+            .unwrap()
+            .is_empty());
+        let beta = store
+            .search_messages_fts("beta", Some(chat_id), 10)
+            .await
+            .unwrap();
+        assert_eq!(beta.len(), 1);
+        assert_eq!(beta[0].message_id, 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
