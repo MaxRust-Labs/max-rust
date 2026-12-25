@@ -335,4 +335,224 @@ mod tests {
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].version.as_deref(), Some("5.7.4"));
     }
+
+    #[test]
+    fn asset_01_05_catalog_accounts_deltas_fallback_and_refresh_race() {
+        let mut catalog = AssetCatalog::new();
+        let e1 = catalog.begin_refresh();
+        catalog.upsert_set(
+            e1,
+            AssetCatalogSet {
+                id: 10,
+                version: 1,
+                origin: AssetOrigin::AndroidConfirmed,
+                items: vec![AssetCatalogItem {
+                    id: 1001,
+                    set_id: 10,
+                    asset_type: "sticker".into(),
+                    fallback_text: ":wave:".into(),
+                    origin: AssetOrigin::AndroidConfirmed,
+                }],
+                removed: false,
+            },
+        );
+        catalog.record_recent(1, 1001, 10);
+        catalog.set_favorite(1, 1001, true);
+        assert!(!catalog.is_favorite(2, 1001));
+        assert!(catalog.recents(2).is_empty());
+
+        // Resolve known and unknown resources safely.
+        assert_eq!(catalog.resolve_text(1001, "fallback"), ":wave:");
+        assert_eq!(catalog.resolve_text(9999, "[emoji]"), "[emoji]");
+
+        // Delta invalidates only changed set.
+        catalog.invalidate_sets([10]);
+        assert_eq!(catalog.missing_or_stale_sets(), vec![10]);
+
+        // Clear cache invalidates older in-flight refresh epoch.
+        let stale_epoch = catalog.begin_refresh();
+        catalog.clear_cache();
+        assert!(!catalog.upsert_set(
+            stale_epoch,
+            AssetCatalogSet {
+                id: 20,
+                version: 1,
+                origin: AssetOrigin::Candidate,
+                items: Vec::new(),
+                removed: false,
+            },
+        ));
+        assert!(catalog.set(20).is_none());
+
+        // Removed set stays inaccessible without breaking fallback text.
+        catalog.mark_set_removed(10);
+        assert_eq!(catalog.resolve_text(1001, "safe text"), "safe text");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0.64.0 · Typed sticker/animoji catalog, account state & deltas (ASSET-01..05)
+// ---------------------------------------------------------------------------
+
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Data origin distinguishing confirmed formats from candidates (`ASSET-01`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssetOrigin {
+    AndroidConfirmed,
+    WebConfirmed,
+    Candidate,
+    LocalFallback,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetCatalogSection {
+    pub id: String,
+    pub title: String,
+    pub set_ids: Vec<i64>,
+    pub origin: AssetOrigin,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetCatalogItem {
+    pub id: i64,
+    pub set_id: i64,
+    pub asset_type: String,
+    pub fallback_text: String,
+    pub origin: AssetOrigin,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetCatalogSet {
+    pub id: i64,
+    pub version: i64,
+    pub origin: AssetOrigin,
+    pub items: Vec<AssetCatalogItem>,
+    pub removed: bool,
+}
+
+/// Offline-readable catalog with per-account recents/favorites and epoch-guarded refresh.
+#[derive(Debug, Default)]
+pub struct AssetCatalog {
+    epoch: u64,
+    sections: Vec<AssetCatalogSection>,
+    sets: BTreeMap<i64, AssetCatalogSet>,
+    items_by_id: BTreeMap<i64, AssetCatalogItem>,
+    stale_sets: BTreeSet<i64>,
+    removed_sets: BTreeSet<i64>,
+    recents_by_account: BTreeMap<i64, Vec<i64>>,
+    favorites_by_account: BTreeMap<i64, BTreeSet<i64>>,
+}
+
+impl AssetCatalog {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_sections(&mut self, sections: Vec<AssetCatalogSection>) {
+        self.sections = sections;
+    }
+
+    pub fn sections(&self) -> &[AssetCatalogSection] {
+        &self.sections
+    }
+
+    pub fn begin_refresh(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn clear_cache(&mut self) {
+        self.epoch = self.epoch.saturating_add(1);
+        self.sets.clear();
+        self.items_by_id.clear();
+        self.stale_sets.clear();
+    }
+
+    /// Commit a refreshed set only if `epoch` matches current cache epoch.
+    pub fn upsert_set(&mut self, epoch: u64, set: AssetCatalogSet) -> bool {
+        if epoch != self.epoch {
+            return false;
+        }
+        if self.removed_sets.contains(&set.id) || set.removed {
+            self.mark_set_removed(set.id);
+            return true;
+        }
+        self.stale_sets.remove(&set.id);
+        for item in &set.items {
+            self.items_by_id.insert(item.id, item.clone());
+        }
+        self.sets.insert(set.id, set);
+        true
+    }
+
+    pub fn set(&self, set_id: i64) -> Option<&AssetCatalogSet> {
+        self.sets.get(&set_id)
+    }
+
+    pub fn invalidate_sets(&mut self, set_ids: impl IntoIterator<Item = i64>) {
+        for id in set_ids {
+            if !self.removed_sets.contains(&id) {
+                self.stale_sets.insert(id);
+            }
+        }
+    }
+
+    pub fn missing_or_stale_sets(&self) -> Vec<i64> {
+        self.stale_sets.iter().copied().collect()
+    }
+
+    pub fn mark_set_removed(&mut self, set_id: i64) {
+        self.removed_sets.insert(set_id);
+        self.stale_sets.remove(&set_id);
+        if let Some(mut old) = self.sets.remove(&set_id) {
+            old.removed = true;
+            for item in old.items {
+                self.items_by_id.remove(&item.id);
+            }
+        }
+    }
+
+    /// Resolve a legacy message asset ID with a safe textual fallback (`ASSET-04`).
+    pub fn resolve_text<'a>(&'a self, asset_id: i64, fallback: &'a str) -> &'a str {
+        if let Some(item) = self.items_by_id.get(&asset_id) {
+            if !self.removed_sets.contains(&item.set_id) && !item.fallback_text.is_empty() {
+                return &item.fallback_text;
+            }
+        }
+        fallback
+    }
+
+    pub fn record_recent(&mut self, account_id: i64, asset_id: i64, max_len: usize) {
+        if max_len == 0 {
+            return;
+        }
+        let list = self.recents_by_account.entry(account_id).or_default();
+        list.retain(|&id| id != asset_id);
+        list.insert(0, asset_id);
+        if list.len() > max_len {
+            list.truncate(max_len);
+        }
+    }
+
+    pub fn recents(&self, account_id: i64) -> &[i64] {
+        self.recents_by_account
+            .get(&account_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn set_favorite(&mut self, account_id: i64, asset_id: i64, favorite: bool) {
+        let set = self.favorites_by_account.entry(account_id).or_default();
+        if favorite {
+            set.insert(asset_id);
+        } else {
+            set.remove(&asset_id);
+        }
+    }
+
+    pub fn is_favorite(&self, account_id: i64, asset_id: i64) -> bool {
+        self.favorites_by_account
+            .get(&account_id)
+            .is_some_and(|s| s.contains(&asset_id))
+    }
 }
