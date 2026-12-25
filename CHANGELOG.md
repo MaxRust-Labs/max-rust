@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.44.0
+
+- **OUTBOX-01–OUTBOX-05 (`max-client::outbox`):** Added account/epoch-isolated `OutboxDagQueue` (DAG dependencies for text, `upload -> send`, edit, delete; persistent `OutboxSnapshot`; in-flight restart recovery to `TerminalOutcome::Unknown` preventing silent duplicates; per-chat `wedge_chat`/`unwedge_chat` and cascading `abort`), `classify_send_backpressure` (`server_packet_queue_overflow` / `not.ready`), `ScheduledSendQueue`, deduplicated `BlastQueue` with cooperative cancel and DLQ `requeue_dlq()`, and rolling 3h/6h/12h/24h `NewChatRateLimiter` with rollback on send failure. SQLite schema stays at v7.
+
 ## 0.43.0
 
 - **MEDX-06–MEDX-11 (`max-client::media_cache`):** Added disk LRU `MediaCache` with deterministic hex keys, atomic `tmp -> rename` writes, 20-way single-flight coalescing, and generation-safe `clear()` rejecting stale pre-clear in-flight writes; pinned `keep_` region (`DeletedMediaKeeper` returning explicit `KeepOutcome::RegionFull` without blocking LRU); serialized debounced `CacheJanitor`; `validate_resume_response` (`Content-Range` + `ETag`); portable `ObjectStore` + `LocalDiskObjectStore`; `LinkPreviewLimits`; and `CallSoundManifest` (`CALL_SOUND_KEYS`, strict lowercase SHA-256 hex, HTTPS-only URLs, local fallback). SQLite schema stays at v7.

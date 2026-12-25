@@ -7,6 +7,7 @@ pub mod e2ee;
 pub mod error;
 pub mod media_cache;
 pub mod media_pipeline;
+pub mod outbox;
 pub mod runtime;
 pub mod store;
 pub mod transport;
@@ -65,6 +66,11 @@ pub use media_pipeline::{
     sanitize_mp4_edts_to_free, validate_ogg_opus_voice, AttachReadyTracker, CleanupReport,
     FdOpeningPolicy, MediaFileHandle, MonotonicProgressThrottle, ParsedUploadToken, RangeChunk,
     RangeUploadPlan, UploadsCleanupScheduler, ValidatedOpusVoice,
+};
+pub use outbox::{
+    classify_send_backpressure, BlastDeadLetter, BlastQueue, NewChatRateLimiter,
+    NewChatWindowLimits, OutboxDagNode, OutboxDagQueue, OutboxJobKind, OutboxJobState,
+    OutboxSnapshot, ScheduledSendItem, ScheduledSendQueue, SendBackpressureKind, TerminalOutcome,
 };
 pub use store::{MemoryStore, SessionRecord, SessionStore, StoreError};
 pub use transport::{BoxedTransport, NativeTlsConnector, TransportConnector};
