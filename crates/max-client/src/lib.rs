@@ -5,6 +5,7 @@ pub mod config;
 #[cfg(feature = "e2ee")]
 pub mod e2ee;
 pub mod error;
+pub mod media_cache;
 pub mod media_pipeline;
 pub mod runtime;
 pub mod store;
@@ -52,6 +53,12 @@ pub use call_runtime::{
 };
 pub use config::{ClientConfig, MaxClientBuilder, ResourceProfile};
 pub use error::ClientError;
+pub use media_cache::{
+    deterministic_cache_key, validate_resume_response, CacheCategory, CacheCommitOutcome,
+    CacheJanitor, CallSoundEntry, CallSoundManifest, KeepOutcome, LinkPreviewLimits,
+    LocalDiskObjectStore, MediaCache, MediaCacheConfig, ObjectStore, StoreBoxFuture,
+    CALL_SOUND_KEYS,
+};
 pub use media_pipeline::{
     adaptive_transfer_timeout, ogg_crc32, parse_upload_response_json, patch_ogg_page_crc,
     repair_latin1_mojibake, sanitize_disk_filename, sanitize_header_param,

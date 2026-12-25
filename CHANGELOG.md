@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.43.0
+
+- **MEDX-06–MEDX-11 (`max-client::media_cache`):** Added disk LRU `MediaCache` with deterministic hex keys, atomic `tmp -> rename` writes, 20-way single-flight coalescing, and generation-safe `clear()` rejecting stale pre-clear in-flight writes; pinned `keep_` region (`DeletedMediaKeeper` returning explicit `KeepOutcome::RegionFull` without blocking LRU); serialized debounced `CacheJanitor`; `validate_resume_response` (`Content-Range` + `ETag`); portable `ObjectStore` + `LocalDiskObjectStore`; `LinkPreviewLimits`; and `CallSoundManifest` (`CALL_SOUND_KEYS`, strict lowercase SHA-256 hex, HTTPS-only URLs, local fallback). SQLite schema stays at v7.
+
 ## 0.42.0
 
 - **MEDX-01–MEDX-05c (`max-client::media_pipeline`):** Added pure-Rust OGG/Opus mono 48 kHz voice validator with CRC32 verification (explicitly rejecting WebM/WAV/MP3), pure-Rust MP4 `edts` -> `free` box sanitizer (no FFmpeg required), sequential/opt-in parallel `RangeUploadPlan` with `MonotonicProgressThrottle`, account-isolated `AttachReadyTracker` (`NOTIF_ATTACH 136`, supporting early pushes), RAII `MediaFileHandle` and `adaptive_transfer_timeout`, strict HTTP-200 JSON parser (`parse_upload_response_json` rejecting `error_msg`/`error_code`), reversible `repair_latin1_mojibake`, `sanitize_header_param` / `sanitize_disk_filename`, `UploadsCleanupScheduler`, and `FdOpeningPolicy` (`Eager`/`Lazy`). SQLite schema stays at v7.

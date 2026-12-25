@@ -1,0 +1,745 @@
+//! Disk LRU `MediaCache` with single-flight deduplication and generation invalidation,
+//! pinned `keep_` region (`DeletedMediaKeeper`), `CacheJanitor`, download resume checks,
+//! portable `ObjectStore`, and `CallSoundAssets` (`0.43.0`: `MEDX-06..MEDX-11`).
+
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex, Notify};
+
+use crate::error::ClientError;
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Boxed future helper for `ObjectStore` without requiring `async_trait`.
+pub type StoreBoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+// ---------------------------------------------------------------------------
+// MEDX-06 · Deterministic keys, single-flight dedup, generation-safe MediaCache
+// ---------------------------------------------------------------------------
+
+/// Compute a deterministic, filesystem-safe hex cache key (64-bit FNV-1a x 2).
+pub fn deterministic_cache_key(category: CacheCategory, logical_id: &str) -> String {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x9e37_79b9_7f4a_7c15;
+    for b in category.dir_name().bytes().chain(std::iter::once(b':')).chain(logical_id.bytes()) {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x0100_0000_01b3);
+        h2 ^= (b as u64).rotate_left(13);
+        h2 = h2.wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    format!("{h1:016x}{h2:016x}")
+}
+
+/// Logical storage bucket tracked by [`CacheJanitor`] (`MEDX-08`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CacheCategory {
+    Photos,
+    Videos,
+    Files,
+    Voice,
+    Stickers,
+    KeptMedia,
+    Database,
+}
+
+impl CacheCategory {
+    pub const ALL_LRU: [CacheCategory; 5] = [
+        Self::Photos,
+        Self::Videos,
+        Self::Files,
+        Self::Voice,
+        Self::Stickers,
+    ];
+
+    pub const fn dir_name(self) -> &'static str {
+        match self {
+            Self::Photos => "photos",
+            Self::Videos => "videos",
+            Self::Files => "files",
+            Self::Voice => "voice",
+            Self::Stickers => "stickers",
+            Self::KeptMedia => "kept_media",
+            Self::Database => "database",
+        }
+    }
+}
+
+/// Configuration for [`MediaCache`] and [`DeletedMediaKeeper`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MediaCacheConfig {
+    pub max_lru_bytes: u64,
+    pub max_single_file_bytes: u64,
+    pub max_keep_bytes: u64,
+}
+
+impl Default for MediaCacheConfig {
+    fn default() -> Self {
+        Self {
+            max_lru_bytes: 256 * 1024 * 1024,
+            max_single_file_bytes: 64 * 1024 * 1024,
+            max_keep_bytes: 128 * 1024 * 1024,
+        }
+    }
+}
+
+/// Explicit outcome returned by [`MediaCache::keep_media`] (`MEDX-07`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeepOutcome {
+    Stored(PathBuf),
+    RegionFull {
+        used_bytes: u64,
+        limit_bytes: u64,
+        requested_bytes: u64,
+    },
+    ExceedsSingleFileLimit,
+}
+
+/// Result of attempting to commit a fetched file under a captured generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CacheCommitOutcome {
+    Stored(PathBuf),
+    StaleGeneration,
+}
+
+#[derive(Debug, Clone)]
+struct IndexEntry {
+    category: CacheCategory,
+    path: PathBuf,
+    size: u64,
+    last_access_seq: u64,
+}
+
+#[derive(Default)]
+struct CacheState {
+    generation: u64,
+    access_seq: u64,
+    lru_bytes: u64,
+    keep_bytes: u64,
+    entries: HashMap<String, IndexEntry>,
+    kept: HashMap<String, IndexEntry>,
+    in_flight: HashMap<String, Arc<Notify>>,
+}
+
+/// Disk-backed LRU media cache with atomic writes, single-flight coalescing,
+/// generation-safe `clear()`, and an isolated `keep_` region (`MEDX-06`, `MEDX-07`).
+#[derive(Clone)]
+pub struct MediaCache {
+    root: PathBuf,
+    config: MediaCacheConfig,
+    state: Arc<Mutex<CacheState>>,
+}
+
+impl MediaCache {
+    pub fn new(root: impl Into<PathBuf>, config: MediaCacheConfig) -> Self {
+        Self {
+            root: root.into(),
+            config,
+            state: Arc::new(Mutex::new(CacheState::default())),
+        }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub async fn generation(&self) -> u64 {
+        self.state.lock().await.generation
+    }
+
+    fn lru_path(&self, category: CacheCategory, key: &str) -> PathBuf {
+        self.root.join(category.dir_name()).join(key)
+    }
+
+    fn keep_path(&self, key: &str) -> PathBuf {
+        self.root.join(CacheCategory::KeptMedia.dir_name()).join(format!("keep_{key}"))
+    }
+
+    /// Look up an existing cached file and bump its LRU access sequence.
+    pub async fn get(&self, category: CacheCategory, logical_id: &str) -> Option<PathBuf> {
+        let key = deterministic_cache_key(category, logical_id);
+        let mut st = self.state.lock().await;
+        st.access_seq += 1;
+        let seq = st.access_seq;
+        let entry = st.entries.get_mut(&key)?;
+        if !entry.path.exists() {
+            let sz = entry.size;
+            st.entries.remove(&key);
+            st.lru_bytes = st.lru_bytes.saturating_sub(sz);
+            return None;
+        }
+        entry.last_access_seq = seq;
+        Some(entry.path.clone())
+    }
+
+    /// Atomically commit `bytes` into the LRU cache only if `expected_generation` is still current.
+    /// Prevents pre-`clear()` in-flight fetches from resurrecting stale entries.
+    pub async fn put_with_generation(
+        &self,
+        category: CacheCategory,
+        logical_id: &str,
+        bytes: &[u8],
+        expected_generation: u64,
+    ) -> Result<CacheCommitOutcome, ClientError> {
+        let size = bytes.len() as u64;
+        if size > self.config.max_single_file_bytes {
+            return Err(ClientError::InvalidArgument(format!(
+                "file size {size} exceeds max_single_file_bytes {}",
+                self.config.max_single_file_bytes
+            )));
+        }
+
+        let key = deterministic_cache_key(category, logical_id);
+        let target = self.lru_path(category, &key);
+        let tmp = target.with_extension(format!(
+            "tmp.{}.{}",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+
+        {
+            let st = self.state.lock().await;
+            if st.generation != expected_generation {
+                return Ok(CacheCommitOutcome::StaleGeneration);
+            }
+        }
+
+        write_file_atomic(&tmp, &target, bytes)?;
+
+        let mut st = self.state.lock().await;
+        if st.generation != expected_generation {
+            // Do not insert stale result or delete any file created by a newer generation.
+            drop(std::fs::remove_file(&tmp));
+            return Ok(CacheCommitOutcome::StaleGeneration);
+        }
+
+        if let Some(old) = st.entries.remove(&key) {
+            st.lru_bytes = st.lru_bytes.saturating_sub(old.size);
+        }
+        st.access_seq += 1;
+        let seq = st.access_seq;
+        st.lru_bytes = st.lru_bytes.saturating_add(size);
+        st.entries.insert(
+            key,
+            IndexEntry {
+                category,
+                path: target.clone(),
+                size,
+                last_access_seq: seq,
+            },
+        );
+        evict_lru_locked(&mut st, self.config.max_lru_bytes);
+        Ok(CacheCommitOutcome::Stored(target))
+    }
+
+    /// Fetch-or-get with single-flight deduplication: 20 concurrent callers share 1 fetch.
+    pub async fn get_or_fetch<F, Fut>(
+        &self,
+        category: CacheCategory,
+        logical_id: &str,
+        fetch: F,
+    ) -> Result<PathBuf, ClientError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Vec<u8>, ClientError>>,
+    {
+        let key = deterministic_cache_key(category, logical_id);
+        let (notify, captured_gen) = loop {
+            if let Some(path) = self.get(category, logical_id).await {
+                return Ok(path);
+            }
+            let wait_notify = {
+                let mut st = self.state.lock().await;
+                if let Some(existing) = st.in_flight.get(&key) {
+                    Some(Arc::clone(existing))
+                } else {
+                    let n = Arc::new(Notify::new());
+                    let n_clone = Arc::clone(&n);
+                    st.in_flight.insert(key.clone(), n);
+                    break (n_clone, st.generation);
+                }
+            };
+            if let Some(n) = wait_notify {
+                n.notified().await;
+            }
+        };
+
+        let fetch_res = fetch().await;
+        let commit_res = match fetch_res {
+            Ok(bytes) => {
+                match self
+                    .put_with_generation(category, logical_id, &bytes, captured_gen)
+                    .await
+                {
+                    Ok(CacheCommitOutcome::Stored(p)) => Ok(p),
+                    Ok(CacheCommitOutcome::StaleGeneration) => Err(ClientError::InvalidArgument(
+                        "cache cleared during in-flight fetch".to_owned(),
+                    )),
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        };
+
+        {
+            let mut st = self.state.lock().await;
+            st.in_flight.remove(&key);
+        }
+        notify.notify_waiters();
+        commit_res
+    }
+
+    /// Clear LRU entries and advance the cache generation counter so in-flight writes are ignored.
+    /// Does NOT touch the pinned `keep_` region (`MEDX-07`).
+    pub async fn clear(&self) {
+        let paths_to_remove: Vec<PathBuf> = {
+            let mut st = self.state.lock().await;
+            st.generation = st.generation.saturating_add(1);
+            st.lru_bytes = 0;
+            st.entries.drain().map(|(_, e)| e.path).collect()
+        };
+        for p in paths_to_remove {
+            drop(std::fs::remove_file(p));
+        }
+    }
+
+    /// Save media for a deleted message in the pinned `keep_` region (`DeletedMediaKeeper`, `MEDX-07`).
+    /// Never evicts LRU entries and never fails normal cache operations when full.
+    pub async fn keep_media(&self, logical_id: &str, bytes: &[u8]) -> Result<KeepOutcome, ClientError> {
+        let size = bytes.len() as u64;
+        if size > self.config.max_single_file_bytes {
+            return Ok(KeepOutcome::ExceedsSingleFileLimit);
+        }
+        let key = deterministic_cache_key(CacheCategory::KeptMedia, logical_id);
+        let mut st = self.state.lock().await;
+        let existing_sz = st.kept.get(&key).map(|e| e.size).unwrap_or(0);
+        let projected = st.keep_bytes.saturating_sub(existing_sz).saturating_add(size);
+        if projected > self.config.max_keep_bytes {
+            return Ok(KeepOutcome::RegionFull {
+                used_bytes: st.keep_bytes,
+                limit_bytes: self.config.max_keep_bytes,
+                requested_bytes: size,
+            });
+        }
+        let target = self.keep_path(&key);
+        let tmp = target.with_extension(format!(
+            "keep.tmp.{}.{}",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        write_file_atomic(&tmp, &target, bytes)?;
+        st.access_seq += 1;
+        let seq = st.access_seq;
+        st.keep_bytes = projected;
+        st.kept.insert(
+            key,
+            IndexEntry {
+                category: CacheCategory::KeptMedia,
+                path: target.clone(),
+                size,
+                last_access_seq: seq,
+            },
+        );
+        Ok(KeepOutcome::Stored(target))
+    }
+
+    pub async fn get_kept(&self, logical_id: &str) -> Option<PathBuf> {
+        let key = deterministic_cache_key(CacheCategory::KeptMedia, logical_id);
+        let st = self.state.lock().await;
+        st.kept.get(&key).filter(|e| e.path.exists()).map(|e| e.path.clone())
+    }
+
+    /// Compute size breakdown across all categories (`CacheJanitor`, `MEDX-08`).
+    pub async fn usage_by_category(&self, database_bytes: u64) -> BTreeMap<CacheCategory, u64> {
+        let st = self.state.lock().await;
+        let mut map = BTreeMap::new();
+        for cat in CacheCategory::ALL_LRU {
+            map.insert(cat, 0u64);
+        }
+        for e in st.entries.values() {
+            *map.entry(e.category).or_insert(0) += e.size;
+        }
+        map.insert(CacheCategory::KeptMedia, st.keep_bytes);
+        map.insert(CacheCategory::Database, database_bytes);
+        map
+    }
+}
+
+fn evict_lru_locked(st: &mut CacheState, max_lru_bytes: u64) {
+    while st.lru_bytes > max_lru_bytes {
+        let oldest_key = st
+            .entries
+            .iter()
+            .min_by_key(|(_, e)| e.last_access_seq)
+            .map(|(k, _)| k.clone());
+        let Some(k) = oldest_key else {
+            break;
+        };
+        if let Some(removed) = st.entries.remove(&k) {
+            st.lru_bytes = st.lru_bytes.saturating_sub(removed.size);
+            drop(std::fs::remove_file(removed.path));
+        }
+    }
+}
+
+fn write_file_atomic(tmp: &Path, target: &Path, bytes: &[u8]) -> Result<(), ClientError> {
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| ClientError::InvalidArgument(format!("cache mkdir failed: {e}")))?;
+    }
+    let write_res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = std::fs::File::create(tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(tmp, target)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        drop(std::fs::remove_file(tmp));
+        return Err(ClientError::InvalidArgument(format!(
+            "cache atomic write failed: {e}"
+        )));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// MEDX-08 · Serialized debounced CacheJanitor
+// ---------------------------------------------------------------------------
+
+/// Coordinates debounced, serialized cache sweeps (`MEDX-08`).
+pub struct CacheJanitor {
+    cache: MediaCache,
+    debounce: Duration,
+    last_sweep: Mutex<Option<Instant>>,
+}
+
+impl CacheJanitor {
+    pub fn new(cache: MediaCache, debounce: Duration) -> Self {
+        Self {
+            cache,
+            debounce,
+            last_sweep: Mutex::new(None),
+        }
+    }
+
+    /// Run a debounced sweep returning category totals if executed, or `None` if debounced.
+    pub async fn maybe_sweep(
+        &self,
+        now: Instant,
+        database_bytes: u64,
+    ) -> Option<BTreeMap<CacheCategory, u64>> {
+        let mut last = self.last_sweep.lock().await;
+        if let Some(prev) = *last {
+            if now.saturating_duration_since(prev) < self.debounce {
+                return None;
+            }
+        }
+        *last = Some(now);
+        Some(self.cache.usage_by_category(database_bytes).await)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MEDX-09 · Download resume validation & portable ObjectStore
+// ---------------------------------------------------------------------------
+
+/// Validate an HTTP `206 Partial Content` response before appending resumed bytes (`MEDX-09`).
+pub fn validate_resume_response(
+    expected_offset: u64,
+    expected_etag: Option<&str>,
+    content_range: Option<&str>,
+    actual_etag: Option<&str>,
+) -> Result<(), ClientError> {
+    if let Some(exp) = expected_etag {
+        if actual_etag != Some(exp) {
+            return Err(ClientError::InvalidArgument(
+                "resume ETag mismatch; restart download from byte 0".to_owned(),
+            ));
+        }
+    }
+    let cr = content_range.ok_or_else(|| {
+        ClientError::InvalidArgument("missing Content-Range header on resume".to_owned())
+    })?;
+    let rest = cr.trim().strip_prefix("bytes ").ok_or_else(|| {
+        ClientError::InvalidArgument("invalid Content-Range unit".to_owned())
+    })?;
+    let (range_part, _) = rest.split_once('/').ok_or_else(|| {
+        ClientError::InvalidArgument("invalid Content-Range format".to_owned())
+    })?;
+    let (start_s, _) = range_part.split_once('-').ok_or_else(|| {
+        ClientError::InvalidArgument("invalid Content-Range start".to_owned())
+    })?;
+    let start: u64 = start_s.parse().map_err(|_| {
+        ClientError::InvalidArgument("invalid Content-Range numeric start".to_owned())
+    })?;
+    if start != expected_offset {
+        return Err(ClientError::InvalidArgument(format!(
+            "Content-Range start {start} does not match expected offset {expected_offset}"
+        )));
+    }
+    Ok(())
+}
+
+/// Abstract blob store allowing local disk or optional S3/MinIO/R2 backends (`MEDX-09`).
+pub trait ObjectStore: Send + Sync {
+    fn put<'a>(&'a self, key: &'a str, bytes: &'a [u8]) -> StoreBoxFuture<'a, Result<(), ClientError>>;
+    fn get<'a>(&'a self, key: &'a str) -> StoreBoxFuture<'a, Result<Option<Vec<u8>>, ClientError>>;
+    fn delete<'a>(&'a self, key: &'a str) -> StoreBoxFuture<'a, Result<(), ClientError>>;
+}
+
+/// Local filesystem [`ObjectStore`] implementation.
+#[derive(Debug, Clone)]
+pub struct LocalDiskObjectStore {
+    root: PathBuf,
+}
+
+impl LocalDiskObjectStore {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    fn object_path(&self, key: &str) -> Result<PathBuf, ClientError> {
+        if key.is_empty() || key.contains("..") || key.starts_with('/') || key.starts_with('\\') {
+            return Err(ClientError::InvalidArgument(
+                "invalid object store key".to_owned(),
+            ));
+        }
+        Ok(self.root.join(key))
+    }
+}
+
+impl ObjectStore for LocalDiskObjectStore {
+    fn put<'a>(&'a self, key: &'a str, bytes: &'a [u8]) -> StoreBoxFuture<'a, Result<(), ClientError>> {
+        Box::pin(async move {
+            let target = self.object_path(key)?;
+            let tmp = target.with_extension(format!(
+                "obj.tmp.{}",
+                TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            write_file_atomic(&tmp, &target, bytes)
+        })
+    }
+
+    fn get<'a>(&'a self, key: &'a str) -> StoreBoxFuture<'a, Result<Option<Vec<u8>>, ClientError>> {
+        Box::pin(async move {
+            let path = self.object_path(key)?;
+            match std::fs::read(&path) {
+                Ok(data) => Ok(Some(data)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(ClientError::InvalidArgument(format!(
+                    "object store read failed: {e}"
+                ))),
+            }
+        })
+    }
+
+    fn delete<'a>(&'a self, key: &'a str) -> StoreBoxFuture<'a, Result<(), ClientError>> {
+        Box::pin(async move {
+            let path = self.object_path(key)?;
+            match std::fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(ClientError::InvalidArgument(format!(
+                    "object store delete failed: {e}"
+                ))),
+            }
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MEDX-10 · Link preview size guard (SSRF check delegates to max-transport-native)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkPreviewLimits {
+    pub max_html_bytes: usize,
+    pub max_image_bytes: usize,
+    pub max_thumb_dim: u32,
+}
+
+impl Default for LinkPreviewLimits {
+    fn default() -> Self {
+        Self {
+            max_html_bytes: 512 * 1024,
+            max_image_bytes: 5 * 1024 * 1024,
+            max_thumb_dim: 512,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MEDX-11 · CallSoundAssets manifest validator & local fallback
+// ---------------------------------------------------------------------------
+
+/// Canonical remote call sound asset keys from MAX `26.46.0` (`MEDX-11`).
+pub const CALL_SOUND_KEYS: &[&str] = &[
+    "finished",
+    "gsm_redirect",
+    "connecting",
+    "connected",
+    "busy",
+    "record_start_v2",
+    "record_stop_v2",
+    "waiting",
+    "hold_ru",
+    "hold_en",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallSoundEntry {
+    pub url: String,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CallSoundManifest {
+    pub sounds: BTreeMap<String, CallSoundEntry>,
+}
+
+impl CallSoundManifest {
+    /// Parse and strictly validate SHA-256 hex (`[0-9a-f]{64}`) and HTTPS URLs.
+    pub fn parse_and_validate(json: &str) -> Result<Self, ClientError> {
+        let manifest: Self = serde_json::from_str(json)
+            .map_err(|e| ClientError::InvalidArgument(format!("invalid sound manifest: {e}")))?;
+        for (key, entry) in &manifest.sounds {
+            if !entry.url.starts_with("https://") {
+                return Err(ClientError::InvalidArgument(format!(
+                    "sound asset '{key}' URL must use https://"
+                )));
+            }
+            let valid_hex = entry.sha256.len() == 64
+                && entry
+                    .sha256
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+            if !valid_hex {
+                return Err(ClientError::InvalidArgument(format!(
+                    "sound asset '{key}' has invalid lowercase sha256 hex"
+                )));
+            }
+        }
+        Ok(manifest)
+    }
+
+    /// Resolve a remote sound key or fall back safely to the bundled local sound name.
+    pub fn resolve_or_fallback<'a>(&'a self, key: &'a str) -> &'a str {
+        self.sounds
+            .get(key)
+            .map(|e| e.url.as_str())
+            .unwrap_or(key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn temp_cache_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "max_rust_mc_{tag}_{}_{}",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[tokio::test]
+    async fn twenty_concurrent_callers_trigger_exactly_one_fetch() {
+        let dir = temp_cache_dir("sf");
+        let cache = MediaCache::new(&dir, MediaCacheConfig::default());
+        let fetches = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for _ in 0..20 {
+            let c = cache.clone();
+            let f = Arc::clone(&fetches);
+            handles.push(tokio::spawn(async move {
+                c.get_or_fetch(CacheCategory::Photos, "img-42", || async move {
+                    f.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    Ok(b"hello-img".to_vec())
+                })
+                .await
+            }));
+        }
+        for h in handles {
+            let p = h.await.unwrap().unwrap();
+            assert_eq!(std::fs::read(p).unwrap(), b"hello-img");
+        }
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn clear_invalidates_stale_in_flight_write_and_keeps_pinned_region() {
+        let dir = temp_cache_dir("gen");
+        let cache = MediaCache::new(
+            &dir,
+            MediaCacheConfig {
+                max_lru_bytes: 100,
+                max_single_file_bytes: 50,
+                max_keep_bytes: 20,
+            },
+        );
+        let gen0 = cache.generation().await;
+        let kept = cache.keep_media("del-1", b"1234567890").await.unwrap();
+        assert!(matches!(kept, KeepOutcome::Stored(_)));
+        let overflow = cache.keep_media("del-2", b"12345678901").await.unwrap();
+        assert!(matches!(overflow, KeepOutcome::RegionFull { .. }));
+
+        cache.clear().await;
+        let stale = cache
+            .put_with_generation(CacheCategory::Photos, "p1", b"old", gen0)
+            .await
+            .unwrap();
+        assert_eq!(stale, CacheCommitOutcome::StaleGeneration);
+        assert!(cache.get(CacheCategory::Photos, "p1").await.is_none());
+        assert!(cache.get_kept("del-1").await.is_some());
+
+        let gen1 = cache.generation().await;
+        let fresh = cache
+            .put_with_generation(CacheCategory::Photos, "p1", b"new", gen1)
+            .await
+            .unwrap();
+        assert!(matches!(fresh, CacheCommitOutcome::Stored(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn object_store_and_call_sound_manifest_work() {
+        let dir = temp_cache_dir("obj");
+        let store = LocalDiskObjectStore::new(&dir);
+        store.put("a/b.bin", b"xyz").await.unwrap();
+        assert_eq!(store.get("a/b.bin").await.unwrap(), Some(b"xyz".to_vec()));
+        assert!(store.put("../escape", b"bad").await.is_err());
+        store.delete("a/b.bin").await.unwrap();
+        assert_eq!(store.get("a/b.bin").await.unwrap(), None);
+
+        assert!(validate_resume_response(100, Some("\"e1\""), Some("bytes 100-199/500"), Some("\"e1\"")).is_ok());
+        assert!(validate_resume_response(100, Some("\"e1\""), Some("bytes 100-199/500"), Some("\"e2\"")).is_err());
+
+        let good_sha = "a".repeat(64);
+        let manifest_json = format!(
+            r#"{{"sounds":{{"finished":{{"url":"https://cdn.example/fin.ogg","sha256":"{good_sha}"}}}}}}"#
+        );
+        let m = CallSoundManifest::parse_and_validate(&manifest_json).unwrap();
+        assert_eq!(m.resolve_or_fallback("finished"), "https://cdn.example/fin.ogg");
+        assert_eq!(m.resolve_or_fallback("busy"), "busy");
+
+        let bad_json = r#"{"sounds":{"busy":{"url":"http://cdn.example/b.ogg","sha256":"abc"}}}"#;
+        assert!(CallSoundManifest::parse_and_validate(bad_json).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
