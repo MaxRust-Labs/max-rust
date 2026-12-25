@@ -552,6 +552,134 @@ mod tests {
         assert_eq!(svc.in_flight_waiters(), 0);
         assert_eq!(svc.state(), SyncState::RestoringLocal);
     }
+
+    #[test]
+    fn list_01_05_stable_ordering_pins_folders_and_preview_priority() {
+        let mut list = ObservableChatList::new();
+        list.upsert(ChatListRow {
+            chat_id: 2,
+            pinned: false,
+            archived: false,
+            folder_id: Some(1),
+            last_message_time_ms: 100,
+            preview_text: "old".into(),
+            draft_text: None,
+            unread_count: 1,
+            has_pending_send: false,
+        });
+        list.upsert(ChatListRow {
+            chat_id: 1,
+            pinned: false,
+            archived: false,
+            folder_id: Some(1),
+            last_message_time_ms: 100,
+            preview_text: "tie".into(),
+            draft_text: Some("draft!".into()),
+            unread_count: 0,
+            has_pending_send: false,
+        });
+        list.upsert(ChatListRow {
+            chat_id: 3,
+            pinned: true,
+            archived: false,
+            folder_id: Some(2),
+            last_message_time_ms: 50,
+            preview_text: "pinned".into(),
+            draft_text: None,
+            unread_count: 0,
+            has_pending_send: true,
+        });
+        let all = list.snapshot(ChatListFilter::All);
+        assert_eq!(
+            all.iter().map(|r| r.chat_id).collect::<Vec<_>>(),
+            vec![3, 1, 2]
+        );
+        assert_eq!(all[1].effective_preview(), "draft!");
+        let f1 = list.snapshot(ChatListFilter::Folder(1));
+        assert_eq!(f1.len(), 2);
+        assert_eq!(list.revision(), 3);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0.73.0 · Observable chat list with stable order & filters (LIST-01..05)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatListFilter {
+    All,
+    Archived,
+    Folder(i64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatListRow {
+    pub chat_id: i64,
+    pub pinned: bool,
+    pub archived: bool,
+    pub folder_id: Option<i64>,
+    pub last_message_time_ms: i64,
+    pub preview_text: String,
+    pub draft_text: Option<String>,
+    pub unread_count: i32,
+    pub has_pending_send: bool,
+}
+
+impl ChatListRow {
+    pub fn effective_preview(&self) -> &str {
+        self.draft_text
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.preview_text)
+    }
+}
+
+/// Deterministic revisioned chat list matching full-query ordering (`LIST-01..05`).
+#[derive(Debug, Default)]
+pub struct ObservableChatList {
+    revision: u64,
+    rows: std::collections::BTreeMap<i64, ChatListRow>,
+}
+
+impl ObservableChatList {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn upsert(&mut self, row: ChatListRow) -> u64 {
+        self.rows.insert(row.chat_id, row);
+        self.revision = self.revision.saturating_add(1);
+        self.revision
+    }
+
+    pub fn remove(&mut self, chat_id: i64) -> Option<u64> {
+        self.rows.remove(&chat_id)?;
+        self.revision = self.revision.saturating_add(1);
+        Some(self.revision)
+    }
+
+    pub fn snapshot(&self, filter: ChatListFilter) -> Vec<&ChatListRow> {
+        let mut out: Vec<&ChatListRow> = self
+            .rows
+            .values()
+            .filter(|r| match filter {
+                ChatListFilter::All => !r.archived,
+                ChatListFilter::Archived => r.archived,
+                ChatListFilter::Folder(fid) => r.folder_id == Some(fid) && !r.archived,
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.last_message_time_ms.cmp(&a.last_message_time_ms))
+                .then_with(|| a.chat_id.cmp(&b.chat_id))
+        });
+        out
+    }
 }
 
 // ---------------------------------------------------------------------------
