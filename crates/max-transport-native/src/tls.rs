@@ -187,18 +187,24 @@ impl TcpTlsTransport {
     }
 }
 
+const SCRATCH_RETAIN_CAP: usize = 64 * 1024;
+
 /// Generic reader half over any `AsyncRead + Unpin` stream (TCP+TLS, `tokio::io::duplex`, etc.).
 pub struct GenericPacketReader<R> {
     stream: R,
+    scratch: Vec<u8>,
 }
 
 impl<R: AsyncReadExt + Unpin> GenericPacketReader<R> {
     pub fn new(stream: R) -> Self {
-        Self { stream }
+        Self {
+            stream,
+            scratch: Vec::new(),
+        }
     }
 
     pub async fn recv_packet(&mut self) -> Result<Packet, TransportError> {
-        read_packet_from(&mut self.stream).await
+        read_packet_into_scratch(&mut self.stream, &mut self.scratch).await
     }
 }
 
@@ -249,15 +255,48 @@ pub async fn write_packet_to<W: AsyncWriteExt + Unpin>(
 pub async fn read_packet_from<R: AsyncReadExt + Unpin>(
     reader: &mut R,
 ) -> Result<Packet, TransportError> {
+    let mut scratch = Vec::new();
+    read_packet_into_scratch(reader, &mut scratch).await
+}
+
+async fn read_packet_into_scratch<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    scratch: &mut Vec<u8>,
+) -> Result<Packet, TransportError> {
     let mut hdr_buf = [0u8; HEADER_LEN];
     reader.read_exact(&mut hdr_buf).await?;
     let header = PacketHeader::decode(&hdr_buf)?;
+    let len = header.payload_len as usize;
 
-    let mut wire_payload = vec![0u8; header.payload_len as usize];
-    if !wire_payload.is_empty() {
-        reader.read_exact(&mut wire_payload).await?;
-    }
-    let packet = Packet::decode_body(header, &wire_payload)?;
+    let packet = if header.cof == 0 {
+        // Avoid the extra `wire_payload.to_vec()` copy for uncompressed frames (WIREPERF-02).
+        let mut payload = vec![0u8; len];
+        if len > 0 {
+            reader.read_exact(&mut payload).await?;
+        }
+        Packet {
+            ver: header.ver,
+            cmd: header.cmd,
+            seq: header.seq,
+            opcode: header.opcode,
+            payload,
+        }
+    } else {
+        scratch.resize(len, 0);
+        let res = if len > 0 {
+            reader.read_exact(&mut scratch[..len]).await
+        } else {
+            Ok(0)
+        };
+        if let Err(e) = res {
+            shrink_scratch(scratch);
+            return Err(e.into());
+        }
+        let decoded = Packet::decode_body(header, &scratch[..len]);
+        shrink_scratch(scratch);
+        decoded?
+    };
+
     debug!(
         seq = packet.seq,
         opcode = %packet.opcode_enum(),
@@ -268,4 +307,87 @@ pub async fn read_packet_from<R: AsyncReadExt + Unpin>(
         "received packet"
     );
     Ok(packet)
+}
+
+fn shrink_scratch(scratch: &mut Vec<u8>) {
+    scratch.clear();
+    if scratch.capacity() > SCRATCH_RETAIN_CAP {
+        scratch.shrink_to(SCRATCH_RETAIN_CAP);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use max_proto::{PacketCmd, PROTOCOL_VERSION};
+
+    #[tokio::test]
+    async fn rel560_reader_reuses_scratch_shrinks_after_large_frame_and_preserves_errors() {
+        let (mut writer, reader) = tokio::io::duplex(256 * 1024);
+        let mut pkt_reader = GenericPacketReader::new(reader);
+
+        // Uncompressed frame (`cof == 0`) with zero double-copy.
+        let raw_pkt = Packet {
+            ver: PROTOCOL_VERSION,
+            cmd: PacketCmd::ResponseOk,
+            seq: 1,
+            opcode: 19,
+            payload: b"hello".to_vec(),
+        };
+        let raw_wire = raw_pkt.encode_uncompressed().unwrap();
+
+        // Large incompressible-ish LZ4 frame exceeding SCRATCH_RETAIN_CAP.
+        let mut big_payload = Vec::with_capacity(96 * 1024);
+        let mut x: u32 = 0x1234_5678;
+        for _ in 0..(96 * 1024) {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            big_payload.push((x >> 24) as u8);
+        }
+        let big_pkt = Packet {
+            ver: PROTOCOL_VERSION,
+            cmd: PacketCmd::ResponseOk,
+            seq: 2,
+            opcode: 49,
+            payload: big_payload.clone(),
+        };
+        let big_wire = big_pkt.encode().unwrap();
+
+        // Small compressed frame afterwards.
+        let small_lz4 = Packet {
+            ver: PROTOCOL_VERSION,
+            cmd: PacketCmd::ResponseOk,
+            seq: 3,
+            opcode: 49,
+            payload: vec![b'A'; 512],
+        };
+        let small_wire = small_lz4.encode().unwrap();
+
+        let writer_task = tokio::spawn(async move {
+            // Write raw packet fragmented 1 byte at a time.
+            for chunk in raw_wire.chunks(1) {
+                writer.write_all(chunk).await.unwrap();
+            }
+            writer.write_all(&big_wire).await.unwrap();
+            writer.write_all(&small_wire).await.unwrap();
+            // Truncated frame header/body to verify error equivalence.
+            writer.write_all(&[10, 0, 0, 4, 0, 19, 0, 0, 0, 5, 1, 2]).await.unwrap();
+        });
+
+        let got_raw = pkt_reader.recv_packet().await.unwrap();
+        assert_eq!(got_raw.payload, b"hello");
+        assert_eq!(pkt_reader.scratch.capacity(), 0);
+
+        let got_big = pkt_reader.recv_packet().await.unwrap();
+        assert_eq!(got_big.payload, big_payload);
+        assert!(pkt_reader.scratch.capacity() <= SCRATCH_RETAIN_CAP);
+
+        let got_small = pkt_reader.recv_packet().await.unwrap();
+        assert_eq!(got_small.payload, vec![b'A'; 512]);
+        assert!(pkt_reader.scratch.capacity() <= SCRATCH_RETAIN_CAP);
+
+        let err = pkt_reader.recv_packet().await;
+        assert!(err.is_err());
+
+        writer_task.await.unwrap();
+    }
 }

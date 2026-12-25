@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.56.0
+
+- **WIREPERF-01–WIREPERF-05 (`max-transport-native::tls`):** Eliminated the extra `wire_payload.to_vec()` copy for uncompressed (`cof == 0`) packets inside `read_packet_into_scratch` without altering `max-proto` public API. Added per-reader reusable `scratch` buffer for compressed (LZ4/Zstd) frames with post-frame shrink cap (`64 KiB`), avoiding unbounded pools and global locks while preserving exact framing, decompression limits, and error semantics.
+
 ## 0.55.0
 
 - **FTSPERF-01–FTSPERF-05 (`max-client::store::sqlite`):** Selected `chat_id`, `message_id`, and `search_text` during `upsert_message_in_tx` conflict lookup and omitted `search_text` from `UPDATE ... SET` when `(chat_id, message_id, search_text)` are unchanged, skipping SQLite's `AFTER UPDATE OF search_text` trigger (`messages_fts_au`) and eliminating redundant FTS5 delete+insert churn while still persisting metadata updates (`cid`, `status`, reactions, `edit_count`). Verified trigger-skip count = 0 via test audit trigger and multilingual Cyrillic/Latin FTS parity. SQLite schema stays at v7.
