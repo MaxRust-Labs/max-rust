@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.51.0
+
+- **PERF-01–PERF-05:** Established `0.50.0` (`717f9144ba2b518e996ac8a76f450c44212a34dc`) release baseline with `bench_suite` (`B01`–`B30`, all `invariants_ok: true`) and `bm10_cold_open --pairs 15` on Windows 11 / AMD Ryzen 5 5500 / `rustc 1.99.1`, leaving `benchmarks/thresholds.json` (`approved: false`) untouched. Confirmed priority ranking for `REL-520`–`REL-590`. SQLite schema stays at v7.
+
 ## 0.50.0
 
 - **CMT-01–CMT-05 (`max-client::comments`):** Added thread-scoped `CommentThreadStore` keyed by `(account_id, chat_id, post_id, comment_id)` supporting single-comment lookup (`get_comment`), thread-validated optimistic editing with exact rollback on `PermissionDenied`, typed deletion refusal without mutating state, revision-checked reactions, and `apply_server_push` preventing stale push/response reordering or resurrecting deleted comments. SQLite schema stays at v7.
