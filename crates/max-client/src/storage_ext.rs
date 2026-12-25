@@ -572,4 +572,222 @@ mod tests {
         let err = c_diff.decrypt(b"db-key", &blob).unwrap_err().to_string();
         assert!(err.contains("KdfMismatch"));
     }
+
+    #[test]
+    fn org_01_05_archive_labels_pins_reminders_undo_and_cleanup() {
+        let mut org = LocalChatOrgStore::new();
+        org.set_archived(1, 10, true);
+        org.add_label(1, 10, "work");
+        org.set_favorite(1, 10, true);
+        org.set_local_pins(1, vec![10, 20]);
+        assert!(!org.is_archived(2, 10));
+
+        org.add_reminder(1, 10, 500, 9_999);
+        org.mark_message_deleted(1, 10, 500);
+        let reminders = org.reminders(1);
+        assert!(reminders[0].target_deleted);
+
+        // Undoable delete restores chat from pending delete state.
+        org.mark_delete_pending(1, 20);
+        assert!(org.undo_delete(1, 20));
+        assert!(!org.is_delete_pending(1, 20));
+
+        // Cleanup estimate excludes chats with active outbox items.
+        let est = org.estimate_cleanup(1, 10, 4_096, 2);
+        assert_eq!(est.reclaimable_bytes, 0);
+        assert_eq!(est.skipped_active_outbox_items, 2);
+        let est_clean = org.estimate_cleanup(1, 10, 4_096, 0);
+        assert_eq!(est_clean.reclaimable_bytes, 4_096);
+
+        // Round-trip snapshot survives restart.
+        let snap = org.export_snapshot();
+        let restored = LocalChatOrgStore::from_snapshot(snap);
+        assert!(restored.is_archived(1, 10));
+        assert_eq!(restored.local_pins(1), &[10, 20]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0.67.0 · Local chat organization, reminders & cleanup policy (ORG-01..05)
+// ---------------------------------------------------------------------------
+
+use std::collections::BTreeSet;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChatDisposition {
+    Active,
+    LocalArchived,
+    ServerHidden,
+    DeletePending,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageReminder {
+    pub account_id: i64,
+    pub chat_id: i64,
+    pub message_id: i64,
+    pub due_at_ms: i64,
+    pub completed: bool,
+    pub target_deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatCleanupEstimate {
+    pub chat_id: i64,
+    pub reclaimable_bytes: u64,
+    pub skipped_active_outbox_items: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OrgSnapshot {
+    pub dispositions: BTreeMap<(i64, i64), ChatDisposition>,
+    pub labels: BTreeMap<(i64, i64), BTreeSet<String>>,
+    pub favorites: BTreeSet<(i64, i64)>,
+    pub local_pins: BTreeMap<i64, Vec<i64>>,
+    pub reminders: Vec<MessageReminder>,
+}
+
+/// Account-scoped local archive, labels, pins, reminders & delete-undo without altering server state.
+#[derive(Debug, Default)]
+pub struct LocalChatOrgStore {
+    inner: OrgSnapshot,
+}
+
+impl LocalChatOrgStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn export_snapshot(&self) -> OrgSnapshot {
+        self.inner.clone()
+    }
+
+    pub fn from_snapshot(snap: OrgSnapshot) -> Self {
+        Self { inner: snap }
+    }
+
+    pub fn set_archived(&mut self, account_id: i64, chat_id: i64, archived: bool) {
+        if archived {
+            self.inner
+                .dispositions
+                .insert((account_id, chat_id), ChatDisposition::LocalArchived);
+        } else if self.inner.dispositions.get(&(account_id, chat_id))
+            == Some(&ChatDisposition::LocalArchived)
+        {
+            self.inner
+                .dispositions
+                .insert((account_id, chat_id), ChatDisposition::Active);
+        }
+    }
+
+    pub fn is_archived(&self, account_id: i64, chat_id: i64) -> bool {
+        self.inner.dispositions.get(&(account_id, chat_id))
+            == Some(&ChatDisposition::LocalArchived)
+    }
+
+    pub fn mark_server_hidden(&mut self, account_id: i64, chat_id: i64) {
+        self.inner
+            .dispositions
+            .insert((account_id, chat_id), ChatDisposition::ServerHidden);
+    }
+
+    pub fn mark_delete_pending(&mut self, account_id: i64, chat_id: i64) {
+        self.inner
+            .dispositions
+            .insert((account_id, chat_id), ChatDisposition::DeletePending);
+    }
+
+    pub fn is_delete_pending(&self, account_id: i64, chat_id: i64) -> bool {
+        self.inner.dispositions.get(&(account_id, chat_id))
+            == Some(&ChatDisposition::DeletePending)
+    }
+
+    /// Expose undo-delete for chats still in `DeletePending` (`ORG-03`).
+    pub fn undo_delete(&mut self, account_id: i64, chat_id: i64) -> bool {
+        if self.is_delete_pending(account_id, chat_id) {
+            self.inner
+                .dispositions
+                .insert((account_id, chat_id), ChatDisposition::Active);
+            return true;
+        }
+        false
+    }
+
+    pub fn add_label(&mut self, account_id: i64, chat_id: i64, label: impl Into<String>) {
+        self.inner
+            .labels
+            .entry((account_id, chat_id))
+            .or_default()
+            .insert(label.into());
+    }
+
+    pub fn set_favorite(&mut self, account_id: i64, chat_id: i64, favorite: bool) {
+        if favorite {
+            self.inner.favorites.insert((account_id, chat_id));
+        } else {
+            self.inner.favorites.remove(&(account_id, chat_id));
+        }
+    }
+
+    pub fn set_local_pins(&mut self, account_id: i64, ordered_chat_ids: Vec<i64>) {
+        self.inner.local_pins.insert(account_id, ordered_chat_ids);
+    }
+
+    pub fn local_pins(&self, account_id: i64) -> &[i64] {
+        self.inner
+            .local_pins
+            .get(&account_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn add_reminder(&mut self, account_id: i64, chat_id: i64, message_id: i64, due_at_ms: i64) {
+        self.inner.reminders.push(MessageReminder {
+            account_id,
+            chat_id,
+            message_id,
+            due_at_ms,
+            completed: false,
+            target_deleted: false,
+        });
+    }
+
+    pub fn mark_message_deleted(&mut self, account_id: i64, chat_id: i64, message_id: i64) {
+        for r in &mut self.inner.reminders {
+            if r.account_id == account_id && r.chat_id == chat_id && r.message_id == message_id {
+                r.target_deleted = true;
+            }
+        }
+    }
+
+    pub fn reminders(&self, account_id: i64) -> Vec<&MessageReminder> {
+        self.inner
+            .reminders
+            .iter()
+            .filter(|r| r.account_id == account_id)
+            .collect()
+    }
+
+    /// Estimate reclaimable local data while excluding chats with active outbox sends (`ORG-04`).
+    pub fn estimate_cleanup(
+        &self,
+        _account_id: i64,
+        chat_id: i64,
+        cached_bytes: u64,
+        active_outbox_items: usize,
+    ) -> ChatCleanupEstimate {
+        if active_outbox_items > 0 {
+            ChatCleanupEstimate {
+                chat_id,
+                reclaimable_bytes: 0,
+                skipped_active_outbox_items: active_outbox_items,
+            }
+        } else {
+            ChatCleanupEstimate {
+                chat_id,
+                reclaimable_bytes: cached_bytes,
+                skipped_active_outbox_items: 0,
+            }
+        }
+    }
 }
