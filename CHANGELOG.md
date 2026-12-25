@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.59.0
+
+- **LRUPERF-01–LRUPERF-05 (`max-client::media_cache`):** Added an ordered `BTreeMap<u64, String>` LRU index (`lru_order`) replacing the `O(k * N)` linear scan in `evict_lru_locked` with `O(k log N)` `pop_first()`. Moved `std::fs::remove_file` outside the async mutex and gave each LRU write a unique versioned path (`<key>.<version>`) so delayed unlinks can never delete a newer object written to the same logical key. Also fixed stale-generation cleanup to unlink the renamed target instead of the already-moved temp file.
+
 ## 0.58.0
 
 - **QUEUEPERF-01–QUEUEPERF-05 (`max-client::outbox`):** Replaced `ScheduledSendQueue`'s `Vec` (sort-on-every-insert, full-realloc `drain_due`) with per-account `BTreeMap<(i64, u64), Vec<ScheduledSendItem>>` preserving exact `(send_at_ms, id)` FIFO order (including duplicate keys and `u64::MAX`), isolating accounts, and removing empty account buckets after draining.
