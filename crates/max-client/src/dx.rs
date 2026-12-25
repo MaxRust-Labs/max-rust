@@ -516,4 +516,215 @@ mod tests {
         tel.send_window_overflow.fetch_add(2, Ordering::Relaxed);
         assert_eq!(tel.snapshot().send_window_overflow, 2);
     }
+
+    #[test]
+    fn sync_01_05_tracks_sections_priority_chat_coalescing_and_account_switch() {
+        let mut svc = SyncService::new(1);
+        assert_eq!(svc.state(), SyncState::RestoringLocal);
+        svc.mark_local_restored(true);
+        assert_eq!(svc.state(), SyncState::Connecting);
+        svc.set_active_chat(Some(77));
+        assert_eq!(svc.priority_chat(), Some(77));
+
+        // Coalesce concurrent sync requests per account.
+        let r1 = svc.request_sync(1);
+        let r2 = svc.request_sync(1);
+        assert_eq!(r1, r2);
+        assert_eq!(svc.in_flight_waiters(), 2);
+        svc.cancel_waiter();
+        assert_eq!(svc.in_flight_waiters(), 1);
+
+        // Partial failure in Contacts stays visible without blocking Chats readiness.
+        svc.update_section(SyncSection::Chats, SectionReadiness::Ready);
+        svc.update_section(
+            SyncSection::Contacts,
+            SectionReadiness::Failed("timeout".into()),
+        );
+        assert_eq!(svc.state(), SyncState::PartialFailure);
+        assert_eq!(
+            svc.section_status(SyncSection::Chats),
+            &SectionReadiness::Ready
+        );
+
+        // Switching account discards stale in-flight state.
+        svc.switch_account(2);
+        assert_eq!(svc.account_id(), 2);
+        assert_eq!(svc.in_flight_waiters(), 0);
+        assert_eq!(svc.state(), SyncState::RestoringLocal);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0.70.0 · SyncService lifecycle, per-section readiness & coalescing (SYNC-01..05)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncState {
+    RestoringLocal,
+    Connecting,
+    Syncing,
+    Ready,
+    Paused,
+    PartialFailure,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SyncSection {
+    Contacts,
+    Folders,
+    Chats,
+    Subscriptions,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SectionReadiness {
+    Pending,
+    Syncing,
+    Ready,
+    Failed(String),
+}
+
+/// Coordinates local restore, ordered sync sections, open-chat priority & coalesced waiters.
+#[derive(Debug)]
+pub struct SyncService {
+    account_id: i64,
+    epoch: u64,
+    state: SyncState,
+    local_ready: bool,
+    priority_chat_id: Option<i64>,
+    sections: std::collections::BTreeMap<SyncSection, SectionReadiness>,
+    active_sync_token: Option<u64>,
+    waiters: usize,
+}
+
+impl SyncService {
+    pub fn new(account_id: i64) -> Self {
+        let mut sections = std::collections::BTreeMap::new();
+        for s in [
+            SyncSection::Contacts,
+            SyncSection::Folders,
+            SyncSection::Chats,
+            SyncSection::Subscriptions,
+        ] {
+            sections.insert(s, SectionReadiness::Pending);
+        }
+        Self {
+            account_id,
+            epoch: 1,
+            state: SyncState::RestoringLocal,
+            local_ready: false,
+            priority_chat_id: None,
+            sections,
+            active_sync_token: None,
+            waiters: 0,
+        }
+    }
+
+    pub fn account_id(&self) -> i64 {
+        self.account_id
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn state(&self) -> SyncState {
+        self.state
+    }
+
+    pub fn local_history_ready(&self) -> bool {
+        self.local_ready
+    }
+
+    pub fn priority_chat(&self) -> Option<i64> {
+        self.priority_chat_id
+    }
+
+    pub fn set_active_chat(&mut self, chat_id: Option<i64>) {
+        self.priority_chat_id = chat_id;
+    }
+
+    pub fn in_flight_waiters(&self) -> usize {
+        self.waiters
+    }
+
+    pub fn mark_local_restored(&mut self, ready: bool) {
+        self.local_ready = ready;
+        if ready && self.state == SyncState::RestoringLocal {
+            self.state = SyncState::Connecting;
+        }
+    }
+
+    pub fn pause(&mut self) {
+        self.state = SyncState::Paused;
+    }
+
+    pub fn resume(&mut self) {
+        if self.state == SyncState::Paused {
+            self.recompute_state();
+        }
+    }
+
+    /// Coalesce concurrent sync requests into a single token (`SYNC-04`).
+    pub fn request_sync(&mut self, account_id: i64) -> u64 {
+        if account_id != self.account_id {
+            self.switch_account(account_id);
+        }
+        let token = *self.active_sync_token.get_or_insert(self.epoch);
+        self.waiters = self.waiters.saturating_add(1);
+        if self.state == SyncState::Connecting {
+            self.state = SyncState::Syncing;
+        }
+        token
+    }
+
+    pub fn cancel_waiter(&mut self) {
+        self.waiters = self.waiters.saturating_sub(1);
+        if self.waiters == 0 {
+            self.active_sync_token = None;
+        }
+    }
+
+    pub fn update_section(&mut self, section: SyncSection, status: SectionReadiness) {
+        self.sections.insert(section, status);
+        self.recompute_state();
+    }
+
+    pub fn section_status(&self, section: SyncSection) -> &SectionReadiness {
+        self.sections
+            .get(&section)
+            .unwrap_or(&SectionReadiness::Pending)
+    }
+
+    pub fn switch_account(&mut self, new_account_id: i64) {
+        self.account_id = new_account_id;
+        self.epoch = self.epoch.saturating_add(1);
+        self.state = SyncState::RestoringLocal;
+        self.local_ready = false;
+        self.priority_chat_id = None;
+        self.active_sync_token = None;
+        self.waiters = 0;
+        for v in self.sections.values_mut() {
+            *v = SectionReadiness::Pending;
+        }
+    }
+
+    fn recompute_state(&mut self) {
+        if self
+            .sections
+            .values()
+            .any(|s| matches!(s, SectionReadiness::Failed(_)))
+        {
+            self.state = SyncState::PartialFailure;
+        } else if self
+            .sections
+            .values()
+            .all(|s| matches!(s, SectionReadiness::Ready))
+        {
+            self.state = SyncState::Ready;
+            self.active_sync_token = None;
+        } else if self.local_ready {
+            self.state = SyncState::Syncing;
+        }
+    }
 }

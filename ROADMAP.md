@@ -4,7 +4,7 @@
 
 Standalone Rust SDK for MAX Mobile. MaxGram and MaxCLI use it directly. Official MAX, SDK and application versions change independently.
 
-**[v0.65.0](CHANGELOG.md)** · [0.2.0](docs/sdk-0.2.md) · [MaxGram](https://github.com/MaxRust-Labs/max-android/blob/main/ROADMAP.md)
+**[v0.70.0](CHANGELOG.md)** · [0.2.0](docs/sdk-0.2.md) · [MaxGram](https://github.com/MaxRust-Labs/max-android/blob/main/ROADMAP.md)
 
 A shared topic links related checks. The SDK milestone does not set a minimum dependency version. Test the pinned tag first. MaxGram releases independently. Keep the SDK tag and Cargo.lock unchanged for UI, navigation and local state changes. If Rust already supports the operation, extend the bridge in max-android and rebuild Kotlin bindings and .so from one revision. A new MaxRust tag is needed only for a confirmed SDK gap or defect with no suitable existing tag.
 
@@ -76,6 +76,11 @@ Steps below are planned increments leading to each minor. Tags identify releases
 | 0.63.0 | [0.63.0 · Forward and copy builder](docs/roadmap/0.63.0.md) | — |
 | 0.64.0 | [0.64.0 · Stickers and animoji catalog](docs/roadmap/0.64.0.md) | — |
 | 0.65.0 | [0.65.0 · Privacy management](docs/roadmap/0.65.0.md) | — |
+| 0.66.0 | [0.66.0 · Address book](docs/roadmap/0.66.0.md) | — |
+| 0.67.0 | [0.67.0 · Local chat organization](docs/roadmap/0.67.0.md) | — |
+| 0.68.0 | [0.68.0 · Shared chat content](docs/roadmap/0.68.0.md) | — |
+| 0.69.0 | [0.69.0 · MAX link parsing](docs/roadmap/0.69.0.md) | — |
+| 0.70.0 | [0.70.0 · Sync service](docs/roadmap/0.70.0.md) | — |
 | 0.34.1–0.34.6 | [1.0.0 · Stable public API](docs/roadmap/1.0.0.md) | [1.0.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/1.0.0.md) |
 
 ## Change policy

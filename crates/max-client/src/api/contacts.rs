@@ -341,10 +341,20 @@ pub struct BookDiffEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BookApplyResult {
-    Applied { key: String, contact_id: Option<i64> },
-    SkippedUnapproved { key: String },
-    PermissionDenied { key: String },
-    AmbiguousManualReview { key: String, candidate_ids: Vec<i64> },
+    Applied {
+        key: String,
+        contact_id: Option<i64>,
+    },
+    SkippedUnapproved {
+        key: String,
+    },
+    PermissionDenied {
+        key: String,
+    },
+    AmbiguousManualReview {
+        key: String,
+        candidate_ids: Vec<i64>,
+    },
 }
 
 pub fn normalize_phone_digits(raw: &str) -> String {
@@ -471,7 +481,10 @@ impl AddressBookStore {
                     });
                 }
                 BookMatchKind::Exact { contact_id } => {
-                    let list = self.by_phone.entry(entry.normalized_phone.clone()).or_default();
+                    let list = self
+                        .by_phone
+                        .entry(entry.normalized_phone.clone())
+                        .or_default();
                     if let Some(rec) = list.iter_mut().find(|r| r.contact_id == Some(*contact_id)) {
                         rec.device_name = Some(entry.proposed_name.clone());
                     }
@@ -526,10 +539,7 @@ impl AddressBookStore {
 
     pub fn records_for_phone(&self, phone: &str) -> &[AddressBookRecord] {
         let norm = normalize_phone_digits(phone);
-        self.by_phone
-            .get(&norm)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        self.by_phone.get(&norm).map(Vec::as_slice).unwrap_or(&[])
     }
 }
 
@@ -552,7 +562,10 @@ mod tests {
         ];
         let mut diff = book.diff_vcard_import(&incoming);
         assert_eq!(diff.len(), 2); // Deduplicated normalized phone
-        assert!(matches!(diff[0].match_kind, BookMatchKind::Ambiguous { .. }));
+        assert!(matches!(
+            diff[0].match_kind,
+            BookMatchKind::Ambiguous { .. }
+        ));
         diff[0].approved = true;
         diff[1].approved = true;
 
@@ -578,6 +591,9 @@ mod tests {
         // Permission denied blocks network/device writes.
         book.set_permission(false);
         let denied = book.apply_selected(&diff);
-        assert!(matches!(denied[1], BookApplyResult::PermissionDenied { .. }));
+        assert!(matches!(
+            denied[1],
+            BookApplyResult::PermissionDenied { .. }
+        ));
     }
 }

@@ -681,8 +681,7 @@ impl LocalChatOrgStore {
     }
 
     pub fn is_archived(&self, account_id: i64, chat_id: i64) -> bool {
-        self.inner.dispositions.get(&(account_id, chat_id))
-            == Some(&ChatDisposition::LocalArchived)
+        self.inner.dispositions.get(&(account_id, chat_id)) == Some(&ChatDisposition::LocalArchived)
     }
 
     pub fn mark_server_hidden(&mut self, account_id: i64, chat_id: i64) {
@@ -698,8 +697,7 @@ impl LocalChatOrgStore {
     }
 
     pub fn is_delete_pending(&self, account_id: i64, chat_id: i64) -> bool {
-        self.inner.dispositions.get(&(account_id, chat_id))
-            == Some(&ChatDisposition::DeletePending)
+        self.inner.dispositions.get(&(account_id, chat_id)) == Some(&ChatDisposition::DeletePending)
     }
 
     /// Expose undo-delete for chats still in `DeletePending` (`ORG-03`).

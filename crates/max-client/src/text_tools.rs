@@ -496,7 +496,10 @@ mod tests {
         assert_eq!(bad_host.suggested_actions, vec![LinkAction::None]);
 
         let double_enc = parse_max_link("https://max.ru/join/%252e%252e");
-        assert!(matches!(double_enc.target, MaxLinkTarget::Unsupported { .. }));
+        assert!(matches!(
+            double_enc.target,
+            MaxLinkTarget::Unsupported { .. }
+        ));
     }
 }
 
@@ -509,20 +512,43 @@ pub const MAX_ALT_APP_SCHEME: &str = "messaging-platform://";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MaxLinkTarget {
-    User { handle: String },
-    Dialog { id: i64 },
-    Post { channel: String, post_id: i64 },
-    Comment { channel: String, post_id: i64, comment_id: i64 },
-    Invite { hash: String },
-    Story { owner_id: i64, story_id: i64 },
-    Bot { handle: String, start: Option<String> },
-    MiniApp { handle: String },
+    User {
+        handle: String,
+    },
+    Dialog {
+        id: i64,
+    },
+    Post {
+        channel: String,
+        post_id: i64,
+    },
+    Comment {
+        channel: String,
+        post_id: i64,
+        comment_id: i64,
+    },
+    Invite {
+        hash: String,
+    },
+    Story {
+        owner_id: i64,
+        story_id: i64,
+    },
+    Bot {
+        handle: String,
+        start: Option<String>,
+    },
+    MiniApp {
+        handle: String,
+    },
     CallInvite {
         token: String,
         ttl_secs: u64,
         requires_link_info: bool,
     },
-    Unsupported { reason: String },
+    Unsupported {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -602,7 +628,11 @@ pub fn parse_max_link(raw: &str) -> ParsedMaxLink {
             true,
         ),
         ["dialog", id] => match id.parse::<i64>() {
-            Ok(id) => (MaxLinkTarget::Dialog { id }, vec![LinkAction::OpenDialog], false),
+            Ok(id) => (
+                MaxLinkTarget::Dialog { id },
+                vec![LinkAction::OpenDialog],
+                false,
+            ),
             Err(_) => return unsupported(trimmed, scheme, "invalid dialog id"),
         },
         ["story", owner, story] => match (owner.parse::<i64>(), story.parse::<i64>()) {
@@ -631,7 +661,8 @@ pub fn parse_max_link(raw: &str) -> ParsedMaxLink {
             ),
             Err(_) => return unsupported(trimmed, scheme, "unrecognized two-segment path"),
         },
-        [channel, post_id, comment_id] => match (post_id.parse::<i64>(), comment_id.parse::<i64>()) {
+        [channel, post_id, comment_id] => match (post_id.parse::<i64>(), comment_id.parse::<i64>())
+        {
             (Ok(post_id), Ok(comment_id)) => (
                 MaxLinkTarget::Comment {
                     channel: (*channel).to_owned(),

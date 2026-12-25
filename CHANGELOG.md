@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.70.0
+
+- **SYNC-01–SYNC-05 (`max-client::dx`):** Added `SyncService`, `SyncState`, `SyncSection`, and `SectionReadiness` with local-first restore ordering, per-section readiness/partial-failure reporting, open-chat priority, coalesced sync waiters with cancellation, and epoch reset on account switch.
+
+## 0.69.0
+
+- **LINK-01–LINK-05 (`max-client::text_tools`):** Added side-effect-free `parse_max_link`, `MaxLinkTarget`, `LinkAction`, `ParsedMaxLink`, `CALL_INVITEE_TTL_SECS` (`60`), and `MAX_ALT_APP_SCHEME` (`messaging-platform://`), rejecting disallowed hosts and double-encoding without joining chats or opening apps.
+
+## 0.68.0
+
+- **LIBRARY-01–LIBRARY-05 (`max-client::media_cache`):** Added `SharedContentLibrary`, `SharedContentItem`, and `SharedMediaCategory` keyed by `(chat_id, message_id, position)` with category filtering, album grouping, source-deletion removal, and cache-eviction availability updates.
+
+## 0.67.0
+
+- **ORG-01–ORG-05 (`max-client::storage_ext`):** Added `LocalChatOrgStore`, `OrgSnapshot`, `ChatDisposition`, `MessageReminder`, and `ChatCleanupEstimate` with account-scoped local archive/labels/favorites/pins, undo-delete exposure, deleted-target reminder flags, and outbox-safe cleanup estimates.
+
+## 0.66.0
+
+- **BOOK-01–BOOK-05 (`max-client::api::contacts`):** Added `AddressBookStore`, `AddressBookRecord`, `AvatarSource`, `BookDiffEntry`, `BookMatchKind`, `BookApplyResult`, and `normalize_phone_digits` separating server name/alias/device entry, blocking automatic merge of ambiguous matches, and gating writes on permission and explicit approval.
+
 ## 0.65.0
 
 - **PRIV-01–PRIV-05 (`max-client::client_state`):** Added `PrivacyApi`, `PrivacyScope` (`Device`/`Account`/`Server`), `PrivacyDiffEntry`, `PrivacyPreview`, and `PrivacyApplyOutcome` with optimistic server-revision conflict detection and explicit exception tracking.
