@@ -10,6 +10,7 @@ pub mod media_cache;
 pub mod media_pipeline;
 pub mod outbox;
 pub mod runtime;
+pub mod storage_ext;
 pub mod store;
 pub mod transport;
 pub mod update;
@@ -61,6 +62,13 @@ pub use client_state::{
 };
 pub use config::{ClientConfig, MaxClientBuilder, ResourceProfile};
 pub use error::ClientError;
+pub use storage_ext::{
+    atomic_replace_db_file, check_db_copy_space, check_session_stopped_for_transfer,
+    validate_archive_entry_path, verify_state_store_contract, CryptoStore, KdfParams, MediaStore,
+    MemoryDomainStore, StateStore, StorageSpaceStatus, TransferGuardError, DB_COPY_RESERVE_BYTES,
+};
+#[cfg(feature = "e2ee")]
+pub use storage_ext::{EncryptedStoreBlob, StoreCipher};
 pub use media_cache::{
     deterministic_cache_key, validate_resume_response, CacheCategory, CacheCommitOutcome,
     CacheJanitor, CallSoundEntry, CallSoundManifest, KeepOutcome, LinkPreviewLimits,

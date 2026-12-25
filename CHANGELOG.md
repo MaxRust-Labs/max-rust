@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.46.0
+
+- **STOREX-01–STOREX-06 (`max-client::storage_ext`):** Added modular `StateStore`, `MediaStore`, `CryptoStore` traits with `MemoryDomainStore` and reusable `verify_state_store_contract`; feature-gated (`e2ee`) `StoreCipher` (ChaCha20-Poly1305 + HKDF-SHA256 subkeys, volatile zeroize on `Drop`, explicit `KdfMismatch` error); stop-before-export/import and archive path-traversal guards; 50 MiB `VACUUM INTO` free-space check (`check_db_copy_space`); and `atomic_replace_db_file` with stale `-wal`/`-shm` rejection and rollback. SQLite schema stays at v7.
+
 ## 0.45.0
 
 - **STATE-01–STATE-05 (`max-client::client_state`):** Added `GhostReadStore` / `PrivacyReadPolicy` separating `ghost_mode` (presence) and `anti_read` (auto `CHAT_MARK 50`), supporting `15 -> 0 -> 3` local unread tracking, explicit `reveal`/`reveal_all`, and `ReadGateDecision::RequireExplicitReveal` for implicit reveals such as poll voting; local-only `DraftStore` isolated by `(account_id, chat_id, post_id)` with deduplication, account switch memory wipe, and account deletion purge (no speculative draft opcodes); deferred `ChatScrollMemory` (`flush_on_close`); `MessageRanges` coverage algebra (`covers_window`, `coverage_of_fetch`, `clip_older`, `clip_newer`, `clip_around`) and `should_confirm_remote_delete` enforcing the 2-minute `HISTORY_SETTLE_WINDOW_MS`; and pure-Rust FTS5 helpers (`build_fts5_prefix_query`, `should_rank_fts5_query` with `MIN_RANKED_TERM_LEN = 3`, `chunk_ids_for_hydration` with `900`). SQLite schema stays at v7.
