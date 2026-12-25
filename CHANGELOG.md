@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.61.0
+
+- **THREAD-01–THREAD-05 (`max-client::comments`):** Extended `CommentThreadStore` with `ThreadKey`, `ThreadState` (per-post read position, inclusive history ranges, post-deletion/access-revocation tombstones), portable `ThreadPersistenceSnapshot` export/import (keeping SQLite schema at v7), ref-counted observer subscriptions (`subscribe_thread`/`unsubscribe_thread`), and `reconcile_thread_count` exposing explicit incomplete-data status. Verified restart parity, late-push rejection after post deletion, observer teardown, and two-account isolation.
+
 ## 0.60.0
 
 - **SOAKPERF-01–SOAKPERF-05 (`BM-12` soak & `B01`–`B30` summary):** Completed full release `bench_suite` (`B01`–`B30`, all `invariants_ok: true`), `soak_runner` fault-injection checks (`clean=0`, `--inject-drop=2`, `--inject-dup=2`, both=`2`), and a clean 30-minute soak (`--profile 1h --rounds 1800`, `1,821,200 ms`, `1,800` expected messages, `18` deleted ranges, `2` reconnects, `0` dropped, `0` duplicates, `ok: true`). Headline deltas vs `0.50.0` (`717f914`): `B09` −47.7%, `B15` −45.3%, `B17` p95 −40.3%, `B24` p50/p95 −8.6%/−16.1%, `B29` −25.4%, `B30` −31.3%.

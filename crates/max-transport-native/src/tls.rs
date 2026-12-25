@@ -370,7 +370,10 @@ mod tests {
             writer.write_all(&big_wire).await.unwrap();
             writer.write_all(&small_wire).await.unwrap();
             // Truncated frame header/body to verify error equivalence.
-            writer.write_all(&[10, 0, 0, 4, 0, 19, 0, 0, 0, 5, 1, 2]).await.unwrap();
+            writer
+                .write_all(&[10, 0, 0, 4, 0, 19, 0, 0, 0, 5, 1, 2])
+                .await
+                .unwrap();
         });
 
         let got_raw = pkt_reader.recv_packet().await.unwrap();

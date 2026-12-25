@@ -54,11 +54,11 @@ Applications · [MaxCLI](https://github.com/MaxRust-Labs/max-cli) · [MaxGram / 
 
 ### Use the SDK
 
-[MaxRust 0.55.0](CHANGELOG.md) adds [0.51.0 baseline profiling (`PERF-01–05`), 0.52.0 indexed batch history merge (`CACHEPERF-01–05`), 0.53.0 bounded batched SQLite writes (`WRITEPERF-01–05`), 0.54.0 batched `hydrate_cache` window queries (`STARTPERF-01–05`), and 0.55.0 FTS5 unchanged-`search_text` trigger skip (`FTSPERF-01–05`)](docs/roadmap/0.55.0.md). The example pins the SDK revision so it also works before the release tag is published.
+[MaxRust 0.61.0](CHANGELOG.md) adds [0.56.0 transport buffer reuse (`WIREPERF-01–05`), 0.57.0 event-delivery clone elimination (`EVENTPERF-01–05`), 0.58.0 per-account `ScheduledSendQueue` `BTreeMap` (`QUEUEPERF-01–05`), 0.59.0 ordered `MediaCache` LRU & lock-free unlink (`LRUPERF-01–05`), 0.60.0 soak & `B01`–`B30` summary (`SOAKPERF-01–05`), and 0.61.0 comment-thread persistence & ref-counted observers (`THREAD-01–05`)](docs/roadmap/0.61.0.md). The example pins the SDK revision so it also works before the release tag is published.
 
 ```toml
 [dependencies]
-max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.55.0", rev = "9ffc766" }
+max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.61.0", rev = "714a074" }
 tokio = { version = "1", features = ["full"] }
 ```
 

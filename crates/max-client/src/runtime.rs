@@ -1431,13 +1431,15 @@ async fn handle_session_event(
                 let (chat, msg) = if has_subscribers {
                     (notif.chat.clone(), notif.message.clone())
                 } else {
-                    let _ = db_tx
-                        .send(DbWriteOp::IncomingMessage {
-                            chat_id: notif.chat_id,
-                            chat: notif.chat.map(Box::new),
-                            msg: Box::new(notif.message),
-                        })
-                        .await;
+                    drop(
+                        db_tx
+                            .send(DbWriteOp::IncomingMessage {
+                                chat_id: notif.chat_id,
+                                chat: notif.chat.map(Box::new),
+                                msg: Box::new(notif.message),
+                            })
+                            .await,
+                    );
                     return None;
                 };
                 let _ = db_tx
@@ -1470,13 +1472,15 @@ async fn handle_session_event(
                 #[cfg(feature = "sqlite")]
                 if let Some(db_tx) = &rt.db_tx {
                     if !has_subscribers {
-                        let _ = db_tx
-                            .send(DbWriteOp::IncomingMessage {
-                                chat_id,
-                                chat: None,
-                                msg: Box::new(msg),
-                            })
-                            .await;
+                        drop(
+                            db_tx
+                                .send(DbWriteOp::IncomingMessage {
+                                    chat_id,
+                                    chat: None,
+                                    msg: Box::new(msg),
+                                })
+                                .await,
+                        );
                         return None;
                     }
                     let _ = db_tx

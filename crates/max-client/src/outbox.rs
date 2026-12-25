@@ -742,7 +742,9 @@ mod tests {
 
         // Partial drain returns strictly ordered (send_at_ms, id) without touching account 2.
         let part = q.drain_due(1, 1050);
-        assert!(part.windows(2).all(|w| (w[0].send_at_ms, w[0].id) <= (w[1].send_at_ms, w[1].id)));
+        assert!(part
+            .windows(2)
+            .all(|w| (w[0].send_at_ms, w[0].id) <= (w[1].send_at_ms, w[1].id)));
         assert!(part.iter().any(|i| i.payload_text == "max-id"));
         assert!(part.iter().any(|i| i.payload_text == "dup-second"));
 
