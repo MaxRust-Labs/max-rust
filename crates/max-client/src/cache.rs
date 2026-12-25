@@ -250,9 +250,122 @@ impl ClientCache {
         if let Some(c) = chat {
             self.upsert_chat(c);
         }
+        if messages.len() <= 1 {
+            for msg in messages {
+                self.collect_message_senders(&msg);
+                self.upsert_message(chat_id, CachedMessage::sent(msg));
+            }
+            return;
+        }
+
+        // Pre-collect senders and filter tombstones/deleted ranges before taking the list borrow.
+        let mut eligible = Vec::with_capacity(messages.len());
         for msg in messages {
             self.collect_message_senders(&msg);
-            self.upsert_message(chat_id, CachedMessage::sent(msg));
+            if msg.id != 0
+                && (self.is_tombstoned(chat_id, msg.id)
+                    || self.is_in_deleted_range(chat_id, msg.time))
+            {
+                continue;
+            }
+            eligible.push(CachedMessage::sent(msg));
+        }
+        if eligible.is_empty() {
+            return;
+        }
+
+        let limit = self.message_limit;
+        let list = self.messages.entry(chat_id).or_default();
+
+        // Build a page-scoped index only for the duration of merging this batch.
+        let mut id_index: HashMap<i64, usize> = HashMap::with_capacity(list.len() + eligible.len());
+        let mut pending_cid_index: Option<HashMap<i64, usize>> = None;
+        for (idx, existing) in list.iter().enumerate() {
+            if existing.msg.id != 0 {
+                id_index.insert(existing.msg.id, idx);
+            } else if let Some(cid) = existing.msg.cid {
+                pending_cid_index
+                    .get_or_insert_with(HashMap::new)
+                    .insert(cid, idx);
+            }
+        }
+
+        let mut needs_sort = false;
+        let mut prev_tail_key = list.last().map(msg_sort_key);
+        let mut added_or_confirmed = false;
+
+        for entry in eligible {
+            if entry.msg.id != 0 {
+                if let Some(&pos) = id_index.get(&entry.msg.id) {
+                    let old_key = msg_sort_key(&list[pos]);
+                    let merged = merge_cached_message(&list[pos], entry);
+                    let new_key = msg_sort_key(&merged);
+                    list[pos] = merged;
+                    if new_key != old_key {
+                        needs_sort = true;
+                    }
+                    continue;
+                }
+            }
+            if let Some(cid) = entry.msg.cid {
+                if let Some(pos) = pending_cid_index.as_mut().and_then(|map| map.remove(&cid)) {
+                    let old_key = msg_sort_key(&list[pos]);
+                    let mut reconciled = entry;
+                    let old = &list[pos];
+                    if reconciled.deleted_remotely_at.is_none() {
+                        reconciled.deleted_remotely_at = old.deleted_remotely_at;
+                    }
+                    if reconciled.decrypted_text.is_none() {
+                        reconciled.decrypted_text = old.decrypted_text.clone();
+                    }
+                    reconciled.edit_count = reconciled.edit_count.max(old.edit_count);
+                    if reconciled.msg.reaction_info.is_none() {
+                        reconciled.msg.reaction_info = old.msg.reaction_info.clone();
+                    }
+                    let new_key = msg_sort_key(&reconciled);
+                    let new_id = reconciled.msg.id;
+                    list[pos] = reconciled;
+                    if new_id != 0 {
+                        id_index.insert(new_id, pos);
+                        added_or_confirmed = true;
+                    } else if let Some(map) = pending_cid_index.as_mut() {
+                        map.insert(cid, pos);
+                    }
+                    if new_key != old_key {
+                        needs_sort = true;
+                    }
+                    continue;
+                }
+            }
+            let new_key = msg_sort_key(&entry);
+            let new_id = entry.msg.id;
+            let new_cid = entry.msg.cid;
+            let pos = list.len();
+            if let Some(tail) = prev_tail_key {
+                if new_key < tail {
+                    needs_sort = true;
+                } else {
+                    prev_tail_key = Some(new_key);
+                }
+            } else {
+                prev_tail_key = Some(new_key);
+            }
+            list.push(entry);
+            if new_id != 0 {
+                id_index.insert(new_id, pos);
+                added_or_confirmed = true;
+            } else if let Some(cid) = new_cid {
+                pending_cid_index
+                    .get_or_insert_with(HashMap::new)
+                    .insert(cid, pos);
+            }
+        }
+
+        if needs_sort {
+            sort_messages(list);
+        }
+        if added_or_confirmed {
+            trim_confirmed(list, limit);
         }
     }
 
@@ -1083,11 +1196,13 @@ impl ClientCache {
         let list = self.messages.entry(chat_id).or_default();
         if entry.msg.id != 0 {
             if let Some(pos) = list.iter().position(|m| m.msg.id == entry.msg.id) {
-                let old = &list[pos];
-                let merged = merge_cached_message(old, entry);
+                let old_key = msg_sort_key(&list[pos]);
+                let merged = merge_cached_message(&list[pos], entry);
+                let new_key = msg_sort_key(&merged);
                 list[pos] = merged;
-                sort_messages(list);
-                trim_confirmed(list, self.message_limit);
+                if new_key != old_key {
+                    sort_messages(list);
+                }
                 return MessageUpsertOutcome::UpdatedExisting;
             }
         }
@@ -1096,6 +1211,7 @@ impl ClientCache {
                 .iter()
                 .position(|m| m.msg.id == 0 && m.msg.cid == Some(cid))
             {
+                let old_key = msg_sort_key(&list[pos]);
                 let old = &list[pos];
                 if entry.deleted_remotely_at.is_none() {
                     entry.deleted_remotely_at = old.deleted_remotely_at;
@@ -1107,15 +1223,23 @@ impl ClientCache {
                 if entry.msg.reaction_info.is_none() {
                     entry.msg.reaction_info = old.msg.reaction_info.clone();
                 }
+                let became_confirmed = entry.msg.id != 0;
+                let new_key = msg_sort_key(&entry);
                 list[pos] = entry;
-                sort_messages(list);
-                trim_confirmed(list, self.message_limit);
+                if new_key != old_key {
+                    sort_messages(list);
+                }
+                if became_confirmed {
+                    trim_confirmed(list, self.message_limit);
+                }
                 return MessageUpsertOutcome::ReconciledPending;
             }
         }
-        list.push(entry);
-        sort_messages(list);
-        trim_confirmed(list, self.message_limit);
+        let became_confirmed = entry.msg.id != 0;
+        insert_sorted(list, entry);
+        if became_confirmed {
+            trim_confirmed(list, self.message_limit);
+        }
         MessageUpsertOutcome::Inserted
     }
 
@@ -1692,14 +1816,22 @@ fn merge_cached_message(old: &CachedMessage, mut incoming: CachedMessage) -> Cac
     incoming
 }
 
+fn msg_sort_key(m: &CachedMessage) -> (i64, i64, Option<i64>) {
+    (m.msg.time, m.msg.id, m.msg.cid)
+}
+
+fn insert_sorted(list: &mut Vec<CachedMessage>, entry: CachedMessage) {
+    let key = msg_sort_key(&entry);
+    if list.last().is_none_or(|last| msg_sort_key(last) <= key) {
+        list.push(entry);
+        return;
+    }
+    let idx = list.partition_point(|m| msg_sort_key(m) <= key);
+    list.insert(idx, entry);
+}
+
 fn sort_messages(list: &mut [CachedMessage]) {
-    list.sort_by(|a, b| {
-        a.msg
-            .time
-            .cmp(&b.msg.time)
-            .then_with(|| a.msg.id.cmp(&b.msg.id))
-            .then_with(|| a.msg.cid.cmp(&b.msg.cid))
-    });
+    list.sort_by_key(msg_sort_key);
 }
 
 pub(crate) fn dedup_folder_order(order: &[String]) -> Vec<String> {
@@ -2229,5 +2361,189 @@ mod semantic_tests {
         );
         assert_eq!(cache.transcription(10, 100, 2).unwrap().status, Some(2));
         assert!(cache.transcription(10, 100, 2).unwrap().text.is_none());
+    }
+
+    #[test]
+    fn rel520_batch_history_matches_sequential_prefixes_and_edge_cases() {
+        let chat_id = 42;
+        let base_events = [
+            // Out-of-order equal timestamps, duplicates, edits, no-id pending, and cid confirm
+            Message {
+                id: 0,
+                cid: Some(1001),
+                time: 1000,
+                sender: 1,
+                text: "pending-1".into(),
+                ..Default::default()
+            },
+            Message {
+                id: 10,
+                cid: Some(1001),
+                time: 1000,
+                sender: 1,
+                text: "confirmed-1".into(),
+                ..Default::default()
+            },
+            Message {
+                id: 20,
+                cid: None,
+                time: 1000,
+                sender: 2,
+                text: "eq-ts-a".into(),
+                ..Default::default()
+            },
+            Message {
+                id: 15,
+                cid: None,
+                time: 1000,
+                sender: 2,
+                text: "eq-ts-b".into(),
+                ..Default::default()
+            },
+            Message {
+                id: 20,
+                cid: None,
+                time: 1000,
+                sender: 2,
+                text: "eq-ts-a-edited".into(),
+                update_time: Some(1050),
+                ..Default::default()
+            },
+            Message {
+                id: 20,
+                cid: None,
+                time: 1000,
+                sender: 2,
+                text: "stale-edit".into(),
+                update_time: Some(1010),
+                ..Default::default()
+            },
+            Message {
+                id: 5,
+                cid: None,
+                time: 900,
+                sender: 3,
+                text: "older".into(),
+                ..Default::default()
+            },
+            Message {
+                id: 99,
+                cid: None,
+                time: 1200,
+                sender: 3,
+                text: "tombstoned".into(),
+                ..Default::default()
+            },
+        ];
+
+        for prefix_len in 0..=base_events.len() {
+            let prefix = base_events[..prefix_len].to_vec();
+            for limit in [None, Some(3), Some(128)] {
+                let mut seq = ClientCache::new();
+                seq.message_limit = limit;
+                seq.apply_messages_deleted(chat_id, &[99]);
+                for m in &prefix {
+                    seq.collect_message_senders(m);
+                    seq.upsert_message(chat_id, CachedMessage::sent(m.clone()));
+                }
+
+                let mut batch = ClientCache::new();
+                batch.message_limit = limit;
+                batch.apply_messages_deleted(chat_id, &[99]);
+                batch.apply_chat_history(chat_id, None, prefix.clone());
+
+                let seq_ids: Vec<(i64, i64, Option<i64>, String, i32)> = seq
+                    .messages
+                    .get(&chat_id)
+                    .map(|v| {
+                        v.iter()
+                            .map(|m| {
+                                (
+                                    m.msg.time,
+                                    m.msg.id,
+                                    m.msg.cid,
+                                    m.msg.text.clone(),
+                                    m.edit_count,
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let batch_ids: Vec<(i64, i64, Option<i64>, String, i32)> = batch
+                    .messages
+                    .get(&chat_id)
+                    .map(|v| {
+                        v.iter()
+                            .map(|m| {
+                                (
+                                    m.msg.time,
+                                    m.msg.id,
+                                    m.msg.cid,
+                                    m.msg.text.clone(),
+                                    m.edit_count,
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                assert_eq!(
+                    batch_ids, seq_ids,
+                    "mismatch for prefix_len={prefix_len}, limit={limit:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rel520_batch_history_preserves_deleted_and_re_read_idempotency() {
+        let chat_id = 77;
+        let mut cache = ClientCache::new();
+        cache.message_limit = Some(512);
+        let original = vec![
+            Message {
+                id: 1,
+                time: 100,
+                sender: 1,
+                text: "keep-me".into(),
+                ..Default::default()
+            },
+            Message {
+                id: 2,
+                time: 200,
+                sender: 1,
+                text: "normal".into(),
+                ..Default::default()
+            },
+        ];
+        cache.apply_chat_history(chat_id, None, original.clone());
+        // Simulate anti-delete preservation marking id=1 as deleted remotely.
+        if let Some(m) = cache
+            .messages
+            .get_mut(&chat_id)
+            .and_then(|l| l.iter_mut().find(|m| m.msg.id == 1))
+        {
+            m.deleted_remotely_at = Some(500);
+        }
+        // Re-read page carrying a REMOVED stub for id=1 and duplicate for id=2.
+        cache.apply_chat_history(
+            chat_id,
+            None,
+            vec![
+                Message {
+                    id: 1,
+                    time: 100,
+                    sender: 1,
+                    text: String::new(),
+                    status: Some("REMOVED".into()),
+                    ..Default::default()
+                },
+                original[1].clone(),
+            ],
+        );
+        let msgs = &cache.messages[&chat_id];
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].msg.text, "keep-me");
+        assert_eq!(msgs[0].deleted_remotely_at, Some(500));
+        assert_eq!(msgs[1].msg.text, "normal");
     }
 }

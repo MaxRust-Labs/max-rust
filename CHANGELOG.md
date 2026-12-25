@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.55.0
+
+- **FTSPERF-01–FTSPERF-05 (`max-client::store::sqlite`):** Selected `chat_id`, `message_id`, and `search_text` during `upsert_message_in_tx` conflict lookup and omitted `search_text` from `UPDATE ... SET` when `(chat_id, message_id, search_text)` are unchanged, skipping SQLite's `AFTER UPDATE OF search_text` trigger (`messages_fts_au`) and eliminating redundant FTS5 delete+insert churn while still persisting metadata updates (`cid`, `status`, reactions, `edit_count`). Verified trigger-skip count = 0 via test audit trigger and multilingual Cyrillic/Latin FTS parity. SQLite schema stays at v7.
+
+## 0.54.0
+
+- **STARTPERF-01–STARTPERF-05 (`max-client::store::sqlite`):** Eliminated the N+1 per-chat query loop inside `SqliteStore::hydrate_cache` by batching chat message reads into chunked (`64` chats/query) `ROW_NUMBER() OVER (PARTITION BY chat_id ORDER BY time DESC, seq DESC, message_id DESC, COALESCE(cid, 0) DESC)` window queries returning messages in exact chronological order, preserving the `per_chat_messages` cap, equal-timestamp tie-breaking, tombstones, folders, markers, and single-connection safety. SQLite schema stays at v7.
+
+## 0.53.0
+
+- **WRITEPERF-01–WRITEPERF-05 (`max-client::store::sqlite`):** Extracted `upsert_message_in_tx` and added `pub(crate) SqliteStore::upsert_messages_batch` committing bounded chunks (`16`–`128`, default `64`) per transaction without changing SQLite schema v7 or durability settings. Wired into `MessagesApi::history`, `DbWriteOp::LoggedIn`, and `persist_cache`, collapsing per-message transaction overhead while preserving tombstones, `cid` reconciliation, edit history, anti-delete rules, FTS5 sync, and idempotent retries.
+
+## 0.52.0
+
+- **CACHEPERF-01–CACHEPERF-05 (`max-client::cache`):** Replaced per-message linear scan + full sort + full trim inside `ClientCache::apply_chat_history` with a temporary page-scoped `id`/pending-`cid` index and single sort/trim pass (delegating pages of ≤1 message directly with zero index overhead). Added `insert_sorted` fast-path and sort-key-change guard in `upsert_message_outcome` to avoid redundant sorts and trims while preserving `(time, id, cid)` order, tombstones, anti-delete protection, edits, and `cid` reconciliation. SQLite schema stays at v7.
+
+## 0.51.0
+
+- **PERF-01–PERF-05:** Established `0.50.0` (`717f9144ba2b518e996ac8a76f450c44212a34dc`) release baseline with `bench_suite` (`B01`–`B30`, all `invariants_ok: true`) and `bm10_cold_open --pairs 15` on Windows 11 / AMD Ryzen 5 5500 / `rustc 1.99.1`, leaving `benchmarks/thresholds.json` (`approved: false`) untouched. Confirmed priority ranking for `REL-520`–`REL-590`. SQLite schema stays at v7.
+
 ## 0.50.0
 
 - **CMT-01–CMT-05 (`max-client::comments`):** Added thread-scoped `CommentThreadStore` keyed by `(account_id, chat_id, post_id, comment_id)` supporting single-comment lookup (`get_comment`), thread-validated optimistic editing with exact rollback on `PermissionDenied`, typed deletion refusal without mutating state, revision-checked reactions, and `apply_server_push` preventing stale push/response reordering or resurrecting deleted comments. SQLite schema stays at v7.

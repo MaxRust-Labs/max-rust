@@ -272,15 +272,21 @@ fn spawn_db_writer(
                         sqlite.upsert_chats(&resp.chats).await,
                     );
                     for (&cid, msgs) in &resp.messages {
-                        for m in msgs {
-                            report_storage_error(
-                                &shared,
-                                "upsert_message",
-                                sqlite
-                                    .upsert_message(cid, &CachedMessage::sent(m.clone()))
-                                    .await,
-                            );
-                        }
+                        let batch: Vec<CachedMessage> = msgs
+                            .iter()
+                            .map(|m| CachedMessage::sent(m.clone()))
+                            .collect();
+                        report_storage_error(
+                            &shared,
+                            "upsert_messages_batch",
+                            sqlite
+                                .upsert_messages_batch(
+                                    cid,
+                                    &batch,
+                                    SqliteStore::DEFAULT_WRITE_BATCH_SIZE,
+                                )
+                                .await,
+                        );
                     }
                     let sqlite_clone = sqlite.clone();
                     tokio::spawn(async move {

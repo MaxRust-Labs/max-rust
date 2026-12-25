@@ -508,12 +508,21 @@ impl<'a> MessagesApi<'a> {
                     .await
                     .map_err(|err| map_storage_error(&self.client.shared, "upsert_chat", err))?;
             }
-            for m in &resp.messages {
-                sqlite
-                    .upsert_message(chat_id, &crate::cache::CachedMessage::sent(m.clone()))
-                    .await
-                    .map_err(|err| map_storage_error(&self.client.shared, "upsert_message", err))?;
-            }
+            let batch: Vec<crate::cache::CachedMessage> = resp
+                .messages
+                .iter()
+                .map(|m| crate::cache::CachedMessage::sent(m.clone()))
+                .collect();
+            sqlite
+                .upsert_messages_batch(
+                    chat_id,
+                    &batch,
+                    crate::store::sqlite::SqliteStore::DEFAULT_WRITE_BATCH_SIZE,
+                )
+                .await
+                .map_err(|err| {
+                    map_storage_error(&self.client.shared, "upsert_messages_batch", err)
+                })?;
         }
         Ok(resp)
     }
