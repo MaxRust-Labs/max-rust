@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.60.0
+
+- **SOAKPERF-01–SOAKPERF-05 (`BM-12` soak & `B01`–`B30` summary):** Completed full release `bench_suite` (`B01`–`B30`, all `invariants_ok: true`), `soak_runner` fault-injection checks (`clean=0`, `--inject-drop=2`, `--inject-dup=2`, both=`2`), and a clean 30-minute soak (`--profile 1h --rounds 1800`, `1,821,200 ms`, `1,800` expected messages, `18` deleted ranges, `2` reconnects, `0` dropped, `0` duplicates, `ok: true`). Headline deltas vs `0.50.0` (`717f914`): `B09` −47.7%, `B15` −45.3%, `B17` p95 −40.3%, `B24` p50/p95 −8.6%/−16.1%, `B29` −25.4%, `B30` −31.3%.
+
 ## 0.59.0
 
 - **LRUPERF-01–LRUPERF-05 (`max-client::media_cache`):** Added an ordered `BTreeMap<u64, String>` LRU index (`lru_order`) replacing the `O(k * N)` linear scan in `evict_lru_locked` with `O(k log N)` `pop_first()`. Moved `std::fs::remove_file` outside the async mutex and gave each LRU write a unique versioned path (`<key>.<version>`) so delayed unlinks can never delete a newer object written to the same logical key. Also fixed stale-generation cleanup to unlink the renamed target instead of the already-moved temp file.
