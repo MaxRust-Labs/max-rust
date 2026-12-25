@@ -2546,4 +2546,234 @@ mod semantic_tests {
         assert_eq!(msgs[0].deleted_remotely_at, Some(500));
         assert_eq!(msgs[1].msg.text, "normal");
     }
+
+    #[test]
+    fn tl_01_05_promotes_cid_without_dup_and_diffs_match_snapshot() {
+        let mut tl = TimelineModel::new(4);
+        let (r0, snap0) = tl.snapshot();
+        assert_eq!(r0, 0);
+        assert!(snap0.is_empty());
+
+        let local = TimelineItem {
+            unique_id: "local-10".into(),
+            cid: Some(10),
+            server_id: None,
+            text: "hello".into(),
+            edited: false,
+            reactions_count: 0,
+            read_by_peer: false,
+            send_status: SendStatus::Sending,
+            album_id: None,
+            is_date_separator: false,
+        };
+        let b1 = tl.push_item(local);
+        assert_eq!(b1.revision, 1);
+
+        // ACK promotes cid=10 -> server_id=500 keeping same unique_id and single row.
+        let b2 = tl.promote_cid_to_server_id(10, 500).unwrap();
+        assert_eq!(tl.len(), 1);
+        assert_eq!(tl.snapshot().1[0].unique_id, "local-10");
+        assert_eq!(tl.snapshot().1[0].server_id, Some(500));
+
+        // Applying diffs in order matches fresh snapshot.
+        let mut replica = snap0;
+        for batch in [b1, b2] {
+            apply_timeline_diff(&mut replica, &batch);
+        }
+        assert_eq!(replica, tl.snapshot().1);
+
+        // Lagged subscriber exceeding buffer capacity gets explicit Reset.
+        for i in 1..=6 {
+            let _ = tl.push_item(TimelineItem {
+                unique_id: format!("srv-{i}"),
+                cid: None,
+                server_id: Some(1000 + i),
+                text: "msg".into(),
+                edited: false,
+                reactions_count: 0,
+                read_by_peer: false,
+                send_status: SendStatus::Sent,
+                album_id: None,
+                is_date_separator: false,
+            });
+        }
+        let catchup = tl.catch_up_from(r0);
+        assert!(matches!(catchup.ops.as_slice(), [TimelineDiffOp::Reset { .. }]));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0.71.0 · Observable message timeline with revisioned diffs (TL-01..05)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimelineItem {
+    pub unique_id: String,
+    pub cid: Option<i64>,
+    pub server_id: Option<i64>,
+    pub text: String,
+    pub edited: bool,
+    pub reactions_count: u32,
+    pub read_by_peer: bool,
+    pub send_status: SendStatus,
+    pub album_id: Option<i64>,
+    pub is_date_separator: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TimelineDiffOp {
+    Insert { index: usize, item: TimelineItem },
+    Update { index: usize, item: TimelineItem },
+    Move { from: usize, to: usize },
+    Remove { index: usize },
+    Reset { items: Vec<TimelineItem> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimelineDiffBatch {
+    pub revision: u64,
+    pub ops: Vec<TimelineDiffOp>,
+}
+
+/// Apply a diff batch to a replicated snapshot vector (`TL-03/05`).
+pub fn apply_timeline_diff(items: &mut Vec<TimelineItem>, batch: &TimelineDiffBatch) {
+    for op in &batch.ops {
+        match op {
+            TimelineDiffOp::Insert { index, item } => {
+                let idx = (*index).min(items.len());
+                items.insert(idx, item.clone());
+            }
+            TimelineDiffOp::Update { index, item } => {
+                if let Some(slot) = items.get_mut(*index) {
+                    *slot = item.clone();
+                }
+            }
+            TimelineDiffOp::Move { from, to } => {
+                if *from < items.len() && *to < items.len() && from != to {
+                    let elem = items.remove(*from);
+                    items.insert(*to, elem);
+                }
+            }
+            TimelineDiffOp::Remove { index } => {
+                if *index < items.len() {
+                    items.remove(*index);
+                }
+            }
+            TimelineDiffOp::Reset { items: next } => {
+                *items = next.clone();
+            }
+        }
+    }
+}
+
+/// Revisioned timeline with stable local->server identity promotion and bounded history.
+#[derive(Debug)]
+pub struct TimelineModel {
+    revision: u64,
+    items: Vec<TimelineItem>,
+    max_buffered_batches: usize,
+    history: std::collections::VecDeque<TimelineDiffBatch>,
+}
+
+impl TimelineModel {
+    pub fn new(max_buffered_batches: usize) -> Self {
+        Self {
+            revision: 0,
+            items: Vec::new(),
+            max_buffered_batches: max_buffered_batches.max(1),
+            history: std::collections::VecDeque::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn snapshot(&self) -> (u64, Vec<TimelineItem>) {
+        (self.revision, self.items.clone())
+    }
+
+    fn record(&mut self, ops: Vec<TimelineDiffOp>) -> TimelineDiffBatch {
+        self.revision = self.revision.saturating_add(1);
+        let batch = TimelineDiffBatch {
+            revision: self.revision,
+            ops,
+        };
+        if self.history.len() == self.max_buffered_batches {
+            self.history.pop_front();
+        }
+        self.history.push_back(batch.clone());
+        batch
+    }
+
+    pub fn push_item(&mut self, item: TimelineItem) -> TimelineDiffBatch {
+        let index = self.items.len();
+        self.items.push(item.clone());
+        self.record(vec![TimelineDiffOp::Insert { index, item }])
+    }
+
+    /// Promote a local `cid` item to `server_id` without changing `unique_id` or duplicating.
+    pub fn promote_cid_to_server_id(
+        &mut self,
+        cid: i64,
+        server_id: i64,
+    ) -> Option<TimelineDiffBatch> {
+        let idx = self
+            .items
+            .iter()
+            .position(|it| it.cid == Some(cid) && it.server_id.is_none())?;
+        self.items[idx].server_id = Some(server_id);
+        self.items[idx].send_status = SendStatus::Sent;
+        let updated = self.items[idx].clone();
+        Some(self.record(vec![TimelineDiffOp::Update {
+            index: idx,
+            item: updated,
+        }]))
+    }
+
+    pub fn remove_by_server_id(&mut self, server_id: i64) -> Option<TimelineDiffBatch> {
+        let idx = self
+            .items
+            .iter()
+            .position(|it| it.server_id == Some(server_id))?;
+        self.items.remove(idx);
+        Some(self.record(vec![TimelineDiffOp::Remove { index: idx }]))
+    }
+
+    /// Return missing diff or explicit `Reset` if subscriber lagged beyond buffer.
+    pub fn catch_up_from(&self, from_revision: u64) -> TimelineDiffBatch {
+        if from_revision >= self.revision {
+            return TimelineDiffBatch {
+                revision: self.revision,
+                ops: Vec::new(),
+            };
+        }
+        let oldest = self
+            .history
+            .front()
+            .map(|b| b.revision.saturating_sub(1))
+            .unwrap_or(self.revision);
+        if from_revision < oldest {
+            return TimelineDiffBatch {
+                revision: self.revision,
+                ops: vec![TimelineDiffOp::Reset {
+                    items: self.items.clone(),
+                }],
+            };
+        }
+        let mut ops = Vec::new();
+        for b in &self.history {
+            if b.revision > from_revision {
+                ops.extend(b.ops.clone());
+            }
+        }
+        TimelineDiffBatch {
+            revision: self.revision,
+            ops,
+        }
+    }
 }
