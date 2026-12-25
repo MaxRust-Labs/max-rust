@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.52.0
+
+- **CACHEPERF-01–CACHEPERF-05 (`max-client::cache`):** Replaced per-message linear scan + full sort + full trim inside `ClientCache::apply_chat_history` with a temporary page-scoped `id`/pending-`cid` index and single sort/trim pass (delegating pages of ≤1 message directly with zero index overhead). Added `insert_sorted` fast-path and sort-key-change guard in `upsert_message_outcome` to avoid redundant sorts and trims while preserving `(time, id, cid)` order, tombstones, anti-delete protection, edits, and `cid` reconciliation. SQLite schema stays at v7.
+
 ## 0.51.0
 
 - **PERF-01–PERF-05:** Established `0.50.0` (`717f9144ba2b518e996ac8a76f450c44212a34dc`) release baseline with `bench_suite` (`B01`–`B30`, all `invariants_ok: true`) and `bm10_cold_open --pairs 15` on Windows 11 / AMD Ryzen 5 5500 / `rustc 1.99.1`, leaving `benchmarks/thresholds.json` (`approved: false`) untouched. Confirmed priority ranking for `REL-520`–`REL-590`. SQLite schema stays at v7.
