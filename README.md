@@ -54,11 +54,11 @@ Applications · [MaxCLI](https://github.com/MaxRust-Labs/max-cli) · [MaxGram / 
 
 ### Use the SDK
 
-[MaxRust 0.61.0](CHANGELOG.md) adds [0.56.0 transport buffer reuse (`WIREPERF-01–05`), 0.57.0 event-delivery clone elimination (`EVENTPERF-01–05`), 0.58.0 per-account `ScheduledSendQueue` `BTreeMap` (`QUEUEPERF-01–05`), 0.59.0 ordered `MediaCache` LRU & lock-free unlink (`LRUPERF-01–05`), 0.60.0 soak & `B01`–`B30` summary (`SOAKPERF-01–05`), and 0.61.0 comment-thread persistence & ref-counted observers (`THREAD-01–05`)](docs/roadmap/0.61.0.md). The example pins the SDK revision so it also works before the release tag is published.
+[MaxRust 0.65.0](CHANGELOG.md) adds [0.62.0 story builder & sequential upload (`STORY-01–05`, `STORY-02a`), 0.63.0 `ForwardBuilder` over Outbox DAG (`FWD-01–05`), 0.64.0 `AssetCatalog` (`ASSET-01–05`), and 0.65.0 `PrivacyApi` (`PRIV-01–05`)](docs/roadmap/0.65.0.md). The example pins the SDK revision so it also works before the release tag is published.
 
 ```toml
 [dependencies]
-max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.61.0", rev = "714a074" }
+max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.65.0", rev = "a8b8b84" }
 tokio = { version = "1", features = ["full"] }
 ```
 

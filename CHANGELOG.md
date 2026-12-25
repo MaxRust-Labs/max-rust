@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.65.0
+
+- **PRIV-01–PRIV-05 (`max-client::client_state`):** Added `PrivacyApi`, `PrivacyScope` (`Device`/`Account`/`Server`), `PrivacyDiffEntry`, `PrivacyPreview`, and `PrivacyApplyOutcome` with optimistic server-revision conflict detection and explicit exception tracking.
+
+## 0.64.0
+
+- **ASSET-01–ASSET-05 (`max-client::api::stickers`):** Added `AssetCatalog`, `AssetOrigin`, `AssetCatalogSection`, `AssetCatalogSet`, and `AssetCatalogItem` with account-scoped recents/favorites, delta invalidation, safe textual fallback for legacy/removed items, and epoch-guarded refresh against cache-clear races.
+
+## 0.63.0
+
+- **FWD-01–FWD-05 (`max-client::outbox`):** Added `ForwardBuilder`, `ForwardMode`, `ForwardSourceMessage`, `ForwardMediaRef`, `ForwardExecutionReport`, and `ForwardPairOutcome` layered over `OutboxDagQueue`, blocking copy-bypass when forwarding is forbidden and supporting selective continuation without resending succeeded pairs.
+
+## 0.62.0
+
+- **STORY-01–STORY-05, STORY-02a (`max-client::api::stories`):** Added `StoryBuilder`, `StoryMedia`, `StorySegmentSpec`, `StoryAudience`, `StorySegmentError`, `StoryReplyDraft`, `StoryFeedStore`, and optional Cargo feature `stories-sequential-upload` with `SequentialStoryUploadPlan` (segment validation, resume/rollback, account-switch guard, draft preservation, and local feed expiration/tombstones).
+
 ## 0.61.0
 
 - **THREAD-01–THREAD-05 (`max-client::comments`):** Extended `CommentThreadStore` with `ThreadKey`, `ThreadState` (per-post read position, inclusive history ranges, post-deletion/access-revocation tombstones), portable `ThreadPersistenceSnapshot` export/import (keeping SQLite schema at v7), ref-counted observer subscriptions (`subscribe_thread`/`unsubscribe_thread`), and `reconcile_thread_count` exposing explicit incomplete-data status. Verified restart parity, late-push rejection after post deletion, observer teardown, and two-account isolation.

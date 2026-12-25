@@ -881,7 +881,11 @@ pub struct ForwardExecutionReport {
 }
 
 impl ForwardExecutionReport {
-    pub fn outcome(&self, source_message_id: i64, target_chat_id: i64) -> Option<&ForwardPairOutcome> {
+    pub fn outcome(
+        &self,
+        source_message_id: i64,
+        target_chat_id: i64,
+    ) -> Option<&ForwardPairOutcome> {
         self.outcomes.get(&(source_message_id, target_chat_id))
     }
 
@@ -1072,7 +1076,9 @@ impl ForwardBuilder {
                 let cid = *next_cid;
                 *next_cid = next_cid.saturating_add(1);
                 let label = match self.mode {
-                    ForwardMode::Forward => format!("fwd:{}:{}", src.source_chat_id, src.message_id),
+                    ForwardMode::Forward => {
+                        format!("fwd:{}:{}", src.source_chat_id, src.message_id)
+                    }
                     ForwardMode::Copy => src.text.clone(),
                 };
                 let node_id = outbox.enqueue(
