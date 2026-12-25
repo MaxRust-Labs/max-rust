@@ -321,7 +321,7 @@ pub struct ScheduledSendItem {
 
 #[derive(Debug, Default)]
 pub struct ScheduledSendQueue {
-    items: Vec<ScheduledSendItem>,
+    per_account: HashMap<i64, BTreeMap<(i64, u64), Vec<ScheduledSendItem>>>,
 }
 
 impl ScheduledSendQueue {
@@ -330,21 +330,30 @@ impl ScheduledSendQueue {
     }
 
     pub fn schedule(&mut self, item: ScheduledSendItem) {
-        self.items.push(item);
-        self.items.sort_by_key(|i| (i.send_at_ms, i.id));
+        self.per_account
+            .entry(item.account_id)
+            .or_default()
+            .entry((item.send_at_ms, item.id))
+            .or_default()
+            .push(item);
     }
 
     pub fn drain_due(&mut self, account_id: i64, now_ms: i64) -> Vec<ScheduledSendItem> {
+        let Some(bucket) = self.per_account.get_mut(&account_id) else {
+            return Vec::new();
+        };
         let mut due = Vec::new();
-        let mut remaining = Vec::new();
-        for item in self.items.drain(..) {
-            if item.account_id == account_id && item.send_at_ms <= now_ms {
-                due.push(item);
-            } else {
-                remaining.push(item);
+        while bucket
+            .first_key_value()
+            .is_some_and(|(&(send_at_ms, _), _)| send_at_ms <= now_ms)
+        {
+            if let Some((_, mut items)) = bucket.pop_first() {
+                due.append(&mut items);
             }
         }
-        self.items = remaining;
+        if bucket.is_empty() {
+            self.per_account.remove(&account_id);
+        }
         due
     }
 }
@@ -689,5 +698,64 @@ mod tests {
         assert!(!lim.try_acquire(1, 3000));
         assert!(lim.rollback(1, 2000));
         assert!(lim.try_acquire(1, 3000));
+    }
+
+    #[test]
+    fn rel580_scheduled_queue_orders_per_account_handles_duplicates_and_frees_buckets() {
+        let mut q = ScheduledSendQueue::new();
+        // Reverse insert order, duplicate keys, u64::MAX boundary, and two accounts.
+        for i in (0..200u64).rev() {
+            q.schedule(ScheduledSendItem {
+                id: i,
+                account_id: 1,
+                chat_id: 10,
+                send_at_ms: 1000 + (i as i64 / 2) * 10,
+                payload_text: format!("a1-{i}"),
+            });
+            q.schedule(ScheduledSendItem {
+                id: i,
+                account_id: 2,
+                chat_id: 20,
+                send_at_ms: 500 + (i as i64),
+                payload_text: format!("a2-{i}"),
+            });
+        }
+        // Duplicate (send_at_ms, id) key preserves FIFO order.
+        q.schedule(ScheduledSendItem {
+            id: 5,
+            account_id: 1,
+            chat_id: 10,
+            send_at_ms: 1020,
+            payload_text: "dup-second".into(),
+        });
+        // u64::MAX id at exact cutoff timestamp must still drain.
+        q.schedule(ScheduledSendItem {
+            id: u64::MAX,
+            account_id: 1,
+            chat_id: 10,
+            send_at_ms: 1050,
+            payload_text: "max-id".into(),
+        });
+
+        // 0% due leaves all items intact.
+        assert!(q.drain_due(1, 999).is_empty());
+
+        // Partial drain returns strictly ordered (send_at_ms, id) without touching account 2.
+        let part = q.drain_due(1, 1050);
+        assert!(part
+            .windows(2)
+            .all(|w| (w[0].send_at_ms, w[0].id) <= (w[1].send_at_ms, w[1].id)));
+        assert!(part.iter().any(|i| i.payload_text == "max-id"));
+        assert!(part.iter().any(|i| i.payload_text == "dup-second"));
+
+        // Drain rest of account 1 -> removes empty bucket.
+        let rest = q.drain_due(1, i64::MAX);
+        assert_eq!(part.len() + rest.len(), 202);
+        assert!(!q.per_account.contains_key(&1));
+        assert!(q.per_account.contains_key(&2));
+
+        let a2 = q.drain_due(2, i64::MAX);
+        assert_eq!(a2.len(), 200);
+        assert!(q.per_account.is_empty());
     }
 }

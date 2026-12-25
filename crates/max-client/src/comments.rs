@@ -39,12 +39,71 @@ struct PendingRollback {
     previous: CommentRecord,
 }
 
+/// Locally scoped key identifying a comment thread `(account_id, chat_id, post_id)` (`THREAD-01`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ThreadKey {
+    pub account_id: i64,
+    pub chat_id: i64,
+    pub post_id: i64,
+}
+
+impl From<CommentKey> for ThreadKey {
+    fn from(k: CommentKey) -> Self {
+        Self {
+            account_id: k.account_id,
+            chat_id: k.chat_id,
+            post_id: k.post_id,
+        }
+    }
+}
+
+/// Inclusive history range `[from_id, to_id]` stored per post (`THREAD-01`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadHistoryRange {
+    pub from_id: i64,
+    pub to_id: i64,
+}
+
+/// Persisted per-post thread metadata (`THREAD-01`, `THREAD-03`, `THREAD-04`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ThreadState {
+    pub read_position: i64,
+    pub history_ranges: Vec<ThreadHistoryRange>,
+    pub expected_total_count: Option<usize>,
+    pub post_deleted: bool,
+    pub access_revoked: bool,
+}
+
+impl ThreadState {
+    pub fn is_blocked(&self) -> bool {
+        self.post_deleted || self.access_revoked
+    }
+}
+
+/// Result of reconciling persisted thread counts against available local history (`THREAD-03`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreadReconciliation {
+    pub stored_count: usize,
+    pub expected_count: Option<usize>,
+    pub incomplete: bool,
+}
+
+/// Portable serializable snapshot keeping SQLite schema v7 untouched (`THREAD-01`, `THREAD-05`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ThreadPersistenceSnapshot {
+    pub comments: Vec<CommentRecord>,
+    pub threads: Vec<(ThreadKey, ThreadState)>,
+}
+
 /// Local comment-thread state store ensuring edits, reactions, and deletes only touch
-/// the exact comment inside its owning `(account_id, chat_id, post_id)` thread (`CMT-01..CMT-05`).
+/// the exact comment inside its owning `(account_id, chat_id, post_id)` thread (`CMT-01..CMT-05`),
+/// with per-post history/read state, ref-counted observers, reconciliation, and tombstones (`THREAD-01..THREAD-05`).
 #[derive(Debug, Default)]
 pub struct CommentThreadStore {
     comments: BTreeMap<CommentKey, CommentRecord>,
     pending_rollbacks: BTreeMap<CommentKey, PendingRollback>,
+    threads: BTreeMap<ThreadKey, ThreadState>,
+    observers: BTreeMap<ThreadKey, usize>,
 }
 
 impl CommentThreadStore {
@@ -164,8 +223,15 @@ impl CommentThreadStore {
     }
 
     /// `CMT-05`: Apply an incoming server push update respecting monotonic revisions.
-    /// Never overwrites a newer version or resurrects a confirmed deleted comment.
+    /// Never overwrites a newer version or resurrects a confirmed deleted comment or blocked post.
     pub fn apply_server_push(&mut self, incoming: CommentRecord) -> CommentMutationResult {
+        if self
+            .threads
+            .get(&ThreadKey::from(incoming.key))
+            .is_some_and(ThreadState::is_blocked)
+        {
+            return CommentMutationResult::StaleIgnored;
+        }
         if let Some(existing) = self.comments.get(&incoming.key) {
             if incoming.revision < existing.revision {
                 return CommentMutationResult::StaleIgnored;
@@ -177,6 +243,132 @@ impl CommentThreadStore {
         self.pending_rollbacks.remove(&incoming.key);
         self.comments.insert(incoming.key, incoming);
         CommentMutationResult::Applied
+    }
+
+    /// `THREAD-01`: Update the local read position for one `(account_id, chat_id, post_id)` thread.
+    pub fn set_thread_read_position(&mut self, thread: ThreadKey, position: i64) {
+        let state = self.threads.entry(thread).or_default();
+        if !state.is_blocked() {
+            state.read_position = position;
+        }
+    }
+
+    /// `THREAD-01`: Record an observed inclusive history range for one post thread.
+    pub fn record_thread_range(&mut self, thread: ThreadKey, from_id: i64, to_id: i64) {
+        let state = self.threads.entry(thread).or_default();
+        if state.is_blocked() {
+            return;
+        }
+        let (lo, hi) = if from_id <= to_id {
+            (from_id, to_id)
+        } else {
+            (to_id, from_id)
+        };
+        state.history_ranges.push(ThreadHistoryRange {
+            from_id: lo,
+            to_id: hi,
+        });
+    }
+
+    /// `THREAD-01`: Return persisted metadata for a post thread.
+    pub fn thread_state(&self, thread: &ThreadKey) -> Option<&ThreadState> {
+        self.threads.get(thread)
+    }
+
+    /// `THREAD-02`: Increment active observer count; returns `true` when upstream subscribe is needed.
+    pub fn subscribe_thread(&mut self, thread: ThreadKey) -> bool {
+        let count = self.observers.entry(thread).or_insert(0);
+        let first = *count == 0;
+        *count = count.saturating_add(1);
+        first
+    }
+
+    /// `THREAD-02`: Decrement active observer count; returns `true` when the last observer exited.
+    pub fn unsubscribe_thread(&mut self, thread: &ThreadKey) -> bool {
+        let Some(count) = self.observers.get_mut(thread) else {
+            return false;
+        };
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.observers.remove(thread);
+            return true;
+        }
+        false
+    }
+
+    /// `THREAD-02`: Current active observer count for a thread.
+    pub fn observer_count(&self, thread: &ThreadKey) -> usize {
+        self.observers.get(thread).copied().unwrap_or(0)
+    }
+
+    /// `THREAD-03`: Reconcile local non-deleted comment count against expected server count.
+    pub fn reconcile_thread_count(
+        &mut self,
+        thread: ThreadKey,
+        expected_count: Option<usize>,
+    ) -> ThreadReconciliation {
+        let stored_count = self
+            .comments
+            .iter()
+            .filter(|(k, v)| ThreadKey::from(**k) == thread && !v.deleted)
+            .count();
+        let state = self.threads.entry(thread).or_default();
+        state.expected_total_count = expected_count;
+        let incomplete = expected_count.is_some_and(|exp| stored_count < exp);
+        ThreadReconciliation {
+            stored_count,
+            expected_count,
+            incomplete,
+        }
+    }
+
+    /// `THREAD-04`: Mark a post deleted, purge its local comments, and block late pushes.
+    pub fn mark_post_deleted(&mut self, thread: ThreadKey) {
+        let state = self.threads.entry(thread).or_default();
+        state.post_deleted = true;
+        state.history_ranges.clear();
+        state.expected_total_count = Some(0);
+        self.purge_thread_comments(thread);
+    }
+
+    /// `THREAD-04`: Mark access revoked for a post, purge local comments, and block late pushes.
+    pub fn revoke_thread_access(&mut self, thread: ThreadKey) {
+        let state = self.threads.entry(thread).or_default();
+        state.access_revoked = true;
+        state.history_ranges.clear();
+        self.purge_thread_comments(thread);
+    }
+
+    fn purge_thread_comments(&mut self, thread: ThreadKey) {
+        self.comments.retain(|k, _| ThreadKey::from(*k) != thread);
+        self.pending_rollbacks
+            .retain(|k, _| ThreadKey::from(*k) != thread);
+    }
+
+    /// `THREAD-01` / `THREAD-05`: Export a portable serializable snapshot for restart persistence.
+    pub fn export_snapshot(&self) -> ThreadPersistenceSnapshot {
+        ThreadPersistenceSnapshot {
+            comments: self.comments.values().cloned().collect(),
+            threads: self.threads.iter().map(|(k, v)| (*k, v.clone())).collect(),
+        }
+    }
+
+    /// `THREAD-01` / `THREAD-05`: Restore store state from a previously exported snapshot.
+    pub fn from_snapshot(snapshot: ThreadPersistenceSnapshot) -> Self {
+        let mut store = Self::new();
+        for (tk, st) in snapshot.threads {
+            store.threads.insert(tk, st);
+        }
+        for rec in snapshot.comments {
+            if !store
+                .threads
+                .get(&ThreadKey::from(rec.key))
+                .is_some_and(ThreadState::is_blocked)
+            {
+                store.comments.insert(rec.key, rec);
+            }
+        }
+        store
     }
 }
 
@@ -300,5 +492,87 @@ mod tests {
             CommentMutationResult::StaleIgnored
         );
         assert!(store.get_comment(&k).is_none());
+    }
+
+    #[test]
+    fn rel610_thread_persistence_observers_reconciliation_and_post_deletion() {
+        let t1 = ThreadKey {
+            account_id: 1,
+            chat_id: 10,
+            post_id: 100,
+        };
+        let t2 = ThreadKey {
+            account_id: 2,
+            chat_id: 10,
+            post_id: 100,
+        };
+        let mut store = CommentThreadStore::new();
+
+        // Independent read positions and history ranges across two accounts.
+        store.set_thread_read_position(t1, 42);
+        store.record_thread_range(t1, 50, 1);
+        store.set_thread_read_position(t2, 7);
+        store.insert(CommentRecord {
+            key: key(1, 10, 100, 1),
+            text: "a1-c1".into(),
+            attachments: vec![],
+            reactions: BTreeSet::new(),
+            revision: 1,
+            deleted: false,
+        });
+        store.insert(CommentRecord {
+            key: key(2, 10, 100, 1),
+            text: "a2-c1".into(),
+            attachments: vec![],
+            reactions: BTreeSet::new(),
+            revision: 1,
+            deleted: false,
+        });
+
+        // Ref-counted observers coalesce upstream subscribe/unsubscribe.
+        assert!(store.subscribe_thread(t1));
+        assert!(!store.subscribe_thread(t1));
+        assert!(!store.subscribe_thread(t1));
+        assert_eq!(store.observer_count(&t1), 3);
+        assert!(!store.unsubscribe_thread(&t1));
+        assert!(!store.unsubscribe_thread(&t1));
+        assert!(store.unsubscribe_thread(&t1));
+        assert_eq!(store.observer_count(&t1), 0);
+
+        // Session recovery reconciliation marks incomplete history explicitly.
+        let rec = store.reconcile_thread_count(t1, Some(5));
+        assert_eq!(rec.stored_count, 1);
+        assert!(rec.incomplete);
+
+        // Delete post on account 1 -> late push never resurrects; account 2 untouched.
+        store.mark_post_deleted(t1);
+        assert_eq!(
+            store.apply_server_push(CommentRecord {
+                key: key(1, 10, 100, 99),
+                text: "late-ghost".into(),
+                attachments: vec![],
+                reactions: BTreeSet::new(),
+                revision: 50,
+                deleted: false,
+            }),
+            CommentMutationResult::StaleIgnored
+        );
+        assert!(store.get_comment(&key(1, 10, 100, 1)).is_none());
+        assert!(store.get_comment(&key(1, 10, 100, 99)).is_none());
+        assert_eq!(
+            store.get_comment(&key(2, 10, 100, 1)).unwrap().text,
+            "a2-c1"
+        );
+
+        // Snapshot round-trip preserves positions, tombstones, and other accounts.
+        let json = serde_json::to_string(&store.export_snapshot()).unwrap();
+        let restored = CommentThreadStore::from_snapshot(serde_json::from_str(&json).unwrap());
+        assert!(restored.thread_state(&t1).unwrap().post_deleted);
+        assert_eq!(restored.thread_state(&t2).unwrap().read_position, 7);
+        assert_eq!(
+            restored.get_comment(&key(2, 10, 100, 1)).unwrap().text,
+            "a2-c1"
+        );
+        assert_eq!(restored.observer_count(&t1), 0);
     }
 }

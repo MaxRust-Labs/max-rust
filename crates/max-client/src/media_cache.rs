@@ -128,6 +128,7 @@ struct CacheState {
     lru_bytes: u64,
     keep_bytes: u64,
     entries: HashMap<String, IndexEntry>,
+    lru_order: BTreeMap<u64, String>,
     kept: HashMap<String, IndexEntry>,
     in_flight: HashMap<String, Arc<Notify>>,
 }
@@ -174,15 +175,26 @@ impl MediaCache {
         let mut st = self.state.lock().await;
         st.access_seq += 1;
         let seq = st.access_seq;
-        let entry = st.entries.get_mut(&key)?;
-        if !entry.path.exists() {
-            let sz = entry.size;
+        let (old_seq, exists, path, sz) = {
+            let entry = st.entries.get(&key)?;
+            (
+                entry.last_access_seq,
+                entry.path.exists(),
+                entry.path.clone(),
+                entry.size,
+            )
+        };
+        st.lru_order.remove(&old_seq);
+        if !exists {
             st.entries.remove(&key);
             st.lru_bytes = st.lru_bytes.saturating_sub(sz);
             return None;
         }
-        entry.last_access_seq = seq;
-        Some(entry.path.clone())
+        if let Some(entry) = st.entries.get_mut(&key) {
+            entry.last_access_seq = seq;
+        }
+        st.lru_order.insert(seq, key);
+        Some(path)
     }
 
     /// Atomically commit `bytes` into the LRU cache only if `expected_generation` is still current.
@@ -203,12 +215,11 @@ impl MediaCache {
         }
 
         let key = deterministic_cache_key(category, logical_id);
-        let target = self.lru_path(category, &key);
-        let tmp = target.with_extension(format!(
-            "tmp.{}.{}",
-            std::process::id(),
-            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
+        // Use a unique version suffix per write so an evicted path unlinked outside
+        // the mutex can never delete a newer version of the same logical key (LRUPERF-03).
+        let version = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let target = self.lru_path(category, &format!("{key}.{version}"));
+        let tmp = target.with_extension(format!("tmp.{}.{version}", std::process::id()));
 
         {
             let st = self.state.lock().await;
@@ -219,29 +230,40 @@ impl MediaCache {
 
         write_file_atomic(&tmp, &target, bytes)?;
 
-        let mut st = self.state.lock().await;
-        if st.generation != expected_generation {
-            // Do not insert stale result or delete any file created by a newer generation.
-            drop(std::fs::remove_file(&tmp));
-            return Ok(CacheCommitOutcome::StaleGeneration);
-        }
+        let to_remove = {
+            let mut st = self.state.lock().await;
+            if st.generation != expected_generation {
+                // Do not insert stale result or delete any file created by a newer generation.
+                drop(st);
+                drop(std::fs::remove_file(&target));
+                return Ok(CacheCommitOutcome::StaleGeneration);
+            }
 
-        if let Some(old) = st.entries.remove(&key) {
-            st.lru_bytes = st.lru_bytes.saturating_sub(old.size);
+            let mut to_remove = Vec::new();
+            if let Some(old) = st.entries.remove(&key) {
+                st.lru_order.remove(&old.last_access_seq);
+                st.lru_bytes = st.lru_bytes.saturating_sub(old.size);
+                to_remove.push(old.path);
+            }
+            st.access_seq += 1;
+            let seq = st.access_seq;
+            st.lru_bytes = st.lru_bytes.saturating_add(size);
+            st.lru_order.insert(seq, key.clone());
+            st.entries.insert(
+                key,
+                IndexEntry {
+                    category,
+                    path: target.clone(),
+                    size,
+                    last_access_seq: seq,
+                },
+            );
+            to_remove.extend(evict_lru_locked(&mut st, self.config.max_lru_bytes));
+            to_remove
+        };
+        for p in to_remove {
+            drop(std::fs::remove_file(p));
         }
-        st.access_seq += 1;
-        let seq = st.access_seq;
-        st.lru_bytes = st.lru_bytes.saturating_add(size);
-        st.entries.insert(
-            key,
-            IndexEntry {
-                category,
-                path: target.clone(),
-                size,
-                last_access_seq: seq,
-            },
-        );
-        evict_lru_locked(&mut st, self.config.max_lru_bytes);
         Ok(CacheCommitOutcome::Stored(target))
     }
 
@@ -309,6 +331,7 @@ impl MediaCache {
             let mut st = self.state.lock().await;
             st.generation = st.generation.saturating_add(1);
             st.lru_bytes = 0;
+            st.lru_order.clear();
             st.entries.drain().map(|(_, e)| e.path).collect()
         };
         for p in paths_to_remove {
@@ -388,21 +411,18 @@ impl MediaCache {
     }
 }
 
-fn evict_lru_locked(st: &mut CacheState, max_lru_bytes: u64) {
+fn evict_lru_locked(st: &mut CacheState, max_lru_bytes: u64) -> Vec<PathBuf> {
+    let mut removed_paths = Vec::new();
     while st.lru_bytes > max_lru_bytes {
-        let oldest_key = st
-            .entries
-            .iter()
-            .min_by_key(|(_, e)| e.last_access_seq)
-            .map(|(k, _)| k.clone());
-        let Some(k) = oldest_key else {
+        let Some((_, oldest_key)) = st.lru_order.pop_first() else {
             break;
         };
-        if let Some(removed) = st.entries.remove(&k) {
+        if let Some(removed) = st.entries.remove(&oldest_key) {
             st.lru_bytes = st.lru_bytes.saturating_sub(removed.size);
-            drop(std::fs::remove_file(removed.path));
+            removed_paths.push(removed.path);
         }
     }
+    removed_paths
 }
 
 fn write_file_atomic(tmp: &Path, target: &Path, bytes: &[u8]) -> Result<(), ClientError> {
@@ -778,6 +798,63 @@ mod tests {
 
         let bad_json = r#"{"sounds":{"busy":{"url":"http://cdn.example/b.ogg","sha256":"abc"}}}"#;
         assert!(CallSoundManifest::parse_and_validate(bad_json).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rel590_lru_eviction_order_overwrite_safety_and_index_consistency() {
+        let dir = temp_cache_dir("lru590");
+        let cache = MediaCache::new(
+            &dir,
+            MediaCacheConfig {
+                max_lru_bytes: 30,
+                max_single_file_bytes: 30,
+                max_keep_bytes: 30,
+            },
+        );
+        let gen = cache.generation().await;
+        // Insert a (10), b (10), c (10) -> full at 30 bytes.
+        let _ = cache
+            .put_with_generation(CacheCategory::Photos, "a", &[1u8; 10], gen)
+            .await
+            .unwrap();
+        let _ = cache
+            .put_with_generation(CacheCategory::Photos, "b", &[2u8; 10], gen)
+            .await
+            .unwrap();
+        let _ = cache
+            .put_with_generation(CacheCategory::Photos, "c", &[3u8; 10], gen)
+            .await
+            .unwrap();
+        // Touch "a" so "b" becomes LRU.
+        assert!(cache.get(CacheCategory::Photos, "a").await.is_some());
+        // Insert "d" (10) -> must evict "b", keep "a", "c", "d".
+        let _ = cache
+            .put_with_generation(CacheCategory::Photos, "d", &[4u8; 10], gen)
+            .await
+            .unwrap();
+        assert!(cache.get(CacheCategory::Photos, "b").await.is_none());
+        assert!(cache.get(CacheCategory::Photos, "a").await.is_some());
+        assert!(cache.get(CacheCategory::Photos, "c").await.is_some());
+        assert!(cache.get(CacheCategory::Photos, "d").await.is_some());
+
+        // Overwriting "a" must unlink the old versioned file while preserving the new one.
+        let old_a = cache.get(CacheCategory::Photos, "a").await.unwrap();
+        let CacheCommitOutcome::Stored(new_a) = cache
+            .put_with_generation(CacheCategory::Photos, "a", &[9u8; 10], gen)
+            .await
+            .unwrap()
+        else {
+            panic!("expected Stored");
+        };
+        assert_ne!(old_a, new_a);
+        assert!(!old_a.exists());
+        assert_eq!(std::fs::read(&new_a).unwrap(), vec![9u8; 10]);
+
+        let st = cache.state.lock().await;
+        assert_eq!(st.entries.len(), st.lru_order.len());
+        assert!(st.lru_bytes <= 30);
+        drop(st);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

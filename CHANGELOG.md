@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.61.0
+
+- **THREAD-01–THREAD-05 (`max-client::comments`):** Extended `CommentThreadStore` with `ThreadKey`, `ThreadState` (per-post read position, inclusive history ranges, post-deletion/access-revocation tombstones), portable `ThreadPersistenceSnapshot` export/import (keeping SQLite schema at v7), ref-counted observer subscriptions (`subscribe_thread`/`unsubscribe_thread`), and `reconcile_thread_count` exposing explicit incomplete-data status. Verified restart parity, late-push rejection after post deletion, observer teardown, and two-account isolation.
+
+## 0.60.0
+
+- **SOAKPERF-01–SOAKPERF-05 (`BM-12` soak & `B01`–`B30` summary):** Completed full release `bench_suite` (`B01`–`B30`, all `invariants_ok: true`), `soak_runner` fault-injection checks (`clean=0`, `--inject-drop=2`, `--inject-dup=2`, both=`2`), and a clean 30-minute soak (`--profile 1h --rounds 1800`, `1,821,200 ms`, `1,800` expected messages, `18` deleted ranges, `2` reconnects, `0` dropped, `0` duplicates, `ok: true`). Headline deltas vs `0.50.0` (`717f914`): `B09` −47.7%, `B15` −45.3%, `B17` p95 −40.3%, `B24` p50/p95 −8.6%/−16.1%, `B29` −25.4%, `B30` −31.3%.
+
+## 0.59.0
+
+- **LRUPERF-01–LRUPERF-05 (`max-client::media_cache`):** Added an ordered `BTreeMap<u64, String>` LRU index (`lru_order`) replacing the `O(k * N)` linear scan in `evict_lru_locked` with `O(k log N)` `pop_first()`. Moved `std::fs::remove_file` outside the async mutex and gave each LRU write a unique versioned path (`<key>.<version>`) so delayed unlinks can never delete a newer object written to the same logical key. Also fixed stale-generation cleanup to unlink the renamed target instead of the already-moved temp file.
+
+## 0.58.0
+
+- **QUEUEPERF-01–QUEUEPERF-05 (`max-client::outbox`):** Replaced `ScheduledSendQueue`'s `Vec` (sort-on-every-insert, full-realloc `drain_due`) with per-account `BTreeMap<(i64, u64), Vec<ScheduledSendItem>>` preserving exact `(send_at_ms, id)` FIFO order (including duplicate keys and `u64::MAX`), isolating accounts, and removing empty account buckets after draining.
+
+## 0.57.0
+
+- **EVENTPERF-01–EVENTPERF-05 (`max-client::runtime`):** Avoided cloning `notif.message` / `notif.chat` and constructing `Update` payloads on `IncomingMessage` and `MessageEdited` when `updates_tx.receiver_count() == 0` (moving directly into `DbWriteOp` when SQLite is active), and moved `notif.message` directly into `Update::MessageEdited` when sending to subscribers. Preserves bounded queues, ACK/event ordering, lag signaling, reconnects, and clean shutdown.
+
+## 0.56.0
+
+- **WIREPERF-01–WIREPERF-05 (`max-transport-native::tls`):** Eliminated the extra `wire_payload.to_vec()` copy for uncompressed (`cof == 0`) packets inside `read_packet_into_scratch` without altering `max-proto` public API. Added per-reader reusable `scratch` buffer for compressed (LZ4/Zstd) frames with post-frame shrink cap (`64 KiB`), avoiding unbounded pools and global locks while preserving exact framing, decompression limits, and error semantics.
+
 ## 0.55.0
 
 - **FTSPERF-01–FTSPERF-05 (`max-client::store::sqlite`):** Selected `chat_id`, `message_id`, and `search_text` during `upsert_message_in_tx` conflict lookup and omitted `search_text` from `UPDATE ... SET` when `(chat_id, message_id, search_text)` are unchanged, skipping SQLite's `AFTER UPDATE OF search_text` trigger (`messages_fts_au`) and eliminating redundant FTS5 delete+insert churn while still persisting metadata updates (`cid`, `status`, reactions, `edit_count`). Verified trigger-skip count = 0 via test audit trigger and multilingual Cyrillic/Latin FTS parity. SQLite schema stays at v7.

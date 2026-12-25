@@ -1425,23 +1425,40 @@ async fn handle_session_event(
                 .write()
                 .unwrap()
                 .apply_incoming_message(&notif);
+            let has_subscribers = rt.shared.updates_tx.receiver_count() > 0;
             #[cfg(feature = "sqlite")]
             if let Some(db_tx) = &rt.db_tx {
+                let (chat, msg) = if has_subscribers {
+                    (notif.chat.clone(), notif.message.clone())
+                } else {
+                    drop(
+                        db_tx
+                            .send(DbWriteOp::IncomingMessage {
+                                chat_id: notif.chat_id,
+                                chat: notif.chat.map(Box::new),
+                                msg: Box::new(notif.message),
+                            })
+                            .await,
+                    );
+                    return None;
+                };
                 let _ = db_tx
                     .send(DbWriteOp::IncomingMessage {
                         chat_id: notif.chat_id,
-                        chat: notif.chat.clone().map(Box::new),
-                        msg: Box::new(notif.message.clone()),
+                        chat: chat.map(Box::new),
+                        msg: Box::new(msg),
                     })
                     .await;
             }
-            if is_edit {
-                let _ = rt.shared.updates_tx.send(Update::MessageEdited {
-                    chat_id: notif.chat_id,
-                    message: Box::new(notif.message.clone()),
-                });
-            } else {
-                let _ = rt.shared.updates_tx.send(Update::NewMessage(notif));
+            if has_subscribers {
+                if is_edit {
+                    let _ = rt.shared.updates_tx.send(Update::MessageEdited {
+                        chat_id: notif.chat_id,
+                        message: Box::new(notif.message),
+                    });
+                } else {
+                    let _ = rt.shared.updates_tx.send(Update::NewMessage(notif));
+                }
             }
         }
         SessionEvent::MessageEdited { chat_id, response } => {
@@ -1451,8 +1468,21 @@ async fn handle_session_event(
                     .write()
                     .unwrap()
                     .apply_message_edited(chat_id, msg.clone());
+                let has_subscribers = rt.shared.updates_tx.receiver_count() > 0;
                 #[cfg(feature = "sqlite")]
                 if let Some(db_tx) = &rt.db_tx {
+                    if !has_subscribers {
+                        drop(
+                            db_tx
+                                .send(DbWriteOp::IncomingMessage {
+                                    chat_id,
+                                    chat: None,
+                                    msg: Box::new(msg),
+                                })
+                                .await,
+                        );
+                        return None;
+                    }
                     let _ = db_tx
                         .send(DbWriteOp::IncomingMessage {
                             chat_id,
@@ -1461,10 +1491,12 @@ async fn handle_session_event(
                         })
                         .await;
                 }
-                let _ = rt.shared.updates_tx.send(Update::MessageEdited {
-                    chat_id,
-                    message: Box::new(msg),
-                });
+                if has_subscribers {
+                    let _ = rt.shared.updates_tx.send(Update::MessageEdited {
+                        chat_id,
+                        message: Box::new(msg),
+                    });
+                }
             }
         }
         SessionEvent::TypingUpdate(notif) => {
