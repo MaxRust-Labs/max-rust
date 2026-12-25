@@ -943,6 +943,55 @@ mod tests {
         let decoded: AuthResponse = pkt.decode_msgpack().unwrap();
         assert_eq!(decoded, auth_resp);
 
+        // CALLX-11: verify MAX 26.46.0 shape (`profile`, `tokenTypes`, `tokenAttrs`, `passwordChallenge`)
+        // decodes cleanly whether `token` is absent or present.
+        let synthetic_26_46 = rmpv::Value::Map(vec![
+            (
+                rmpv::Value::String("profile".into()),
+                rmpv::Value::Map(vec![(
+                    rmpv::Value::String("contact".into()),
+                    rmpv::Value::Map(vec![]),
+                )]),
+            ),
+            (
+                rmpv::Value::String("tokenTypes".into()),
+                rmpv::Value::Array(vec![rmpv::Value::String("LOGIN".into())]),
+            ),
+            (
+                rmpv::Value::String("tokenAttrs".into()),
+                rmpv::Value::Map(vec![(
+                    rmpv::Value::String("LOGIN".into()),
+                    rmpv::Value::Map(vec![(
+                        rmpv::Value::String("tokenTtl".into()),
+                        rmpv::Value::Integer(3600.into()),
+                    )]),
+                )]),
+            ),
+            (
+                rmpv::Value::String("passwordChallenge".into()),
+                rmpv::Value::Map(vec![
+                    (
+                        rmpv::Value::String("trackId".into()),
+                        rmpv::Value::String("trk_2646".into()),
+                    ),
+                    (
+                        rmpv::Value::String("hint".into()),
+                        rmpv::Value::String("hint".into()),
+                    ),
+                ]),
+            ),
+        ]);
+        let decoded_26_46: AuthResponse = rmpv::ext::from_value(synthetic_26_46).unwrap();
+        assert!(decoded_26_46.requires_password());
+        assert!(decoded_26_46.login_token().is_none());
+        assert_eq!(
+            decoded_26_46
+                .token_attrs
+                .get("LOGIN")
+                .and_then(|a| a.token_ttl),
+            Some(3600)
+        );
+
         let check_req = AuthLoginCheckPasswordRequest {
             track_id: "track_2fa_xyz".to_owned(),
             password: "my-secret-password".to_owned(),

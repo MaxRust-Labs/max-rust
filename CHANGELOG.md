@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.41.0
+
+- **MAX `26.46.0` / `26.46.1` support (`max-integrity`, `max-proto`):** Added built-in `IntegrityBaseline` entries for MAX Android `26.46.0` (build `6964`) and `26.46.1` (build `6968`) across all 4 ABIs, bumped `LATEST_MAX_VERSION`, `MAX_APP_VERSION = "26.46.1"`, `MAX_BUILD_NUMBER = 6968`, and updated `LEGACY_MOBILE_VERSIONS`.
+- **CALLX-06–CALLX-11 (`max-client::call_runtime`):** Added portable WebRTC-independent call runtime traits (`CallHandle`, `CallEvents`, `AudioSource`/`AudioSink`, `EncodedAudioSource`/`EncodedAudioSink`, `VideoSource`/`VideoSink`, `RelayTransportFactory`, `NullCallHandle`), strict `TurnUri` parser (`turn:`/`turns:`, IPv4 & bracketed IPv6), `RelayOnlyPolicy` (forbids STUN and host/srflx/prflx candidates with no direct fallback), `TurnProxyRelay` (loopback TCP relay over HTTP CONNECT / SOCKS5 behind `proxy` feature and loopback-only test forwarder with clean `Drop`/`close`), `MultiDeviceCallTracker`, `CalloutMode` (`0/1/2`), `CalloutStatus`, `IncomingGroupCallSummary`, and `HoldMicRestoreState`.
+- Added regression test verifying `AuthResponse` decodes MAX `26.46.0` `passwordChallenge` shape with optional `token`/`tokenTypes`/`tokenAttrs`/`profile`. SQLite schema stays at v7.
+
 ## 0.40.0
 
 - **CALLX-01–CALLX-05a (`158`, `103`, `vcp`, `calls.okcdn.ru/fb.do`, WS2):** Added `OkTokenResponse` (redacted `Debug`), `InboundCallsResponse`, `OkcdnConfig` (telemetry `vchat.clientStats` disabled by default, `wt_endpoint` kept strictly separate from WS2), feature-gated (`media`) `OkcdnClient`, strict LZ4 `decode_vcp` decoder (`{rawLen}:{base64(lz4(json))}` capped at 256 KiB with redacted `VcpDecoded`), and sans-I/O `Ws2SignalingMachine` (caller/callee role separation, single callee `accept-call`, raw `"ping"` -> `"pong"`, idempotent `close_once` across native hangup and WS2 close races) in `max-client::api::calls_signaling`.

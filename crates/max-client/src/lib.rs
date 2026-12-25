@@ -1,5 +1,6 @@
 pub mod api;
 pub mod cache;
+pub mod call_runtime;
 pub mod config;
 #[cfg(feature = "e2ee")]
 pub mod e2ee;
@@ -40,6 +41,13 @@ pub use api::MaxClient;
 pub use cache::{
     is_terminal_call_state, CachedMessage, CallLifecycleState, ClientCache, ClientCacheSnapshot,
     SendStatus, TranscriptionEntry, TypingEntry,
+};
+pub use call_runtime::{
+    AudioFrame, AudioSink, AudioSource, CallBoxFuture, CallEvent, CallEvents, CallHandle,
+    CallRuntimeState, CalloutMode, CalloutStatus, EncodedAudioFrame, EncodedAudioSink,
+    EncodedAudioSource, HoldMicRestoreState, IncomingGroupCallSummary, MultiDeviceCallTracker,
+    NullCallHandle, RelayOnlyPolicy, RelayTransportFactory, SessionJoinOutcome, TurnProxyRelay,
+    TurnTransport, TurnUri, VideoFrame, VideoSink, VideoSource,
 };
 pub use config::{ClientConfig, MaxClientBuilder, ResourceProfile};
 pub use error::ClientError;
