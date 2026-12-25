@@ -5,6 +5,8 @@ pub mod client_state;
 pub mod config;
 #[cfg(feature = "e2ee")]
 pub mod e2ee;
+#[cfg(feature = "e2ee")]
+pub mod e2ee_v2;
 pub mod error;
 pub mod media_cache;
 pub mod media_pipeline;
@@ -99,6 +101,12 @@ pub use api::media::{
 };
 #[cfg(feature = "e2ee")]
 pub use e2ee::{E2eeEnvelope, E2eeManager};
+#[cfg(feature = "e2ee")]
+pub use e2ee_v2::{
+    compute_sas_code, decrypt_attachment_chunk, encrypt_attachment_chunk, OfferBinding,
+    PeerIdentityPin, PqHybridMode, RatchetEnvelope, RatchetSession, SFrameCipher, E2EE_V2_VERSION,
+    MAX_ADVANCE, MAX_SKIP,
+};
 #[cfg(feature = "proxy")]
 pub use max_transport_native::ProxyConfig;
 #[cfg(feature = "json-store")]

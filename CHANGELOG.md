@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.47.0
+
+- **E2EEX-01–E2EEX-06 (`max-client::e2ee_v2`, gated by `feature = "e2ee"`):** Added transactional `RatchetSession` (separate `MAX_ADVANCE = 65_536` and `MAX_SKIP = 256` bounds, state advances only after AEAD success, replay protection, volatile zeroize on `Drop`), `OfferBinding` binding `(version, chat_id, from_id, to_id)` into AAD, `PeerIdentityPin` & symmetric 6-digit `compute_sas_code`, chunked `encrypt_attachment_chunk`/`decrypt_attachment_chunk`, `import_with_force_dh`, `PqHybridMode` X-Wing capability boundary, and `SFrameCipher` call media-frame encryption hook with replay/AAD negative checks. SQLite schema stays at v7.
+
 ## 0.46.0
 
 - **STOREX-01–STOREX-06 (`max-client::storage_ext`):** Added modular `StateStore`, `MediaStore`, `CryptoStore` traits with `MemoryDomainStore` and reusable `verify_state_store_contract`; feature-gated (`e2ee`) `StoreCipher` (ChaCha20-Poly1305 + HKDF-SHA256 subkeys, volatile zeroize on `Drop`, explicit `KdfMismatch` error); stop-before-export/import and archive path-traversal guards; 50 MiB `VACUUM INTO` free-space check (`check_db_copy_space`); and `atomic_replace_db_file` with stale `-wal`/`-shm` rejection and rollback. SQLite schema stays at v7.
