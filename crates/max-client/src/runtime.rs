@@ -90,6 +90,8 @@ pub(crate) struct SharedState {
     pub(crate) updates_tx: broadcast::Sender<Update>,
     pub(crate) cmd_tx: mpsc::Sender<ActorCommand>,
     pub(crate) session_epoch: AtomicU64,
+    pub(crate) transport_generation: AtomicU64,
+    pub(crate) range_deleted_chats: Arc<RwLock<std::collections::HashSet<i64>>>,
     pub(crate) shutting_down: AtomicBool,
     pub(crate) reconnect_pending: AtomicBool,
     pub(crate) reconnect_notify: tokio::sync::Notify,
@@ -459,6 +461,8 @@ pub(crate) async fn spawn_client(
         updates_tx,
         cmd_tx,
         session_epoch: AtomicU64::new(1),
+        transport_generation: AtomicU64::new(0),
+        range_deleted_chats: Arc::new(RwLock::new(std::collections::HashSet::new())),
         shutting_down: AtomicBool::new(false),
         reconnect_pending: AtomicBool::new(false),
         reconnect_notify: tokio::sync::Notify::new(),
@@ -853,11 +857,23 @@ async fn run_single_connection(
     cmd_rx: &mut mpsc::Receiver<ActorCommand>,
     backoff_idx: &mut usize,
 ) -> LoopOutcome {
+    rt.shared
+        .transport_generation
+        .fetch_add(1, Ordering::SeqCst);
+    let mut dead_socket = max_core::DeadSocketTracker::new();
+    let conn_start = Instant::now();
+    let dead_socket_timeout_ms = (rt
+        .config
+        .keepalive_interval
+        .saturating_mul(2)
+        .max(rt.config.request_timeout))
+    .as_millis() as u64;
     let mut reader = transport.reader;
     let mut writer = transport.writer;
 
     match rt.session.on_connected() {
         Ok(actions) => {
+            dead_socket.record_send(conn_start.elapsed().as_millis() as u64);
             if let Some(outcome) = execute_actions(actions, rt, &mut writer, backoff_idx).await {
                 let _ = tokio::time::timeout(rt.config.request_timeout, writer.shutdown()).await;
                 return outcome;
@@ -903,6 +919,7 @@ async fn run_single_connection(
             pkt_res = reader.recv_packet() => {
                 match pkt_res {
                     Ok(pkt) => {
+                        dead_socket.record_recv();
                         match rt.session.on_packet(pkt) {
                             Ok(actions) => {
                                 if let Some(outcome) = execute_actions(actions, rt, &mut writer, backoff_idx).await {
@@ -969,6 +986,7 @@ async fn run_single_connection(
                         };
                     }
                     other => {
+                        dead_socket.record_send(conn_start.elapsed().as_millis() as u64);
                         if let Some(outcome) = handle_actor_command(other, rt, &mut writer, backoff_idx).await {
                             let _ = tokio::time::timeout(rt.config.request_timeout, writer.shutdown()).await;
                             return outcome;
@@ -980,6 +998,7 @@ async fn run_single_connection(
             _ = ping_interval.tick() => {
                 if rt.session.state() == SessionState::LoggedIn {
                     debug!("sending keepalive PING");
+                    dead_socket.record_send(conn_start.elapsed().as_millis() as u64);
                     if let Ok(actions) = rt.session.request_ping(Some(true)) {
                         if let Some(outcome) = execute_actions(actions, rt, &mut writer, backoff_idx).await {
                             let _ = tokio::time::timeout(rt.config.request_timeout, writer.shutdown()).await;
@@ -991,6 +1010,23 @@ async fn run_single_connection(
 
             _ = sweep_interval.tick() => {
                 rt.sweep_expired(Instant::now());
+                if rt.session.state() == SessionState::LoggedIn
+                    && dead_socket.is_dead(
+                        conn_start.elapsed().as_millis() as u64,
+                        dead_socket_timeout_ms,
+                    )
+                {
+                    warn!("dead socket detected (no recv since first send)");
+                    if let Err(err) =
+                        tokio::time::timeout(rt.config.request_timeout, writer.shutdown()).await
+                    {
+                        debug!(%err, "writer shutdown timed out on dead socket");
+                    }
+                    return LoopOutcome::Reconnect {
+                        immediate: false,
+                        reason: "dead socket timeout".to_owned(),
+                    };
+                }
             }
 
             _ = outbox_interval.tick(), if cfg!(feature = "sqlite") && rt.session.state() == SessionState::LoggedIn => {

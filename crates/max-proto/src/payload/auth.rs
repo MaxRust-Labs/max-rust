@@ -1133,3 +1133,197 @@ mod tests {
         assert_eq!(set_with_email.expected_capabilities, vec![0, 3, 4]);
     }
 }
+
+// ---------------------------------------------------------------------------
+// 0.37.0 · Callout/Flash-call, Register w/ Avatar, Preset Avatars, Profile Delete & LOGIN2
+// ---------------------------------------------------------------------------
+
+/// Separate newtype for flash-call/callout tracks (`AUTH_CHECK_CALL 294`, `AUTH_BY_TRACK 291`).
+/// Distinct from Web/WS QR tracks so the two track flows are never conflated (`AUTHX-02`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallTrackId(pub String);
+
+impl fmt::Debug for CallTrackId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CallTrackId([REDACTED])")
+    }
+}
+
+/// Request payload for `AUTH_CHECK_CALL (294)` and `AUTH_BY_TRACK (291)` (`AUTHX-02`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthTrackRequest {
+    #[serde(rename = "trackId")]
+    pub track_id: String,
+}
+
+impl fmt::Debug for AuthTrackRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthTrackRequest")
+            .field("track_id", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Response payload for `AUTH_CHECK_CALL (294)` / `AUTH_BY_TRACK (291)` (`AUTHX-02`).
+#[derive(Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct AuthTrackResponse {
+    #[serde(default)]
+    pub status: Option<rmpv::Value>,
+    #[serde(rename = "tokenAttrs", default)]
+    pub token_attrs: Option<BTreeMap<String, rmpv::Value>>,
+    #[serde(rename = "passwordChallenge", default)]
+    pub password_challenge: Option<PasswordChallenge>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, rmpv::Value>,
+}
+
+impl fmt::Debug for AuthTrackResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthTrackResponse")
+            .field("has_status", &self.status.is_some())
+            .field("has_token_attrs", &self.token_attrs.is_some())
+            .field("has_password_challenge", &self.password_challenge.is_some())
+            .finish()
+    }
+}
+
+/// Request payload for `AUTH_CONFIRM (23)` with optional avatar (`AUTHX-03`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthRegisterWithAvatarRequest {
+    #[serde(rename = "firstName")]
+    pub first_name: String,
+    #[serde(rename = "lastName", default, skip_serializing_if = "Option::is_none")]
+    pub last_name: Option<String>,
+    #[serde(rename = "tokenType")]
+    pub token_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    #[serde(rename = "photoId", default, skip_serializing_if = "Option::is_none")]
+    pub photo_id: Option<i64>,
+    #[serde(
+        rename = "avatarType",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub avatar_type: Option<String>,
+}
+
+impl fmt::Debug for AuthRegisterWithAvatarRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthRegisterWithAvatarRequest")
+            .field("first_name", &self.first_name)
+            .field("has_last_name", &self.last_name.is_some())
+            .field("token_type", &self.token_type)
+            .field("has_token", &self.token.is_some())
+            .field("photo_id", &self.photo_id)
+            .field("avatar_type", &self.avatar_type)
+            .finish()
+    }
+}
+
+/// Request payload for `PROFILE (16)` setting avatar photo token (`AUTHX-03`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetProfilePhotoRequest {
+    #[serde(rename = "photoToken")]
+    pub photo_token: String,
+    #[serde(rename = "avatarType")]
+    pub avatar_type: String,
+}
+
+/// Response payload for `PRESET_AVATARS (25)` (`AUTHX-03`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct PresetAvatarsResponse {
+    #[serde(default)]
+    pub avatars: Vec<rmpv::Value>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, rmpv::Value>,
+}
+
+/// Request payload for `AUTH_LOGIN_PROFILE_DELETE (116)` verified against
+/// `decompiled/26.45.0/sources/defpackage/lkc.java:246` (`AUTHX-05`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthLoginProfileDeleteRequest {
+    #[serde(rename = "trackId")]
+    pub track_id: String,
+    pub delete: bool,
+}
+
+impl fmt::Debug for AuthLoginProfileDeleteRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthLoginProfileDeleteRequest")
+            .field("track_id", &"[REDACTED]")
+            .field("delete", &self.delete)
+            .finish()
+    }
+}
+
+/// Response payload for `AUTH_LOGIN_PROFILE_DELETE (116)`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AuthLoginProfileDeleteResponse {
+    #[serde(rename = "deleteTime", default)]
+    pub delete_time: i64,
+}
+
+/// Evaluate whether `LOGIN2 (8)` should follow `LOGIN (19)` based on `login2Flags` (`AUTHX-07`).
+pub fn needs_login2(login2_flags: Option<i64>) -> bool {
+    matches!(login2_flags, Some(flags) if flags != 0)
+}
+
+/// Merge a `LOGIN2 (8)` partial response into an existing map without dropping keys when
+/// `connection_generation` still matches the `LOGIN (19)` connection (`AUTHX-07`).
+pub fn merge_login2_if_same_connection(
+    login_conn_gen: u64,
+    current_conn_gen: u64,
+    target: &mut BTreeMap<String, rmpv::Value>,
+    patch: &BTreeMap<String, rmpv::Value>,
+) -> bool {
+    if login_conn_gen != current_conn_gen {
+        return false;
+    }
+    for (k, v) in patch {
+        target.insert(k.clone(), v.clone());
+    }
+    true
+}
+
+#[cfg(test)]
+mod rel_370_auth_tests {
+    use super::*;
+
+    #[test]
+    fn track_and_profile_delete_redact_secrets_and_login2_guards_connection_gen() {
+        let tid = CallTrackId("CANARY_CALL_TRACK_9".into());
+        assert!(!format!("{tid:?}").contains("CANARY_CALL_TRACK_9"));
+
+        let del_req = AuthLoginProfileDeleteRequest {
+            track_id: "CANARY_DEL_TRACK".into(),
+            delete: true,
+        };
+        assert!(!format!("{del_req:?}").contains("CANARY_DEL_TRACK"));
+
+        let reg = AuthRegisterWithAvatarRequest {
+            first_name: "Alice".into(),
+            last_name: None,
+            token_type: "REGISTER".into(),
+            token: Some("CANARY_REG_TOK".into()),
+            photo_id: Some(7),
+            avatar_type: Some("PRESET_AVATAR".into()),
+        };
+        assert!(!format!("{reg:?}").contains("CANARY_REG_TOK"));
+
+        assert!(!needs_login2(None));
+        assert!(!needs_login2(Some(0)));
+        assert!(needs_login2(Some(3)));
+
+        let mut base = BTreeMap::new();
+        base.insert("keep".into(), rmpv::Value::Boolean(true));
+        let mut patch = BTreeMap::new();
+        patch.insert("extra".into(), rmpv::Value::Integer(5.into()));
+        // Reconnect between 19 and 8 discards stale LOGIN2 merge.
+        assert!(!merge_login2_if_same_connection(1, 2, &mut base, &patch));
+        assert!(!base.contains_key("extra"));
+        // Same connection merges cleanly.
+        assert!(merge_login2_if_same_connection(2, 2, &mut base, &patch));
+        assert_eq!(base.get("extra"), Some(&rmpv::Value::Integer(5.into())));
+    }
+}

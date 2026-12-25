@@ -2978,3 +2978,319 @@ mod webapp_tests {
         assert!(!format!("{ext_req:?}").contains("canary_ext_42"));
     }
 }
+
+// ---------------------------------------------------------------------------
+// 0.36.0 · Groups, Channels, Admin Permissions, Join Requests & Complaints
+// ---------------------------------------------------------------------------
+
+/// Typed chat/channel administrator permissions (`CHATX-02`).
+///
+/// Separate wire forms are preserved for `CHAT_UPDATE (55)` (`as_wire_name`) and
+/// `CHAT_MEMBERS_UPDATE (77)` (`bitmask`), with zero automatic retry across opcodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChatAdminPermission {
+    DeleteMessage,
+    AddRemoveMembers,
+    AddAdmins,
+    ChangeChatInfo,
+    PinMessage,
+    Write,
+    EditLink,
+    CanCall,
+    PostEditDeleteMessage,
+    ViewStats,
+}
+
+impl ChatAdminPermission {
+    /// Wire string name used in `CHAT_UPDATE (55)` `adminParticipants.<uid>.permissions`.
+    pub const fn as_wire_name(self) -> &'static str {
+        match self {
+            Self::DeleteMessage => "DELETE_MESSAGE",
+            Self::AddRemoveMembers => "ADD_REMOVE_MEMBERS",
+            Self::AddAdmins => "ADD_ADMINS",
+            Self::ChangeChatInfo => "CHANGE_CHAT_INFO",
+            Self::PinMessage => "PIN_MESSAGE",
+            Self::Write => "WRITE",
+            Self::EditLink => "EDIT_LINK",
+            Self::CanCall => "CAN_CALL",
+            Self::PostEditDeleteMessage => "POST_EDIT_DELETE_MESSAGE",
+            Self::ViewStats => "VIEW_STATS",
+        }
+    }
+
+    /// Bit flag used in `CHAT_MEMBERS_UPDATE (77)` `permissions`.
+    pub const fn bit(self) -> i64 {
+        match self {
+            Self::DeleteMessage => 1 << 0,
+            Self::AddRemoveMembers => 1 << 1,
+            Self::AddAdmins => 1 << 2,
+            Self::ChangeChatInfo => 1 << 3,
+            Self::PinMessage => 1 << 4,
+            Self::Write => 1 << 5,
+            Self::EditLink => 1 << 6,
+            Self::CanCall => 1 << 7,
+            Self::PostEditDeleteMessage => 1 << 8,
+            Self::ViewStats => 1 << 9,
+        }
+    }
+
+    pub fn bitmask(perms: &[Self]) -> i64 {
+        perms.iter().fold(0i64, |acc, p| acc | p.bit())
+    }
+}
+
+/// Request payload for creating a group (`CHAT`) or channel (`CHANNEL`) via `MSG_SEND (64)`
+/// (`CHATX-01`, `references/rumax/src/api/{chats,channels}.rs`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CreateChatControlAttach {
+    #[serde(rename = "_type")]
+    pub attach_type: String,
+    pub event: String,
+    #[serde(rename = "chatType")]
+    pub chat_type: String,
+    pub title: String,
+    #[serde(rename = "userIds", default, skip_serializing_if = "Vec::is_empty")]
+    pub user_ids: Vec<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CreateChatInnerMessage {
+    pub cid: i64,
+    pub attaches: Vec<CreateChatControlAttach>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CreateChatRequest {
+    pub message: CreateChatInnerMessage,
+    pub notify: bool,
+}
+
+impl CreateChatRequest {
+    pub fn group(cid: i64, title: impl Into<String>, user_ids: Vec<i64>, notify: bool) -> Self {
+        Self::new(cid, "CHAT", title, user_ids, notify)
+    }
+
+    pub fn channel(cid: i64, title: impl Into<String>, user_ids: Vec<i64>, notify: bool) -> Self {
+        Self::new(cid, "CHANNEL", title, user_ids, notify)
+    }
+
+    fn new(
+        cid: i64,
+        chat_type: &str,
+        title: impl Into<String>,
+        user_ids: Vec<i64>,
+        notify: bool,
+    ) -> Self {
+        Self {
+            message: CreateChatInnerMessage {
+                cid,
+                attaches: vec![CreateChatControlAttach {
+                    attach_type: "CONTROL".to_owned(),
+                    event: "new".to_owned(),
+                    chat_type: chat_type.to_owned(),
+                    title: title.into(),
+                    user_ids,
+                }],
+            },
+            notify,
+        }
+    }
+}
+
+/// Request payload for `CHAT_MEMBERS_UPDATE (77)` admin assignment/revocation (`CHATX-02`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatAdminMembersUpdateRequest {
+    #[serde(rename = "chatId")]
+    pub chat_id: i64,
+    pub operation: String,
+    pub members: Vec<crate::payload::MemberTarget>,
+    #[serde(rename = "type")]
+    pub member_type: String,
+    #[serde(
+        rename = "showHistory",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub show_history: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<i64>,
+}
+
+/// Request payload for `CHAT_MEMBERS_UPDATE (77)` join request approval/rejection (`CHATX-03`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinRequestsUpdateRequest {
+    #[serde(rename = "chatId")]
+    pub chat_id: i64,
+    #[serde(rename = "userIds")]
+    pub user_ids: Vec<i64>,
+    pub operation: String,
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub member_type: Option<String>,
+    #[serde(
+        rename = "showHistory",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub show_history: Option<bool>,
+}
+
+/// Separate `CONFIG (22)` categories ensuring partial responses never cross-contaminate
+/// `privacy` and `push` maps (`CHATX-04`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigCategory {
+    Privacy,
+    Push,
+}
+
+impl ConfigCategory {
+    pub const fn wire_key(self) -> &'static str {
+        match self {
+            Self::Privacy => "privacy",
+            Self::Push => "push",
+        }
+    }
+}
+
+/// Merge a partial `CONFIG` map strictly into the matching `ConfigCategory`, rejecting
+/// mismatched category updates (`error.push.wrong.category`) while preserving unknown keys.
+pub fn merge_config_category(
+    expected: ConfigCategory,
+    actual: ConfigCategory,
+    target: &mut BTreeMap<String, rmpv::Value>,
+    patch: &BTreeMap<String, rmpv::Value>,
+) -> Result<(), &'static str> {
+    if expected != actual {
+        return Err("error.push.wrong.category");
+    }
+    for (k, v) in patch {
+        target.insert(k.clone(), v.clone());
+    }
+    Ok(())
+}
+
+/// Request payload for `COMPLAIN_REASONS_GET (162)` (`CHATX-05`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ComplaintReasonsRequest {
+    #[serde(rename = "complainSync")]
+    pub complain_sync: i64,
+}
+
+/// Response payload for `COMPLAIN_REASONS_GET (162)` (`CHATX-05`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ComplaintReasonsResponse {
+    #[serde(default)]
+    pub reasons: Vec<rmpv::Value>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, rmpv::Value>,
+}
+
+/// Request payload for `COMPLAIN (161)` verified against `decompiled/26.45.0/.../hr3.java:293-310`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComplaintRequest {
+    #[serde(rename = "typeId")]
+    pub type_id: i64,
+    #[serde(rename = "reasonId")]
+    pub reason_id: i64,
+    pub ids: Vec<i64>,
+    #[serde(rename = "parentId", default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<i64>,
+    #[serde(rename = "postId", default, skip_serializing_if = "Option::is_none")]
+    pub post_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
+}
+
+/// Request payload for `CHAT_COMPLAIN (117)` (`CHATX-05`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatComplainRequest {
+    #[serde(rename = "chatId")]
+    pub chat_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub complaint: Option<String>,
+}
+
+/// Comment-thread history request (`CHAT_HISTORY 49` scoped to `postId`, `CHATX-07`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentThreadHistoryRequest {
+    #[serde(rename = "chatId")]
+    pub chat_id: i64,
+    #[serde(rename = "postId")]
+    pub post_id: i64,
+    pub from: i64,
+    pub forward: i32,
+    pub backward: i32,
+    #[serde(rename = "getChat")]
+    pub get_chat: bool,
+    #[serde(rename = "getMessages")]
+    pub get_messages: bool,
+    #[serde(rename = "itemType")]
+    pub item_type: String,
+}
+
+#[cfg(test)]
+mod rel_360_proto_tests {
+    use super::*;
+
+    #[test]
+    fn config_category_merge_isolates_privacy_and_push() {
+        let mut privacy = BTreeMap::new();
+        privacy.insert("SEARCH_BY_PHONE".into(), rmpv::Value::from("ALL"));
+        privacy.insert("unknownFutureKey".into(), rmpv::Value::Boolean(true));
+
+        let mut push_patch = BTreeMap::new();
+        push_patch.insert("SOUND".into(), rmpv::Value::Boolean(false));
+
+        assert_eq!(
+            merge_config_category(
+                ConfigCategory::Privacy,
+                ConfigCategory::Push,
+                &mut privacy,
+                &push_patch
+            ),
+            Err("error.push.wrong.category")
+        );
+        // Untouched on error.
+        assert!(!privacy.contains_key("SOUND"));
+        assert_eq!(
+            privacy.get("unknownFutureKey"),
+            Some(&rmpv::Value::Boolean(true))
+        );
+
+        let mut privacy_patch = BTreeMap::new();
+        privacy_patch.insert("SEARCH_BY_PHONE".into(), rmpv::Value::from("CONTACTS"));
+        assert!(merge_config_category(
+            ConfigCategory::Privacy,
+            ConfigCategory::Privacy,
+            &mut privacy,
+            &privacy_patch
+        )
+        .is_ok());
+        assert_eq!(
+            privacy.get("SEARCH_BY_PHONE"),
+            Some(&rmpv::Value::from("CONTACTS"))
+        );
+        assert_eq!(
+            privacy.get("unknownFutureKey"),
+            Some(&rmpv::Value::Boolean(true))
+        );
+    }
+
+    #[test]
+    fn admin_permissions_and_create_chat_serialize_cleanly() {
+        let mask = ChatAdminPermission::bitmask(&[
+            ChatAdminPermission::DeleteMessage,
+            ChatAdminPermission::PinMessage,
+        ]);
+        assert_eq!(mask, (1 << 0) | (1 << 4));
+        assert_eq!(
+            ChatAdminPermission::PinMessage.as_wire_name(),
+            "PIN_MESSAGE"
+        );
+
+        let req = CreateChatRequest::channel(123, "News", vec![10, 20], true);
+        let bytes = rmp_serde::to_vec_named(&req).unwrap();
+        let decoded: CreateChatRequest = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(decoded.message.attaches[0].chat_type, "CHANNEL");
+        assert_eq!(decoded.message.attaches[0].event, "new");
+    }
+}

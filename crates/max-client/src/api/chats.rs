@@ -943,6 +943,423 @@ impl<'a> ChatsApi<'a> {
             .raw_rpc_unit(Opcode::ExternalCallback, &req)
             .await
     }
+
+    // --- 0.36.0 · Groups, Channels, Admins, Join Requests & Moderation ---
+
+    /// Create a group chat via `MSG_SEND (64)` with `CONTROL: event="new", chatType="CHAT"` (`CHATX-01`).
+    pub async fn create_group(
+        &self,
+        title: impl Into<String>,
+        participant_ids: Vec<i64>,
+        notify: bool,
+    ) -> Result<max_proto::payload::MsgSendResponse, ClientError> {
+        let cid = max_core::Clock::now_millis(&max_core::SystemClock);
+        let req = max_proto::payload::CreateChatRequest::group(cid, title, participant_ids, notify);
+        let resp: max_proto::payload::MsgSendResponse =
+            self.client.raw_rpc(Opcode::MsgSend, &req).await?;
+        if let Some(chat) = &resp.chat {
+            self.persist_updated_chat_safe(chat).await?;
+        }
+        Ok(resp)
+    }
+
+    /// Create a channel via `MSG_SEND (64)` with `CONTROL: event="new", chatType="CHANNEL"` (`CHATX-01`).
+    pub async fn create_channel(
+        &self,
+        title: impl Into<String>,
+        participant_ids: Vec<i64>,
+        notify: bool,
+    ) -> Result<max_proto::payload::MsgSendResponse, ClientError> {
+        let cid = max_core::Clock::now_millis(&max_core::SystemClock);
+        let req =
+            max_proto::payload::CreateChatRequest::channel(cid, title, participant_ids, notify);
+        let resp: max_proto::payload::MsgSendResponse =
+            self.client.raw_rpc(Opcode::MsgSend, &req).await?;
+        if let Some(chat) = &resp.chat {
+            self.persist_updated_chat_safe(chat).await?;
+        }
+        Ok(resp)
+    }
+
+    async fn persist_updated_chat_safe(
+        &self,
+        chat: &max_proto::payload::Chat,
+    ) -> Result<(), ClientError> {
+        self.client
+            .shared
+            .cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .upsert_chat(chat.clone());
+        #[cfg(feature = "sqlite")]
+        if let Some(sqlite) = self.client.shared.sqlite.clone() {
+            sqlite.upsert_chat(chat).await.map_err(|err| {
+                crate::runtime::map_storage_error(&self.client.shared, "upsert_chat", err)
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Update chat or channel description via `CHAT_UPDATE (55)` (`CHATX-01`).
+    pub async fn set_description(
+        &self,
+        chat_id: i64,
+        description: impl Into<String>,
+    ) -> Result<ChatUpdateResponse, ClientError> {
+        let req = ChatUpdateRequest::set_description(chat_id, description);
+        let resp: ChatUpdateResponse = self.client.raw_rpc(Opcode::ChatUpdate, &req).await?;
+        if let Some(chat) = &resp.chat {
+            self.persist_updated_chat_safe(chat).await?;
+        }
+        Ok(resp)
+    }
+
+    /// Set chat or channel avatar using an uploaded `photo_token` via `CHAT_UPDATE (55)` (`CHATX-01`).
+    pub async fn set_chat_photo(
+        &self,
+        chat_id: i64,
+        photo_token: impl Into<String>,
+    ) -> Result<ChatUpdateResponse, ClientError> {
+        let req = ChatUpdateRequest::set_photo_token(chat_id, photo_token);
+        let resp: ChatUpdateResponse = self.client.raw_rpc(Opcode::ChatUpdate, &req).await?;
+        if let Some(chat) = &resp.chat {
+            self.persist_updated_chat_safe(chat).await?;
+        }
+        Ok(resp)
+    }
+
+    /// Set chat/channel access (`PUBLIC`/`PRIVATE`) and optional link via `CHAT_UPDATE (55)` (`CHATX-01`).
+    pub async fn set_chat_access(
+        &self,
+        chat_id: i64,
+        access: impl Into<String>,
+        link: Option<String>,
+    ) -> Result<ChatUpdateResponse, ClientError> {
+        let req = ChatUpdateRequest::set_access(chat_id, access, link);
+        let resp: ChatUpdateResponse = self.client.raw_rpc(Opcode::ChatUpdate, &req).await?;
+        if let Some(chat) = &resp.chat {
+            self.persist_updated_chat_safe(chat).await?;
+        }
+        Ok(resp)
+    }
+
+    /// Revoke and rotate private invite link via `CHAT_UPDATE (55)` (`CHATX-01`).
+    pub async fn refresh_invite_link(
+        &self,
+        chat_id: i64,
+    ) -> Result<ChatUpdateResponse, ClientError> {
+        let req = ChatUpdateRequest::refresh_invite_link(chat_id);
+        let resp: ChatUpdateResponse = self.client.raw_rpc(Opcode::ChatUpdate, &req).await?;
+        if let Some(chat) = &resp.chat {
+            self.persist_updated_chat_safe(chat).await?;
+        }
+        Ok(resp)
+    }
+
+    /// Assign group administrator via `CHAT_UPDATE (55)` with string permissions and optional alias
+    /// (`CHATX-02`). Never retries via opcode `77` on error.
+    pub async fn assign_admin(
+        &self,
+        chat_id: i64,
+        user_id: i64,
+        permissions: Vec<max_proto::payload::ChatAdminPermission>,
+        alias: Option<String>,
+    ) -> Result<ChatUpdateResponse, ClientError> {
+        let wire_perms = permissions
+            .into_iter()
+            .map(|p| p.as_wire_name().to_owned())
+            .collect();
+        let req = ChatUpdateRequest::assign_admin_55(chat_id, user_id, wire_perms, alias);
+        let resp: ChatUpdateResponse = self.client.raw_rpc(Opcode::ChatUpdate, &req).await?;
+        if let Some(chat) = &resp.chat {
+            self.persist_updated_chat_safe(chat).await?;
+        }
+        Ok(resp)
+    }
+
+    /// Assign channel administrator via `CHAT_MEMBERS_UPDATE (77)` with bitmask permissions and
+    /// `showHistory` (`CHATX-02`). Never retries via opcode `55` on error.
+    pub async fn assign_admin_with_history(
+        &self,
+        chat_id: i64,
+        user_id: i64,
+        permissions: Vec<max_proto::payload::ChatAdminPermission>,
+        show_history: bool,
+    ) -> Result<ChatMembersUpdateResponse, ClientError> {
+        let mask = max_proto::payload::ChatAdminPermission::bitmask(&permissions);
+        let req = max_proto::payload::ChatAdminMembersUpdateRequest {
+            chat_id,
+            operation: "add".to_owned(),
+            members: vec![max_proto::payload::MemberTarget { user_id }],
+            member_type: "ADMIN".to_owned(),
+            show_history: Some(show_history),
+            permissions: (mask != 0).then_some(mask),
+        };
+        let resp: ChatMembersUpdateResponse =
+            self.client.raw_rpc(Opcode::ChatMembersUpdate, &req).await?;
+        if let Some(chat) = &resp.chat {
+            self.persist_updated_chat_safe(chat).await?;
+        }
+        Ok(resp)
+    }
+
+    /// Revoke group administrator via `CHAT_UPDATE (55)` (`CHATX-02`).
+    pub async fn revoke_admin(
+        &self,
+        chat_id: i64,
+        user_id: i64,
+    ) -> Result<ChatUpdateResponse, ClientError> {
+        let req = ChatUpdateRequest::revoke_admin_55(chat_id, user_id);
+        let resp: ChatUpdateResponse = self.client.raw_rpc(Opcode::ChatUpdate, &req).await?;
+        if let Some(chat) = &resp.chat {
+            self.persist_updated_chat_safe(chat).await?;
+        }
+        Ok(resp)
+    }
+
+    /// Transfer channel/chat ownership via `CHAT_UPDATE (55)` (`changeOwnerId`, `CHATX-02`).
+    pub async fn transfer_channel_ownership(
+        &self,
+        chat_id: i64,
+        new_owner_id: i64,
+    ) -> Result<ChatUpdateResponse, ClientError> {
+        let req = ChatUpdateRequest::transfer_ownership(chat_id, new_owner_id);
+        let resp: ChatUpdateResponse = self.client.raw_rpc(Opcode::ChatUpdate, &req).await?;
+        if let Some(chat) = &resp.chat {
+            self.persist_updated_chat_safe(chat).await?;
+        }
+        Ok(resp)
+    }
+
+    /// List pending join requests via `CHAT_MEMBERS (59)` with `type="JOIN_REQUEST"` (`CHATX-03`).
+    pub async fn get_join_requests(
+        &self,
+        chat_id: i64,
+        marker: Option<i64>,
+        count: Option<i32>,
+    ) -> Result<ChatMembersResponse, ClientError> {
+        self.members(
+            chat_id,
+            Some("JOIN_REQUEST".to_owned()),
+            marker,
+            Some(count.unwrap_or(100)),
+            None,
+        )
+        .await
+    }
+
+    /// Approve pending join requests via `CHAT_MEMBERS_UPDATE (77)` (`CHATX-03`).
+    pub async fn confirm_join_requests(
+        &self,
+        chat_id: i64,
+        user_ids: Vec<i64>,
+        show_history: bool,
+    ) -> Result<ChatMembersUpdateResponse, ClientError> {
+        let req = max_proto::payload::JoinRequestsUpdateRequest {
+            chat_id,
+            user_ids,
+            operation: "add".to_owned(),
+            member_type: Some("JOIN_REQUEST".to_owned()),
+            show_history: Some(show_history),
+        };
+        let resp: ChatMembersUpdateResponse =
+            self.client.raw_rpc(Opcode::ChatMembersUpdate, &req).await?;
+        if let Some(chat) = &resp.chat {
+            self.persist_updated_chat_safe(chat).await?;
+        }
+        Ok(resp)
+    }
+
+    /// Decline pending join requests via `CHAT_MEMBERS_UPDATE (77)` (`CHATX-03`).
+    pub async fn decline_join_requests(
+        &self,
+        chat_id: i64,
+        user_ids: Vec<i64>,
+    ) -> Result<ChatMembersUpdateResponse, ClientError> {
+        let req = max_proto::payload::JoinRequestsUpdateRequest {
+            chat_id,
+            user_ids,
+            operation: "remove".to_owned(),
+            member_type: None,
+            show_history: None,
+        };
+        let resp: ChatMembersUpdateResponse =
+            self.client.raw_rpc(Opcode::ChatMembersUpdate, &req).await?;
+        if let Some(chat) = &resp.chat {
+            self.persist_updated_chat_safe(chat).await?;
+        }
+        Ok(resp)
+    }
+
+    /// Toggle channel comments via `CHAT_UPDATE (55)` (`options.COMMENTS`, `CHATX-04`).
+    pub async fn set_channel_comments(
+        &self,
+        chat_id: i64,
+        enabled: bool,
+    ) -> Result<ChatUpdateResponse, ClientError> {
+        self.set_channel_options(chat_id, Some(enabled), None, None)
+            .await
+    }
+
+    /// Update channel options (`COMMENTS`, `SIGN_ADMIN`, `JOIN_REQUEST`) via `CHAT_UPDATE (55)` (`CHATX-04`).
+    pub async fn set_channel_options(
+        &self,
+        chat_id: i64,
+        comments: Option<bool>,
+        signatures: Option<bool>,
+        join_request: Option<bool>,
+    ) -> Result<ChatUpdateResponse, ClientError> {
+        let mut options = std::collections::BTreeMap::new();
+        if let Some(c) = comments {
+            options.insert("COMMENTS".to_owned(), rmpv::Value::Boolean(c));
+        }
+        if let Some(s) = signatures {
+            options.insert("SIGN_ADMIN".to_owned(), rmpv::Value::Boolean(s));
+        }
+        if let Some(j) = join_request {
+            options.insert("JOIN_REQUEST".to_owned(), rmpv::Value::Boolean(j));
+        }
+        if options.is_empty() {
+            return Err(ClientError::InvalidArgument(
+                "at least one channel option must be specified".into(),
+            ));
+        }
+        let req = ChatUpdateRequest {
+            chat_id,
+            options: Some(options),
+            ..Default::default()
+        };
+        let resp: ChatUpdateResponse = self.client.raw_rpc(Opcode::ChatUpdate, &req).await?;
+        if let Some(chat) = &resp.chat {
+            self.persist_updated_chat_safe(chat).await?;
+        }
+        Ok(resp)
+    }
+
+    /// Block a comment author from the channel via `CHAT_MEMBERS_UPDATE (77)` (`CHATX-04`).
+    pub async fn block_comment_author(
+        &self,
+        chat_id: i64,
+        user_id: i64,
+    ) -> Result<ChatMembersUpdateResponse, ClientError> {
+        let req = max_proto::payload::ChatAdminMembersUpdateRequest {
+            chat_id,
+            operation: "add".to_owned(),
+            members: vec![max_proto::payload::MemberTarget { user_id }],
+            member_type: "BLOCKED".to_owned(),
+            show_history: None,
+            permissions: None,
+        };
+        self.client.raw_rpc(Opcode::ChatMembersUpdate, &req).await
+    }
+
+    /// Set mute deadline (`dontDisturbUntil`) for a chat via `CONFIG (22)` (`CHATX-04`).
+    pub async fn set_chat_mute(
+        &self,
+        chat_id: i64,
+        dont_disturb_until: i64,
+    ) -> Result<(), ClientError> {
+        let mut chats = std::collections::BTreeMap::new();
+        chats.insert(
+            chat_id.to_string(),
+            rmpv::Value::Map(vec![(
+                rmpv::Value::from("dontDisturbUntil"),
+                rmpv::Value::from(dont_disturb_until),
+            )]),
+        );
+        let req = max_proto::payload::ConfigUpdateRequest {
+            settings: Some(max_proto::payload::AccountSettingsPatch {
+                chats: Some(chats),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        self.client.raw_rpc_unit(Opcode::Config, &req).await
+    }
+
+    /// Update partial user settings via `CONFIG (22)` (`CHATX-04`).
+    pub async fn update_user_settings(
+        &self,
+        user_settings: std::collections::BTreeMap<String, rmpv::Value>,
+    ) -> Result<(), ClientError> {
+        let req = max_proto::payload::ConfigUpdateRequest {
+            settings: Some(max_proto::payload::AccountSettingsPatch {
+                user: Some(user_settings),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        self.client.raw_rpc_unit(Opcode::Config, &req).await
+    }
+
+    /// Fetch complaint reason catalog via `COMPLAIN_REASONS_GET (162)` (`CHATX-05`).
+    pub async fn get_complaint_reasons(
+        &self,
+        complain_sync: i64,
+    ) -> Result<max_proto::payload::ComplaintReasonsResponse, ClientError> {
+        let req = max_proto::payload::ComplaintReasonsRequest { complain_sync };
+        self.client.raw_rpc(Opcode::ComplainReasonsGet, &req).await
+    }
+
+    /// Submit a complaint via `COMPLAIN (161)` (`hr3.java:293-310`, `CHATX-05`).
+    pub async fn send_complaint(
+        &self,
+        req: max_proto::payload::ComplaintRequest,
+    ) -> Result<(), ClientError> {
+        if req.ids.is_empty() {
+            return Err(ClientError::InvalidArgument(
+                "complaint ids must not be empty".into(),
+            ));
+        }
+        self.client.raw_rpc_unit(Opcode::Complain, &req).await
+    }
+
+    /// Submit a chat complaint via `CHAT_COMPLAIN (117)` (`CHATX-05`).
+    pub async fn chat_complain(
+        &self,
+        chat_id: i64,
+        complaint: Option<String>,
+    ) -> Result<(), ClientError> {
+        let req = max_proto::payload::ChatComplainRequest { chat_id, complaint };
+        self.client.raw_rpc_unit(Opcode::ChatComplain, &req).await
+    }
+
+    /// Load history for a specific channel post comment thread via `CHAT_HISTORY (49)` with
+    /// `postId` (`CHATX-07`). Never modifies the main chat's unread count or preview.
+    pub async fn get_comment_thread_history(
+        &self,
+        chat_id: i64,
+        post_id: i64,
+        from: i64,
+        backward: i32,
+    ) -> Result<max_proto::payload::ChatHistoryResponse, ClientError> {
+        let req = max_proto::payload::CommentThreadHistoryRequest {
+            chat_id,
+            post_id,
+            from,
+            forward: 0,
+            backward,
+            get_chat: false,
+            get_messages: true,
+            item_type: "REGULAR".to_owned(),
+        };
+        self.client.raw_rpc(Opcode::ChatHistory, &req).await
+    }
+
+    /// Reply inside a specific channel post comment thread via `MSG_SEND (64)` with `postId`
+    /// (`CHATX-07`). Leaves main chat unread count and preview untouched.
+    pub async fn reply_comment(
+        &self,
+        chat_id: i64,
+        post_id: i64,
+        text: impl Into<String>,
+    ) -> Result<max_proto::payload::MsgSendResponse, ClientError> {
+        let cid = max_core::Clock::now_millis(&max_core::SystemClock);
+        let mut req =
+            max_proto::payload::MsgSendRequest::text(chat_id, None, cid, text.into(), None);
+        req.post_id = Some(post_id);
+        self.client.raw_rpc(Opcode::MsgSend, &req).await
+    }
 }
 
 /// Aggregated result of paginated `CHAT_SEARCH_COMMON_PARTICIPANTS (198)` traversal.

@@ -549,6 +549,11 @@ impl<'a> MessagesApi<'a> {
         Ok(resp)
     }
 
+    /// Delete specific messages via `MSG_DELETE (66)`.
+    ///
+    /// **Cascade-delete warning (`SEC-04`):** issuing `MSG_DELETE (66)` with `for_me = false`
+    /// on a chat where `MSG_DELETE_RANGE (92)` was recently executed can trigger a server-side
+    /// cascading delete. Use [`Self::delete_checked`] to enforce a fail-closed guard.
     pub async fn delete(
         &self,
         chat_id: i64,
@@ -579,6 +584,39 @@ impl<'a> MessagesApi<'a> {
                 .map_err(|err| map_storage_error(&self.client.shared, "delete_messages", err))?;
         }
         Ok(resp)
+    }
+
+    /// Check whether issuing `MSG_DELETE (66)` with `for_me = false` on `chat_id` is risky
+    /// because `MSG_DELETE_RANGE (92)` was previously executed on that chat (`SEC-04`).
+    pub fn is_cascade_delete_risky(&self, chat_id: i64, for_me: bool) -> bool {
+        if for_me {
+            return false;
+        }
+        self.client
+            .shared
+            .range_deleted_chats
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&chat_id)
+    }
+
+    /// Safe variant of [`Self::delete`] that refuses `for_me = false` after
+    /// `MSG_DELETE_RANGE (92)` on the same chat unless `allow_after_delete_range` is `true`
+    /// (`SEC-04`).
+    pub async fn delete_checked(
+        &self,
+        chat_id: i64,
+        message_ids: Vec<i64>,
+        for_me: bool,
+        allow_after_delete_range: bool,
+    ) -> Result<MsgDeleteResponse, ClientError> {
+        if !allow_after_delete_range && self.is_cascade_delete_risky(chat_id, for_me) {
+            return Err(ClientError::InvalidArgument(
+                "blocked MSG_DELETE (66) with forMe=false after MSG_DELETE_RANGE (92) on the same chat (cascade-delete guard)"
+                    .into(),
+            ));
+        }
+        self.delete(chat_id, message_ids, for_me).await
     }
 
     pub async fn mark_read(
@@ -860,6 +898,12 @@ impl<'a> MessagesApi<'a> {
         };
         let resp: MsgDeleteRangeResponse =
             self.client.raw_rpc(Opcode::MsgDeleteRange, &req).await?;
+        self.client
+            .shared
+            .range_deleted_chats
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(chat_id);
         let now_ms = SystemClock.now_millis();
         let notif = max_proto::payload::NotifMsgDeleteRange {
             start_time,

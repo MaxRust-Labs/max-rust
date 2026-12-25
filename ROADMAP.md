@@ -4,7 +4,7 @@
 
 Standalone Rust SDK for MAX Mobile. MaxGram and MaxCLI use it directly. Official MAX, SDK and application versions change independently.
 
-**[v0.33.0](CHANGELOG.md)** · [0.2.0](docs/sdk-0.2.md) · [MaxGram](https://github.com/MaxRust-Labs/max-android/blob/main/ROADMAP.md)
+**[v0.37.0](CHANGELOG.md)** · [0.2.0](docs/sdk-0.2.md) · [MaxGram](https://github.com/MaxRust-Labs/max-android/blob/main/ROADMAP.md)
 
 A shared topic links related checks. The SDK milestone does not set a minimum dependency version. Test the pinned tag first. MaxGram releases independently. Keep the SDK tag and Cargo.lock unchanged for UI, navigation and local state changes. If Rust already supports the operation, extend the bridge in max-android and rebuild Kotlin bindings and .so from one revision. A new MaxRust tag is needed only for a confirmed SDK gap or defect with no suitable existing tag.
 
@@ -45,6 +45,9 @@ Steps below are planned increments leading to each minor. Tags identify releases
 | 0.31.1–0.31.5 | [0.32.0 · 2FA and account security](docs/roadmap/0.32.0.md) | — |
 | 0.32.1–0.32.5 | [0.33.0 · Proxy bypass and WebSocket transport](docs/roadmap/0.33.0.md) | — |
 | 0.33.1–0.33.5 | [0.34.0 · Reference audit (rumax & Max+)](docs/roadmap/0.34.0.md) | — |
+| 0.35.0 | [0.35.0 · Protocol & security hardening](docs/roadmap/0.35.0.md) | — |
+| 0.36.0 | [0.36.0 · Groups, channels, admins and moderation](docs/roadmap/0.36.0.md) | — |
+| 0.37.0 | [0.37.0 · Extended auth and profile flows](docs/roadmap/0.37.0.md) | — |
 | 0.34.1–0.34.6 | [1.0.0 · Stable public API](docs/roadmap/1.0.0.md) | [1.0.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/1.0.0.md) |
 
 ## Change policy

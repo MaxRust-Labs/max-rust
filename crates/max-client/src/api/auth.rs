@@ -353,4 +353,156 @@ impl<'a> AuthApi<'a> {
         self.set_two_fa(AuthSetTwoFaRequest::remove(&track)).await?;
         self.two_fa_details(Some(track)).await
     }
+
+    // --- 0.37.0 · Callout, Avatar Registration, Preset Avatars & Profile Delete ---
+
+    /// Poll flash-call/callout status via `AUTH_CHECK_CALL (294)` (`AUTHX-02`).
+    pub async fn check_call_status(
+        &self,
+        track_id: &max_proto::payload::CallTrackId,
+    ) -> Result<max_proto::payload::AuthTrackResponse, ClientError> {
+        let req = max_proto::payload::AuthTrackRequest {
+            track_id: track_id.0.clone(),
+        };
+        self.client.raw_rpc(Opcode::AuthCheckCall, &req).await
+    }
+
+    /// Complete verification for a callout track via `AUTH_BY_TRACK (291)` (`AUTHX-02`).
+    pub async fn auth_by_call_track(
+        &self,
+        track_id: &max_proto::payload::CallTrackId,
+    ) -> Result<max_proto::payload::AuthTrackResponse, ClientError> {
+        let origin_epoch = self.client.session_epoch();
+        let req = max_proto::payload::AuthTrackRequest {
+            track_id: track_id.0.clone(),
+        };
+        let resp: max_proto::payload::AuthTrackResponse =
+            self.client.raw_rpc(Opcode::AuthByTrack, &req).await?;
+        if self.client.session_epoch() != origin_epoch {
+            return Err(ClientError::Disconnected);
+        }
+        Ok(resp)
+    }
+
+    /// Register a new account with an optional preset avatar via `AUTH_CONFIRM (23)` (`AUTHX-03`).
+    pub async fn register_with_avatar(
+        &self,
+        first_name: impl Into<String>,
+        last_name: Option<String>,
+        register_token: impl Into<String>,
+        photo_id: Option<i64>,
+        avatar_type: Option<String>,
+    ) -> Result<AuthConfirmResponse, ClientError> {
+        let req = max_proto::payload::AuthRegisterWithAvatarRequest {
+            first_name: first_name.into(),
+            last_name,
+            token_type: "REGISTER".to_owned(),
+            token: Some(register_token.into()),
+            photo_id,
+            avatar_type: photo_id
+                .map(|_| avatar_type.unwrap_or_else(|| "PRESET_AVATAR".to_owned())),
+        };
+        self.client.raw_rpc(Opcode::AuthConfirm, &req).await
+    }
+
+    /// Set the current profile avatar photo via `PROFILE (16)` (`AUTHX-03`).
+    pub async fn set_profile_photo(
+        &self,
+        photo_token: impl Into<String>,
+    ) -> Result<max_proto::payload::ProfileUpdateResponse, ClientError> {
+        let req = max_proto::payload::SetProfilePhotoRequest {
+            photo_token: photo_token.into(),
+            avatar_type: "USER_AVATAR".to_owned(),
+        };
+        self.client.raw_rpc(Opcode::Profile, &req).await
+    }
+
+    /// Fetch available preset avatars via `PRESET_AVATARS (25)` (`AUTHX-03`).
+    pub async fn preset_avatars(
+        &self,
+    ) -> Result<max_proto::payload::PresetAvatarsResponse, ClientError> {
+        self.client
+            .raw_rpc(
+                Opcode::PresetAvatars,
+                &max_proto::payload::EmptyRequest::default(),
+            )
+            .await
+    }
+
+    /// Explicitly request account deletion during login challenge via
+    /// `AUTH_LOGIN_PROFILE_DELETE (116)` (`lkc.java:246`, `AUTHX-05`).
+    ///
+    /// NOTE: `PHONE_BIND_REQUEST (98)`, `PHONE_BIND_CONFIRM (99)`,
+    /// `AUTH_LOGIN_RESTORE_PASSWORD (101)`, `PROFILE_DELETE (199)`, and
+    /// `PROFILE_DELETE_TIME (200)` remain unmodeled pending verified wire captures.
+    pub async fn login_profile_delete(
+        &self,
+        track_id: impl Into<String>,
+        confirm_delete: bool,
+    ) -> Result<max_proto::payload::AuthLoginProfileDeleteResponse, ClientError> {
+        if !confirm_delete {
+            return Err(ClientError::InvalidArgument(
+                "explicit confirm_delete=true is required for profile deletion".into(),
+            ));
+        }
+        let req = max_proto::payload::AuthLoginProfileDeleteRequest {
+            track_id: track_id.into(),
+            delete: true,
+        };
+        self.client
+            .raw_rpc(Opcode::AuthLoginProfileDelete, &req)
+            .await
+    }
+}
+
+/// Pure auth input provider traits decoupled from terminal/UI/transport layers (`AUTHX-04`).
+pub trait SmsCodeProvider: Send + Sync {
+    fn provide_sms_code(&self, phone_masked: &str) -> Option<String>;
+}
+
+pub trait PasswordProvider: Send + Sync {
+    fn provide_password(&self, hint: Option<&str>) -> Option<String>;
+}
+
+pub trait EmailCodeProvider: Send + Sync {
+    fn provide_email_code(&self, email_masked: &str) -> Option<String>;
+}
+
+pub trait QrHandler: Send + Sync {
+    fn on_qr_link(&self, qr_link: &str);
+}
+
+/// Bounded relogin policy preventing infinite retry loops on revoked tokens (`AUTHX-04`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReloginPolicy {
+    pub max_attempts: usize,
+    pub attempts_used: usize,
+}
+
+impl Default for ReloginPolicy {
+    fn default() -> Self {
+        Self::new(1)
+    }
+}
+
+impl ReloginPolicy {
+    pub const fn new(max_attempts: usize) -> Self {
+        Self {
+            max_attempts,
+            attempts_used: 0,
+        }
+    }
+
+    /// Consume one relogin attempt if budget remains; returns `false` when exhausted.
+    pub fn try_consume(&mut self) -> bool {
+        if self.attempts_used >= self.max_attempts {
+            return false;
+        }
+        self.attempts_used += 1;
+        true
+    }
+
+    pub fn reset(&mut self) {
+        self.attempts_used = 0;
+    }
 }
