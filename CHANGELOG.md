@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.42.0
+
+- **MEDX-01–MEDX-05c (`max-client::media_pipeline`):** Added pure-Rust OGG/Opus mono 48 kHz voice validator with CRC32 verification (explicitly rejecting WebM/WAV/MP3), pure-Rust MP4 `edts` -> `free` box sanitizer (no FFmpeg required), sequential/opt-in parallel `RangeUploadPlan` with `MonotonicProgressThrottle`, account-isolated `AttachReadyTracker` (`NOTIF_ATTACH 136`, supporting early pushes), RAII `MediaFileHandle` and `adaptive_transfer_timeout`, strict HTTP-200 JSON parser (`parse_upload_response_json` rejecting `error_msg`/`error_code`), reversible `repair_latin1_mojibake`, `sanitize_header_param` / `sanitize_disk_filename`, `UploadsCleanupScheduler`, and `FdOpeningPolicy` (`Eager`/`Lazy`). SQLite schema stays at v7.
+
 ## 0.41.0
 
 - **MAX `26.46.0` / `26.46.1` support (`max-integrity`, `max-proto`):** Added built-in `IntegrityBaseline` entries for MAX Android `26.46.0` (build `6964`) and `26.46.1` (build `6968`) across all 4 ABIs, bumped `LATEST_MAX_VERSION`, `MAX_APP_VERSION = "26.46.1"`, `MAX_BUILD_NUMBER = 6968`, and updated `LEGACY_MOBILE_VERSIONS`.

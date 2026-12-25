@@ -5,6 +5,7 @@ pub mod config;
 #[cfg(feature = "e2ee")]
 pub mod e2ee;
 pub mod error;
+pub mod media_pipeline;
 pub mod runtime;
 pub mod store;
 pub mod transport;
@@ -51,6 +52,13 @@ pub use call_runtime::{
 };
 pub use config::{ClientConfig, MaxClientBuilder, ResourceProfile};
 pub use error::ClientError;
+pub use media_pipeline::{
+    adaptive_transfer_timeout, ogg_crc32, parse_upload_response_json, patch_ogg_page_crc,
+    repair_latin1_mojibake, sanitize_disk_filename, sanitize_header_param,
+    sanitize_mp4_edts_to_free, validate_ogg_opus_voice, AttachReadyTracker, CleanupReport,
+    FdOpeningPolicy, MediaFileHandle, MonotonicProgressThrottle, ParsedUploadToken, RangeChunk,
+    RangeUploadPlan, UploadsCleanupScheduler, ValidatedOpusVoice,
+};
 pub use store::{MemoryStore, SessionRecord, SessionStore, StoreError};
 pub use transport::{BoxedTransport, NativeTlsConnector, TransportConnector};
 pub use update::{ConnectionState, Update};
