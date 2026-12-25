@@ -281,115 +281,6 @@ pub fn decode_lottie_bytes(bytes: &[u8]) -> Result<LottieAsset, ClientError> {
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use flate2::write::GzEncoder;
-    use flate2::Compression;
-    use std::io::Write;
-
-    #[test]
-    fn decodes_plain_and_gzipped_tgs_rlottie_assets() {
-        let lottie_json = r#"{"v":"5.7.4","fr":60,"ip":0,"op":60,"w":512,"h":512,"layers":[]}"#;
-
-        let plain = decode_lottie_bytes(lottie_json.as_bytes()).unwrap();
-        assert_eq!(plain.version.as_deref(), Some("5.7.4"));
-        assert_eq!(plain.frame_rate, Some(60.0));
-        assert_eq!(plain.width, Some(512));
-        assert_eq!(plain.height, Some(512));
-
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-        encoder.write_all(lottie_json.as_bytes()).unwrap();
-        let tgs_bytes = encoder.finish().unwrap();
-
-        let tgs = decode_lottie_bytes(&tgs_bytes).unwrap();
-        assert_eq!(tgs.version.as_deref(), Some("5.7.4"));
-        assert_eq!(tgs.width, Some(512));
-        assert_eq!(tgs.height, Some(512));
-    }
-
-    #[test]
-    fn v04_rejects_corrupt_empty_non_object_and_oversized_lottie_assets() {
-        let valid_json = r#"{"v":"5.7.4","fr":60,"w":512,"h":512,"layers":[]}"#;
-
-        // Corrupt / missing / non-object payloads fail cleanly without panicking.
-        assert!(decode_lottie_bytes(&[]).is_err());
-        assert!(decode_lottie_bytes(&[0x1F, 0x8B, 0x08, 0x00, 0xFF, 0xFF]).is_err());
-        assert!(decode_lottie_bytes(&[0xFF, 0xFE, 0xFD]).is_err());
-        assert!(decode_lottie_bytes(b"{broken json").is_err());
-        assert!(decode_lottie_bytes(b"[1,2,3]").is_err());
-
-        // Gzip bomb (> 4 MiB uncompressed) is stopped early with an explicit error.
-        let oversized = vec![b' '; (MAX_LOTTIE_UNCOMPRESSED_BYTES as usize) + 1024];
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-        encoder.write_all(&oversized).unwrap();
-        let bomb = encoder.finish().unwrap();
-        assert!(decode_lottie_bytes(&bomb).is_err());
-
-        // Healthy sticker in the same batch remains readable.
-        let items = [b"" as &[u8], b"{bad", valid_json.as_bytes()];
-        let decoded: Vec<_> = items
-            .iter()
-            .filter_map(|b| decode_lottie_bytes(b).ok())
-            .collect();
-        assert_eq!(decoded.len(), 1);
-        assert_eq!(decoded[0].version.as_deref(), Some("5.7.4"));
-    }
-
-    #[test]
-    fn asset_01_05_catalog_accounts_deltas_fallback_and_refresh_race() {
-        let mut catalog = AssetCatalog::new();
-        let e1 = catalog.begin_refresh();
-        catalog.upsert_set(
-            e1,
-            AssetCatalogSet {
-                id: 10,
-                version: 1,
-                origin: AssetOrigin::AndroidConfirmed,
-                items: vec![AssetCatalogItem {
-                    id: 1001,
-                    set_id: 10,
-                    asset_type: "sticker".into(),
-                    fallback_text: ":wave:".into(),
-                    origin: AssetOrigin::AndroidConfirmed,
-                }],
-                removed: false,
-            },
-        );
-        catalog.record_recent(1, 1001, 10);
-        catalog.set_favorite(1, 1001, true);
-        assert!(!catalog.is_favorite(2, 1001));
-        assert!(catalog.recents(2).is_empty());
-
-        // Resolve known and unknown resources safely.
-        assert_eq!(catalog.resolve_text(1001, "fallback"), ":wave:");
-        assert_eq!(catalog.resolve_text(9999, "[emoji]"), "[emoji]");
-
-        // Delta invalidates only changed set.
-        catalog.invalidate_sets([10]);
-        assert_eq!(catalog.missing_or_stale_sets(), vec![10]);
-
-        // Clear cache invalidates older in-flight refresh epoch.
-        let stale_epoch = catalog.begin_refresh();
-        catalog.clear_cache();
-        assert!(!catalog.upsert_set(
-            stale_epoch,
-            AssetCatalogSet {
-                id: 20,
-                version: 1,
-                origin: AssetOrigin::Candidate,
-                items: Vec::new(),
-                removed: false,
-            },
-        ));
-        assert!(catalog.set(20).is_none());
-
-        // Removed set stays inaccessible without breaking fallback text.
-        catalog.mark_set_removed(10);
-        assert_eq!(catalog.resolve_text(1001, "safe text"), "safe text");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 0.64.0 · Typed sticker/animoji catalog, account state & deltas (ASSET-01..05)
 // ---------------------------------------------------------------------------
@@ -554,5 +445,114 @@ impl AssetCatalog {
         self.favorites_by_account
             .get(&account_id)
             .is_some_and(|s| s.contains(&asset_id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    #[test]
+    fn decodes_plain_and_gzipped_tgs_rlottie_assets() {
+        let lottie_json = r#"{"v":"5.7.4","fr":60,"ip":0,"op":60,"w":512,"h":512,"layers":[]}"#;
+
+        let plain = decode_lottie_bytes(lottie_json.as_bytes()).unwrap();
+        assert_eq!(plain.version.as_deref(), Some("5.7.4"));
+        assert_eq!(plain.frame_rate, Some(60.0));
+        assert_eq!(plain.width, Some(512));
+        assert_eq!(plain.height, Some(512));
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(lottie_json.as_bytes()).unwrap();
+        let tgs_bytes = encoder.finish().unwrap();
+
+        let tgs = decode_lottie_bytes(&tgs_bytes).unwrap();
+        assert_eq!(tgs.version.as_deref(), Some("5.7.4"));
+        assert_eq!(tgs.width, Some(512));
+        assert_eq!(tgs.height, Some(512));
+    }
+
+    #[test]
+    fn v04_rejects_corrupt_empty_non_object_and_oversized_lottie_assets() {
+        let valid_json = r#"{"v":"5.7.4","fr":60,"w":512,"h":512,"layers":[]}"#;
+
+        // Corrupt / missing / non-object payloads fail cleanly without panicking.
+        assert!(decode_lottie_bytes(&[]).is_err());
+        assert!(decode_lottie_bytes(&[0x1F, 0x8B, 0x08, 0x00, 0xFF, 0xFF]).is_err());
+        assert!(decode_lottie_bytes(&[0xFF, 0xFE, 0xFD]).is_err());
+        assert!(decode_lottie_bytes(b"{broken json").is_err());
+        assert!(decode_lottie_bytes(b"[1,2,3]").is_err());
+
+        // Gzip bomb (> 4 MiB uncompressed) is stopped early with an explicit error.
+        let oversized = vec![b' '; (MAX_LOTTIE_UNCOMPRESSED_BYTES as usize) + 1024];
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&oversized).unwrap();
+        let bomb = encoder.finish().unwrap();
+        assert!(decode_lottie_bytes(&bomb).is_err());
+
+        // Healthy sticker in the same batch remains readable.
+        let items = [b"" as &[u8], b"{bad", valid_json.as_bytes()];
+        let decoded: Vec<_> = items
+            .iter()
+            .filter_map(|b| decode_lottie_bytes(b).ok())
+            .collect();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].version.as_deref(), Some("5.7.4"));
+    }
+
+    #[test]
+    fn asset_01_05_catalog_accounts_deltas_fallback_and_refresh_race() {
+        let mut catalog = AssetCatalog::new();
+        let e1 = catalog.begin_refresh();
+        catalog.upsert_set(
+            e1,
+            AssetCatalogSet {
+                id: 10,
+                version: 1,
+                origin: AssetOrigin::AndroidConfirmed,
+                items: vec![AssetCatalogItem {
+                    id: 1001,
+                    set_id: 10,
+                    asset_type: "sticker".into(),
+                    fallback_text: ":wave:".into(),
+                    origin: AssetOrigin::AndroidConfirmed,
+                }],
+                removed: false,
+            },
+        );
+        catalog.record_recent(1, 1001, 10);
+        catalog.set_favorite(1, 1001, true);
+        assert!(!catalog.is_favorite(2, 1001));
+        assert!(catalog.recents(2).is_empty());
+
+        // Resolve known and unknown resources safely.
+        assert_eq!(catalog.resolve_text(1001, "fallback"), ":wave:");
+        assert_eq!(catalog.resolve_text(9999, "[emoji]"), "[emoji]");
+
+        // Delta invalidates only changed set.
+        catalog.invalidate_sets([10]);
+        assert_eq!(catalog.missing_or_stale_sets(), vec![10]);
+
+        // Clear cache invalidates older in-flight refresh epoch.
+        let stale_epoch = catalog.begin_refresh();
+        catalog.clear_cache();
+        assert!(!catalog.upsert_set(
+            stale_epoch,
+            AssetCatalogSet {
+                id: 20,
+                version: 1,
+                origin: AssetOrigin::Candidate,
+                items: Vec::new(),
+                removed: false,
+            },
+        ));
+        assert!(catalog.set(20).is_none());
+
+        // Removed set stays inaccessible without breaking fallback text.
+        catalog.mark_set_removed(10);
+        assert_eq!(catalog.resolve_text(1001, "safe text"), "safe text");
     }
 }
