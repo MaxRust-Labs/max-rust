@@ -2154,6 +2154,7 @@ impl SqliteStore {
             .fetch_all(&self.pool)
             .await
             .map_err(map_sqlx_err)?;
+        let mut chat_ids = Vec::with_capacity(chat_rows.len());
         for row in chat_rows {
             let raw: String = row.try_get("payload_json").map_err(map_sqlx_err)?;
             let chat: Chat =
@@ -2161,11 +2162,46 @@ impl SqliteStore {
             let chat_id = chat.id;
             cache.upsert_chat(chat);
             if per_chat_messages > 0 {
-                let msgs = self
-                    .list_messages_paginated(chat_id, None, per_chat_messages)
-                    .await?;
-                if !msgs.is_empty() {
-                    cache.messages.insert(chat_id, msgs);
+                chat_ids.push(chat_id);
+            }
+        }
+        if per_chat_messages > 0 && !chat_ids.is_empty() {
+            const HYDRATE_CHAT_CHUNK: usize = 64;
+            for chunk in chat_ids.chunks(HYDRATE_CHAT_CHUNK) {
+                let mut qb = sqlx::QueryBuilder::new(
+                    "SELECT chat_id, status, payload_json, deleted_remotely_at, edit_count, decrypted_text
+                     FROM (
+                         SELECT chat_id, status, payload_json, deleted_remotely_at, edit_count, decrypted_text,
+                                time, seq, message_id, COALESCE(cid, 0) AS cid_ord,
+                                ROW_NUMBER() OVER (
+                                    PARTITION BY chat_id
+                                    ORDER BY time DESC, seq DESC, message_id DESC, COALESCE(cid, 0) DESC
+                                ) AS rn
+                         FROM messages
+                         WHERE chat_id IN (",
+                );
+                let mut separated = qb.separated(", ");
+                for &cid in chunk {
+                    separated.push_bind(cid);
+                }
+                separated.push_unseparated(
+                    ")
+                     )
+                     WHERE rn <= ",
+                );
+                qb.push_bind(per_chat_messages);
+                qb.push(
+                    " ORDER BY chat_id ASC, time ASC, seq ASC, message_id ASC, cid_ord ASC",
+                );
+                let rows = qb
+                    .build()
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(map_sqlx_err)?;
+                for row in rows {
+                    let cid: i64 = row.try_get("chat_id").map_err(map_sqlx_err)?;
+                    let cm = decode_message_row(&row)?;
+                    cache.messages.entry(cid).or_default().push(cm);
                 }
             }
         }
@@ -3398,6 +3434,71 @@ mod tests {
                 .unwrap();
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].message_id, 20);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rel540_hydrate_cache_batched_matches_per_chat_pagination() {
+        let dir = std::env::temp_dir().join(format!(
+            "max_rust_rel540_{}_{}",
+            std::process::id(),
+            SystemClock.now_millis()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("hydrate.db");
+        let store = SqliteStore::open(&db_path).await.unwrap();
+
+        // 70 chats spans >1 chunk (64 + 6) with empty, partial, and >100 capped chats + equal timestamps.
+        for chat_id in 1..=70i64 {
+            store
+                .upsert_chat(&Chat {
+                    id: chat_id,
+                    title: Some(format!("chat-{chat_id}")),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let count = match chat_id % 3 {
+                0 => 0i64,
+                1 => 20i64,
+                _ => 120i64,
+            };
+            let msgs: Vec<CachedMessage> = (1..=count)
+                .map(|i| {
+                    CachedMessage::sent(Message {
+                        id: chat_id * 10_000 + i,
+                        cid: Some(i),
+                        time: 1000 + (i / 4) * 10, // intentional equal timestamps
+                        sender: 1,
+                        text: format!("c{chat_id}-m{i}"),
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            store
+                .upsert_messages_batch(chat_id, &msgs, SqliteStore::DEFAULT_WRITE_BATCH_SIZE)
+                .await
+                .unwrap();
+        }
+
+        let mut cache = ClientCache::new();
+        store.hydrate_cache(&mut cache, 100).await.unwrap();
+
+        for chat_id in 1..=70i64 {
+            let expected = store
+                .list_messages_paginated(chat_id, None, 100)
+                .await
+                .unwrap();
+            let got = cache.messages.get(&chat_id).cloned().unwrap_or_default();
+            assert_eq!(got.len(), expected.len(), "chat_id={chat_id}");
+            for (g, e) in got.iter().zip(expected.iter()) {
+                assert_eq!(g.msg.id, e.msg.id);
+                assert_eq!(g.msg.time, e.msg.time);
+                assert_eq!(g.msg.cid, e.msg.cid);
+                assert_eq!(g.msg.text, e.msg.text);
+            }
         }
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.54.0
+
+- **STARTPERF-01–STARTPERF-05 (`max-client::store::sqlite`):** Eliminated the N+1 per-chat query loop inside `SqliteStore::hydrate_cache` by batching chat message reads into chunked (`64` chats/query) `ROW_NUMBER() OVER (PARTITION BY chat_id ORDER BY time DESC, seq DESC, message_id DESC, COALESCE(cid, 0) DESC)` window queries returning messages in exact chronological order, preserving the `per_chat_messages` cap, equal-timestamp tie-breaking, tombstones, folders, markers, and single-connection safety. SQLite schema stays at v7.
+
 ## 0.53.0
 
 - **WRITEPERF-01–WRITEPERF-05 (`max-client::store::sqlite`):** Extracted `upsert_message_in_tx` and added `pub(crate) SqliteStore::upsert_messages_batch` committing bounded chunks (`16`–`128`, default `64`) per transaction without changing SQLite schema v7 or durability settings. Wired into `MessagesApi::history`, `DbWriteOp::LoggedIn`, and `persist_cache`, collapsing per-message transaction overhead while preserving tombstones, `cid` reconciliation, edit history, anti-delete rules, FTS5 sync, and idempotent retries.
