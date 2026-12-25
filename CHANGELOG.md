@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.32.0
+
+- **2FA-01–2FA-06 (`104`, `107`–`113`, `115`):** Added `AuthValidatePasswordRequest` (`107`), `AuthValidateHintRequest` (`108`), `AuthVerifyEmailRequest`/`Response` (`109`, response verified in `decompiled/26.45.0` `m4d.java:673-827`), `AuthCheckEmailRequest`/`Response` (`110`, response verified in `dif.java:1011-1132`), `AuthCheckPasswordRequest`/`Response` (`113`, response verified in `uqj.java:1139-1234`), and `AuthSetTwoFaRequest::with_email_verified()` (`expectedCapabilities` + `4`) in `max-proto`. Request shapes follow `references/rumax/src/api/two_factor.rs`. All secret fields (`track_id`, `password`, `email`, `verify_code`) are redacted in `Debug`.
+- Added `AuthApi::{validate_two_fa_password, validate_two_fa_hint, verify_two_fa_email, check_two_fa_email, check_two_fa_password, fetch_two_fa_status, setup_two_fa, change_two_fa, disable_two_fa}`. `check_two_fa_password (113)` is strictly separated from login `verify_password (115)`. `113` failures block `AUTH_SET_2FA (111)`, `111` is never blindly retried on timeout/disconnect, and `104` is re-read after success.
+- Added `rel_320` offline tests covering setup/change/disable capability combinations (`[0, 3, 4]`, `[1, 3]`, `[5]`), wrong current password blocking `111`, expired track errors without corrupting the session, no blind retry on `111` timeout, and canary checks across `Debug`/`Display`/`tracing`.
+- **Compatibility & rollback:** SQLite schema stays at v7. Roll back by restoring `release/0.31.0` (`97b786a`) and lockfile.
+
 ## 0.31.0
 
 - **APP-01–APP-06 (`160`, `106`, `105`):** Added `WebAppInitDataRequest`, `WebAppInitDataResponse` (`fk6.java:1079-1216`, `fjn.java:4-35`), `PhoneWebappShareRequest`, `PhoneWebappShareResponse` (`m4d.java:889-1042`, `otn.java:4-37`), `ExternalCallbackRequest`, and `is_valid_https_webapp_url` in `max-proto`. Outgoing request keys for `160`, `106`, and `105` match `references/rumax/src/api/bots.rs`; all sensitive fields (`start_param`, `url`, `query_id`, `phone`, `hash`) are redacted in `Debug`.

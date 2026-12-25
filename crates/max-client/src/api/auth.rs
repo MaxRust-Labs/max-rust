@@ -1,8 +1,11 @@
 use max_core::{AuthCheckpoint, Clock, SystemClock};
 use max_proto::payload::{
-    AuthConfirmResponse, AuthCreateTrackRequest, AuthCreateTrackResponse,
-    AuthLoginCheckPasswordResponse, AuthRequestResponse, AuthSetTwoFaRequest,
-    AuthTwoFaDetailsRequest, AuthTwoFaDetailsResponse, LoginResponse, PasswordChallenge,
+    AuthCheckEmailRequest, AuthCheckEmailResponse, AuthCheckPasswordRequest,
+    AuthCheckPasswordResponse, AuthConfirmResponse, AuthCreateTrackRequest,
+    AuthCreateTrackResponse, AuthLoginCheckPasswordResponse, AuthRequestResponse,
+    AuthSetTwoFaRequest, AuthTwoFaDetailsRequest, AuthTwoFaDetailsResponse,
+    AuthValidateHintRequest, AuthValidatePasswordRequest, AuthVerifyEmailRequest,
+    AuthVerifyEmailResponse, LoginResponse, PasswordChallenge,
 };
 use max_proto::Opcode;
 use tokio::sync::oneshot;
@@ -195,7 +198,159 @@ impl<'a> AuthApi<'a> {
     }
 
     /// Set, update, or remove 2FA password (`AUTH_SET_2FA (111)`).
+    ///
+    /// Never blindly retries on timeout/disconnect because `111` mutates security state (`2FA-06`).
     pub async fn set_two_fa(&self, req: AuthSetTwoFaRequest) -> Result<(), ClientError> {
         self.client.raw_rpc_unit(Opcode::AuthSetTwoFa, &req).await
+    }
+
+    /// Validate a candidate 2FA password on an active track (`AUTH_VALIDATE_PASSWORD (107)`).
+    pub async fn validate_two_fa_password(
+        &self,
+        track_id: impl Into<String>,
+        password: impl Into<String>,
+    ) -> Result<(), ClientError> {
+        let req = AuthValidatePasswordRequest {
+            track_id: track_id.into(),
+            password: password.into(),
+        };
+        self.client
+            .raw_rpc_unit(Opcode::AuthValidatePassword, &req)
+            .await
+    }
+
+    /// Validate a candidate 2FA password hint on an active track (`AUTH_VALIDATE_HINT (108)`).
+    pub async fn validate_two_fa_hint(
+        &self,
+        track_id: impl Into<String>,
+        hint: impl Into<String>,
+    ) -> Result<(), ClientError> {
+        let req = AuthValidateHintRequest {
+            track_id: track_id.into(),
+            hint: hint.into(),
+        };
+        self.client
+            .raw_rpc_unit(Opcode::AuthValidateHint, &req)
+            .await
+    }
+
+    /// Request a recovery email verification code (`AUTH_VERIFY_EMAIL (109)`).
+    pub async fn verify_two_fa_email(
+        &self,
+        track_id: impl Into<String>,
+        email: impl Into<String>,
+    ) -> Result<AuthVerifyEmailResponse, ClientError> {
+        let req = AuthVerifyEmailRequest {
+            track_id: track_id.into(),
+            email: email.into(),
+        };
+        self.client.raw_rpc(Opcode::AuthVerifyEmail, &req).await
+    }
+
+    /// Confirm a recovery email verification code (`AUTH_CHECK_EMAIL (110)`).
+    pub async fn check_two_fa_email(
+        &self,
+        track_id: impl Into<String>,
+        verify_code: impl Into<String>,
+    ) -> Result<AuthCheckEmailResponse, ClientError> {
+        let req = AuthCheckEmailRequest {
+            track_id: track_id.into(),
+            verify_code: verify_code.into(),
+        };
+        self.client.raw_rpc(Opcode::AuthCheckEmail, &req).await
+    }
+
+    /// Verify the **current** 2FA password inside an authenticated management track
+    /// (`AUTH_CHECK_PASSWORD (113)`).
+    ///
+    /// Distinct from [`Self::verify_password`] which answers a login `passwordChallenge`
+    /// via `AUTH_LOGIN_CHECK_PASSWORD (115)` (including QR login) (`2FA-04`).
+    pub async fn check_two_fa_password(
+        &self,
+        track_id: impl Into<String>,
+        password: impl Into<String>,
+    ) -> Result<AuthCheckPasswordResponse, ClientError> {
+        let req = AuthCheckPasswordRequest {
+            track_id: track_id.into(),
+            password: password.into(),
+        };
+        self.client.raw_rpc(Opcode::AuthCheckPassword, &req).await
+    }
+
+    /// Create a management track (`112`) and read current 2FA status (`104`) (`2FA-04`).
+    pub async fn fetch_two_fa_status(
+        &self,
+    ) -> Result<(AuthCreateTrackResponse, AuthTwoFaDetailsResponse), ClientError> {
+        let track = self.create_two_fa_track().await?;
+        let details = self.two_fa_details(Some(track.track_id.clone())).await?;
+        Ok((track, details))
+    }
+
+    /// Set up 2FA on a new or existing track (`112` -> `107` -> optional `108` -> `111` -> `104`).
+    ///
+    /// Sends `AUTH_SET_2FA (111)` at most once (no blind retry on ambiguous outcome) and
+    /// re-reads `AUTH_2FA_DETAILS (104)` after success (`2FA-06`).
+    pub async fn setup_two_fa(
+        &self,
+        password: impl Into<String>,
+        hint: Option<String>,
+        email_verified: bool,
+        track_id: Option<String>,
+    ) -> Result<AuthTwoFaDetailsResponse, ClientError> {
+        let password = password.into();
+        let track = match track_id.filter(|t| !t.trim().is_empty()) {
+            Some(t) => t,
+            None => self.create_two_fa_track().await?.track_id,
+        };
+        self.validate_two_fa_password(&track, &password).await?;
+        let trimmed_hint = hint.map(|h| h.trim().to_owned()).filter(|h| !h.is_empty());
+        if let Some(ref h) = trimmed_hint {
+            self.validate_two_fa_hint(&track, h).await?;
+        }
+        let mut req = AuthSetTwoFaRequest::set_password(&track, password, trimmed_hint);
+        if email_verified {
+            req = req.with_email_verified();
+        }
+        self.set_two_fa(req).await?;
+        self.two_fa_details(Some(track)).await
+    }
+
+    /// Change an existing 2FA password (`112` -> `113` -> `107` -> optional `108` -> `111` -> `104`).
+    ///
+    /// Failure on `AUTH_CHECK_PASSWORD (113)` aborts before `AUTH_SET_2FA (111)` is ever sent.
+    /// Sends `111` at most once and re-reads `104` after success (`2FA-06`).
+    pub async fn change_two_fa(
+        &self,
+        current_password: impl Into<String>,
+        new_password: impl Into<String>,
+        new_hint: Option<String>,
+    ) -> Result<AuthTwoFaDetailsResponse, ClientError> {
+        let new_password = new_password.into();
+        let track = self.create_two_fa_track().await?.track_id;
+        self.check_two_fa_password(&track, current_password).await?;
+        self.validate_two_fa_password(&track, &new_password).await?;
+        let trimmed_hint = new_hint
+            .map(|h| h.trim().to_owned())
+            .filter(|h| !h.is_empty());
+        if let Some(ref h) = trimmed_hint {
+            self.validate_two_fa_hint(&track, h).await?;
+        }
+        let req = AuthSetTwoFaRequest::update_password(&track, new_password, trimmed_hint);
+        self.set_two_fa(req).await?;
+        self.two_fa_details(Some(track)).await
+    }
+
+    /// Disable 2FA (`112` -> `113` -> `111 [5] remove2fa=true` -> `104`).
+    ///
+    /// Failure on `AUTH_CHECK_PASSWORD (113)` blocks `AUTH_SET_2FA (111)`. Sends `111` at most
+    /// once and re-reads `104` after success (`2FA-06`).
+    pub async fn disable_two_fa(
+        &self,
+        current_password: impl Into<String>,
+    ) -> Result<AuthTwoFaDetailsResponse, ClientError> {
+        let track = self.create_two_fa_track().await?.track_id;
+        self.check_two_fa_password(&track, current_password).await?;
+        self.set_two_fa(AuthSetTwoFaRequest::remove(&track)).await?;
+        self.two_fa_details(Some(track)).await
     }
 }

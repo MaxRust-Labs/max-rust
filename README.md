@@ -54,11 +54,11 @@ Applications · [MaxCLI](https://github.com/MaxRust-Labs/max-cli) · [MaxGram / 
 
 ### Use the SDK
 
-[MaxRust 0.31.0](CHANGELOG.md) covers [mini-app launch preparation (`WEB_APP_INIT_DATA (160)`), explicit consent phone sharing (`PHONE_WEBAPP_SHARE (106)`), and external callbacks (`EXTERNAL_CALLBACK (105)`)](docs/roadmap/0.31.0.md). The example pins the SDK revision so it also works before the release tag is published.
+[MaxRust 0.32.0](CHANGELOG.md) covers [2FA management API (`104`, `107`–`113`), distinct `113` vs `115` password checks, recovery email verification, no blind retry on `111`, and secret canary redaction](docs/roadmap/0.32.0.md). The example pins the SDK revision so it also works before the release tag is published.
 
 ```toml
 [dependencies]
-max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.31.0", rev = "f3c955a" }
+max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.32.0", rev = "2c31bbe" }
 tokio = { version = "1", features = ["full"] }
 ```
 
