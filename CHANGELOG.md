@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.48.0
+
+- **TEXT-01–TEXT-05 (`max-client::text_tools`):** Added `parse_markdown`, `parse_html`, and `escape_html` computing exact UTF-16 entity offsets (verified on emoji surrogate pairs and Cyrillic), `MSG_SEND_ATTACHES_FIELD` (`"attaches"`) vs `MSG_EDIT_ATTACHMENTS_FIELD` (`"attachments"`) constants, `format_mention` and safe bounded `parse_vcard`, pre-flight validators (`validate_message_text`, `validate_chat_title`, `validate_bot_commands_count` max `32`, `validate_start_payload` max `128`, `validate_album_size` max `10`), and `EventKind` bitmask filter. SQLite schema stays at v7.
+
 ## 0.47.0
 
 - **E2EEX-01–E2EEX-06 (`max-client::e2ee_v2`, gated by `feature = "e2ee"`):** Added transactional `RatchetSession` (separate `MAX_ADVANCE = 65_536` and `MAX_SKIP = 256` bounds, state advances only after AEAD success, replay protection, volatile zeroize on `Drop`), `OfferBinding` binding `(version, chat_id, from_id, to_id)` into AAD, `PeerIdentityPin` & symmetric 6-digit `compute_sas_code`, chunked `encrypt_attachment_chunk`/`decrypt_attachment_chunk`, `import_with_force_dh`, `PqHybridMode` X-Wing capability boundary, and `SFrameCipher` call media-frame encryption hook with replay/AAD negative checks. SQLite schema stays at v7.

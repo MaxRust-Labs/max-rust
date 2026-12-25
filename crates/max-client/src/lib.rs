@@ -14,6 +14,7 @@ pub mod outbox;
 pub mod runtime;
 pub mod storage_ext;
 pub mod store;
+pub mod text_tools;
 pub mod transport;
 pub mod update;
 
@@ -90,6 +91,13 @@ pub use outbox::{
     OutboxSnapshot, ScheduledSendItem, ScheduledSendQueue, SendBackpressureKind, TerminalOutcome,
 };
 pub use store::{MemoryStore, SessionRecord, SessionStore, StoreError};
+pub use text_tools::{
+    escape_html, format_mention, parse_html, parse_markdown, parse_vcard, validate_album_size,
+    validate_bot_commands_count, validate_chat_title, validate_message_text,
+    validate_start_payload, EntityKind, EventKind, FormattedEntity, ParsedFormattedText,
+    ParsedVCard, MAX_ALBUM_ITEMS, MAX_BOT_COMMANDS, MAX_MESSAGE_TEXT_CHARS,
+    MAX_START_PAYLOAD_CHARS, MAX_TITLE_CHARS, MSG_EDIT_ATTACHMENTS_FIELD, MSG_SEND_ATTACHES_FIELD,
+};
 pub use transport::{BoxedTransport, NativeTlsConnector, TransportConnector};
 pub use update::{ConnectionState, Update};
 
