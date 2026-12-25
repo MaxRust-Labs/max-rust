@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.57.0
+
+- **EVENTPERF-01–EVENTPERF-05 (`max-client::runtime`):** Avoided cloning `notif.message` / `notif.chat` and constructing `Update` payloads on `IncomingMessage` and `MessageEdited` when `updates_tx.receiver_count() == 0` (moving directly into `DbWriteOp` when SQLite is active), and moved `notif.message` directly into `Update::MessageEdited` when sending to subscribers. Preserves bounded queues, ACK/event ordering, lag signaling, reconnects, and clean shutdown.
+
 ## 0.56.0
 
 - **WIREPERF-01–WIREPERF-05 (`max-transport-native::tls`):** Eliminated the extra `wire_payload.to_vec()` copy for uncompressed (`cof == 0`) packets inside `read_packet_into_scratch` without altering `max-proto` public API. Added per-reader reusable `scratch` buffer for compressed (LZ4/Zstd) frames with post-frame shrink cap (`64 KiB`), avoiding unbounded pools and global locks while preserving exact framing, decompression limits, and error semantics.
