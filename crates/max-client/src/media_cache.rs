@@ -683,6 +683,96 @@ impl CallSoundManifest {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 0.68.0 · Unified shared chat content library (LIBRARY-01..05)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SharedMediaCategory {
+    Photo,
+    Video,
+    VideoCircle,
+    Voice,
+    Audio,
+    File,
+    Link,
+    Contact,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedContentItem {
+    pub chat_id: i64,
+    pub message_id: i64,
+    pub position: usize,
+    pub category: SharedMediaCategory,
+    pub author_id: i64,
+    pub timestamp_ms: i64,
+    pub album_id: Option<i64>,
+    pub cache_key: Option<String>,
+    pub local_available: bool,
+    pub resource_ref: String,
+}
+
+/// Stable deduplicated shared-content index keyed by `(chat_id, message_id, position)`.
+#[derive(Debug, Default)]
+pub struct SharedContentLibrary {
+    items: std::collections::BTreeMap<(i64, i64, usize), SharedContentItem>,
+}
+
+impl SharedContentLibrary {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn upsert(&mut self, item: SharedContentItem) {
+        let key = (item.chat_id, item.message_id, item.position);
+        self.items.insert(key, item);
+    }
+
+    pub fn merge_page(&mut self, items: impl IntoIterator<Item = SharedContentItem>) {
+        for item in items {
+            self.upsert(item);
+        }
+    }
+
+    pub fn remove_message(&mut self, chat_id: i64, message_id: i64) {
+        self.items
+            .retain(|&(c, m, _), _| !(c == chat_id && m == message_id));
+    }
+
+    pub fn mark_cache_evicted(&mut self, cache_key: &str) -> usize {
+        let mut updated = 0usize;
+        for item in self.items.values_mut() {
+            if item.cache_key.as_deref() == Some(cache_key) && item.local_available {
+                item.local_available = false;
+                updated += 1;
+            }
+        }
+        updated
+    }
+
+    pub fn filter(
+        &self,
+        chat_id: i64,
+        category: Option<SharedMediaCategory>,
+    ) -> Vec<&SharedContentItem> {
+        self.items
+            .range((chat_id, i64::MIN, 0)..=(chat_id, i64::MAX, usize::MAX))
+            .filter_map(|(_, item)| match category {
+                Some(cat) if item.category != cat => None,
+                _ => Some(item),
+            })
+            .collect()
+    }
+
+    pub fn album_items(&self, chat_id: i64, album_id: i64) -> Vec<&SharedContentItem> {
+        self.items
+            .range((chat_id, i64::MIN, 0)..=(chat_id, i64::MAX, usize::MAX))
+            .filter_map(|(_, item)| (item.album_id == Some(album_id)).then_some(item))
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -905,95 +995,5 @@ mod tests {
         assert!(links.iter().all(|i| !i.local_available));
         lib.remove_message(1, 10);
         assert_eq!(lib.filter(1, Some(SharedMediaCategory::Link)).len(), 1);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 0.68.0 · Unified shared chat content library (LIBRARY-01..05)
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SharedMediaCategory {
-    Photo,
-    Video,
-    VideoCircle,
-    Voice,
-    Audio,
-    File,
-    Link,
-    Contact,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SharedContentItem {
-    pub chat_id: i64,
-    pub message_id: i64,
-    pub position: usize,
-    pub category: SharedMediaCategory,
-    pub author_id: i64,
-    pub timestamp_ms: i64,
-    pub album_id: Option<i64>,
-    pub cache_key: Option<String>,
-    pub local_available: bool,
-    pub resource_ref: String,
-}
-
-/// Stable deduplicated shared-content index keyed by `(chat_id, message_id, position)`.
-#[derive(Debug, Default)]
-pub struct SharedContentLibrary {
-    items: std::collections::BTreeMap<(i64, i64, usize), SharedContentItem>,
-}
-
-impl SharedContentLibrary {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn upsert(&mut self, item: SharedContentItem) {
-        let key = (item.chat_id, item.message_id, item.position);
-        self.items.insert(key, item);
-    }
-
-    pub fn merge_page(&mut self, items: impl IntoIterator<Item = SharedContentItem>) {
-        for item in items {
-            self.upsert(item);
-        }
-    }
-
-    pub fn remove_message(&mut self, chat_id: i64, message_id: i64) {
-        self.items
-            .retain(|&(c, m, _), _| !(c == chat_id && m == message_id));
-    }
-
-    pub fn mark_cache_evicted(&mut self, cache_key: &str) -> usize {
-        let mut updated = 0usize;
-        for item in self.items.values_mut() {
-            if item.cache_key.as_deref() == Some(cache_key) && item.local_available {
-                item.local_available = false;
-                updated += 1;
-            }
-        }
-        updated
-    }
-
-    pub fn filter(
-        &self,
-        chat_id: i64,
-        category: Option<SharedMediaCategory>,
-    ) -> Vec<&SharedContentItem> {
-        self.items
-            .range((chat_id, i64::MIN, 0)..=(chat_id, i64::MAX, usize::MAX))
-            .filter_map(|(_, item)| match category {
-                Some(cat) if item.category != cat => None,
-                _ => Some(item),
-            })
-            .collect()
-    }
-
-    pub fn album_items(&self, chat_id: i64, album_id: i64) -> Vec<&SharedContentItem> {
-        self.items
-            .range((chat_id, i64::MIN, 0)..=(chat_id, i64::MAX, usize::MAX))
-            .filter_map(|(_, item)| (item.album_id == Some(album_id)).then_some(item))
-            .collect()
     }
 }

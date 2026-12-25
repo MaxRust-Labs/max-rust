@@ -422,87 +422,6 @@ impl EventKind {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn markdown_and_html_parsers_compute_utf16_offsets_with_emoji() {
-        let md = parse_markdown("😀 **hi** and [doc](https://example.com) ~~old~~ `x`");
-        assert_eq!(md.text, "😀 hi and doc ~~old~~ x".replace("~~old~~", "old"));
-        assert_eq!(md.entities[0].kind, EntityKind::Strong);
-        assert_eq!(md.entities[0].from_utf16, 3); // 😀 = 2 UTF-16 units + space
-        assert_eq!(md.entities[0].len_utf16, 2);
-        assert_eq!(md.entities[1].kind, EntityKind::Link);
-        assert_eq!(
-            md.entities[1].target.as_deref(),
-            Some("https://example.com")
-        );
-
-        let html = parse_html("<b>Привет</b> <i><a href=\"https://a.test\">мир</a></i>");
-        assert_eq!(html.text, "Привет мир");
-        assert!(html.entities.iter().any(|e| e.kind == EntityKind::Strong));
-        assert!(html.entities.iter().any(|e| e.kind == EntityKind::Link));
-        assert_eq!(escape_html("<a>&b"), "&lt;a&gt;&amp;b");
-    }
-
-    #[test]
-    fn vcard_validators_and_event_kind_bitmask() {
-        let vcf = "BEGIN:VCARD\nVERSION:3.0\nFN:Alice Smith\nTEL;TYPE=CELL:+79990001122\nEMAIL:a@example.com\nORG:MaxRust\nEND:VCARD";
-        let parsed = parse_vcard(vcf).unwrap();
-        assert_eq!(parsed.full_name.as_deref(), Some("Alice Smith"));
-        assert_eq!(parsed.phones, vec!["+79990001122"]);
-        assert_eq!(parsed.emails, vec!["a@example.com"]);
-        assert!(parse_vcard("not a vcard").is_err());
-
-        assert_eq!(format_mention("@@alice"), "@alice");
-        assert_eq!(MSG_SEND_ATTACHES_FIELD, "attaches");
-        assert_eq!(MSG_EDIT_ATTACHMENTS_FIELD, "attachments");
-
-        assert!(validate_bot_commands_count(32).is_ok());
-        assert!(validate_bot_commands_count(33).is_err());
-        assert!(validate_start_payload(&"a".repeat(128)).is_ok());
-        assert!(validate_start_payload(&"a".repeat(129)).is_err());
-        assert!(validate_album_size(10).is_ok());
-        assert!(validate_album_size(0).is_err());
-
-        let mask = EventKind::MESSAGES.union(EventKind::REACTIONS);
-        assert!(mask.contains(EventKind::MESSAGES));
-        assert!(mask.contains(EventKind::REACTIONS));
-        assert!(!mask.contains(EventKind::TYPING));
-        assert!(EventKind::ALL.contains(EventKind::CALLS));
-    }
-
-    #[test]
-    fn link_01_05_parses_max_links_alt_scheme_call_invite_and_rejects_bad_hosts() {
-        let call = parse_max_link("https://max.ru/call/abc?c_invitee=tok123");
-        assert!(matches!(
-            call.target,
-            MaxLinkTarget::CallInvite {
-                ref token,
-                ttl_secs: 60,
-                requires_link_info: true
-            } if token == "tok123"
-        ));
-        assert!(call.requires_confirmation);
-
-        let alt = parse_max_link("messaging-platform://join/xyz789");
-        assert!(matches!(alt.target, MaxLinkTarget::Invite { ref hash } if hash == "xyz789"));
-        assert!(alt.requires_confirmation);
-        assert!(alt.suggested_actions.contains(&LinkAction::ConfirmJoinChat));
-
-        let bad_host = parse_max_link("https://evil.example.com/join/xyz789");
-        assert!(matches!(bad_host.target, MaxLinkTarget::Unsupported { .. }));
-        assert_eq!(bad_host.suggested_actions, vec![LinkAction::None]);
-
-        let double_enc = parse_max_link("https://max.ru/join/%252e%252e");
-        assert!(matches!(
-            double_enc.target,
-            MaxLinkTarget::Unsupported { .. }
-        ));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 0.69.0 · MAX deep-link & scheme parser without side effects (LINK-01..05)
 // ---------------------------------------------------------------------------
@@ -715,5 +634,86 @@ fn unsupported(raw: &str, scheme: &str, reason: &str) -> ParsedMaxLink {
         },
         suggested_actions: vec![LinkAction::None],
         requires_confirmation: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markdown_and_html_parsers_compute_utf16_offsets_with_emoji() {
+        let md = parse_markdown("😀 **hi** and [doc](https://example.com) ~~old~~ `x`");
+        assert_eq!(md.text, "😀 hi and doc ~~old~~ x".replace("~~old~~", "old"));
+        assert_eq!(md.entities[0].kind, EntityKind::Strong);
+        assert_eq!(md.entities[0].from_utf16, 3); // 😀 = 2 UTF-16 units + space
+        assert_eq!(md.entities[0].len_utf16, 2);
+        assert_eq!(md.entities[1].kind, EntityKind::Link);
+        assert_eq!(
+            md.entities[1].target.as_deref(),
+            Some("https://example.com")
+        );
+
+        let html = parse_html("<b>Привет</b> <i><a href=\"https://a.test\">мир</a></i>");
+        assert_eq!(html.text, "Привет мир");
+        assert!(html.entities.iter().any(|e| e.kind == EntityKind::Strong));
+        assert!(html.entities.iter().any(|e| e.kind == EntityKind::Link));
+        assert_eq!(escape_html("<a>&b"), "&lt;a&gt;&amp;b");
+    }
+
+    #[test]
+    fn vcard_validators_and_event_kind_bitmask() {
+        let vcf = "BEGIN:VCARD\nVERSION:3.0\nFN:Alice Smith\nTEL;TYPE=CELL:+79990001122\nEMAIL:a@example.com\nORG:MaxRust\nEND:VCARD";
+        let parsed = parse_vcard(vcf).unwrap();
+        assert_eq!(parsed.full_name.as_deref(), Some("Alice Smith"));
+        assert_eq!(parsed.phones, vec!["+79990001122"]);
+        assert_eq!(parsed.emails, vec!["a@example.com"]);
+        assert!(parse_vcard("not a vcard").is_err());
+
+        assert_eq!(format_mention("@@alice"), "@alice");
+        assert_eq!(MSG_SEND_ATTACHES_FIELD, "attaches");
+        assert_eq!(MSG_EDIT_ATTACHMENTS_FIELD, "attachments");
+
+        assert!(validate_bot_commands_count(32).is_ok());
+        assert!(validate_bot_commands_count(33).is_err());
+        assert!(validate_start_payload(&"a".repeat(128)).is_ok());
+        assert!(validate_start_payload(&"a".repeat(129)).is_err());
+        assert!(validate_album_size(10).is_ok());
+        assert!(validate_album_size(0).is_err());
+
+        let mask = EventKind::MESSAGES.union(EventKind::REACTIONS);
+        assert!(mask.contains(EventKind::MESSAGES));
+        assert!(mask.contains(EventKind::REACTIONS));
+        assert!(!mask.contains(EventKind::TYPING));
+        assert!(EventKind::ALL.contains(EventKind::CALLS));
+    }
+
+    #[test]
+    fn link_01_05_parses_max_links_alt_scheme_call_invite_and_rejects_bad_hosts() {
+        let call = parse_max_link("https://max.ru/call/abc?c_invitee=tok123");
+        assert!(matches!(
+            call.target,
+            MaxLinkTarget::CallInvite {
+                ref token,
+                ttl_secs: 60,
+                requires_link_info: true
+            } if token == "tok123"
+        ));
+        assert!(call.requires_confirmation);
+
+        let alt = parse_max_link("messaging-platform://join/xyz789");
+        assert!(matches!(alt.target, MaxLinkTarget::Invite { ref hash } if hash == "xyz789"));
+        assert!(alt.requires_confirmation);
+        assert!(alt.suggested_actions.contains(&LinkAction::ConfirmJoinChat));
+
+        let bad_host = parse_max_link("https://evil.example.com/join/xyz789");
+        assert!(matches!(bad_host.target, MaxLinkTarget::Unsupported { .. }));
+        assert_eq!(bad_host.suggested_actions, vec![LinkAction::None]);
+
+        let double_enc = parse_max_link("https://max.ru/join/%252e%252e");
+        assert!(matches!(
+            double_enc.target,
+            MaxLinkTarget::Unsupported { .. }
+        ));
     }
 }

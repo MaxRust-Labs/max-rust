@@ -430,130 +430,6 @@ impl SdkTelemetry {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct BlockAll;
-    impl StanzaInterceptor for BlockAll {
-        fn on_outgoing(&self, _frame_class: FrameClass, _opcode: u16) -> bool {
-            false
-        }
-    }
-
-    #[test]
-    fn iter_buffer_stops_on_repeat_and_reactions_page_clamps() {
-        assert_eq!(clamp_reactions_first_page_size(None), 15);
-        assert_eq!(clamp_reactions_first_page_size(Some(0)), 15);
-        assert_eq!(clamp_reactions_first_page_size(Some(500)), 15);
-        assert_eq!(clamp_reactions_first_page_size(Some(42)), 42);
-
-        let mut buf = IterBuffer::new();
-        buf.push_page(vec![1, 2], Some(10), Some("c10".to_owned()));
-        assert!(!buf.is_exhausted());
-        buf.push_page(vec![3], Some(10), Some("c10".to_owned())); // repeat stops loop
-        assert_eq!(buf.pop_next(), Some(1));
-        assert_eq!(buf.pop_next(), Some(2));
-        assert_eq!(buf.pop_next(), Some(3));
-        assert!(buf.is_exhausted());
-    }
-
-    #[tokio::test]
-    async fn standby_cleans_up_on_timeout_and_interceptor_protects_critical_frames() {
-        let sb: Standby<i32> = Standby::new();
-        let res = sb.wait_for(Duration::from_millis(15), |&x| x == 42).await;
-        assert_eq!(res, None);
-        assert_eq!(sb.pending_count().await, 0);
-
-        let sb2 = Arc::new(Standby::new());
-        let sb_bg = Arc::clone(&sb2);
-        let waiter =
-            tokio::spawn(async move { sb_bg.wait_for(Duration::from_secs(2), |&x| x == 7).await });
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        sb2.process(&3).await;
-        sb2.process(&7).await;
-        assert_eq!(waiter.await.unwrap(), Some(7));
-
-        let reg = InterceptorRegistry::new();
-        let id = reg.register(Arc::new(BlockAll)).await;
-        assert!(reg.allow_outgoing(FrameClass::Ping, 1).await);
-        assert!(reg.allow_outgoing(FrameClass::Ack, 2).await);
-        assert!(!reg.allow_outgoing(FrameClass::Regular, 64).await);
-        reg.unregister(id).await;
-        assert!(reg.allow_outgoing(FrameClass::Regular, 64).await);
-    }
-
-    #[test]
-    fn retry_policy_rate_limiter_account_manager_and_telemetry() {
-        let policy = AutoSleep::default();
-        assert!(matches!(
-            policy.should_retry(0, "io.exception"),
-            ControlFlow::Continue(_)
-        ));
-        assert!(matches!(
-            policy.should_retry(0, "chat.denied"),
-            ControlFlow::Break(())
-        ));
-
-        let mut lim = PingReservedRateLimiter::new(3, 1);
-        assert!(lim.try_acquire(false));
-        assert!(lim.try_acquire(false));
-        assert!(!lim.try_acquire(false)); // reserved slot kept for PING!
-        assert!(lim.try_acquire(true));
-        lim.release();
-
-        let mut mgr = AccountManager::new();
-        mgr.add_account(1, Some("socks5://127.0.0.1:1080".to_owned()));
-        mgr.add_account(2, None);
-        assert!(mgr.should_deliver_event(1));
-        assert!(!mgr.should_deliver_event(2));
-        mgr.switch_active(2);
-        assert!(!mgr.should_deliver_event(1));
-        mgr.record_dropped(2, 4);
-        assert_eq!(mgr.slot(2).unwrap().events_dropped, 4);
-
-        let tel = SdkTelemetry::default();
-        tel.send_window_overflow.fetch_add(2, Ordering::Relaxed);
-        assert_eq!(tel.snapshot().send_window_overflow, 2);
-    }
-
-    #[test]
-    fn sync_01_05_tracks_sections_priority_chat_coalescing_and_account_switch() {
-        let mut svc = SyncService::new(1);
-        assert_eq!(svc.state(), SyncState::RestoringLocal);
-        svc.mark_local_restored(true);
-        assert_eq!(svc.state(), SyncState::Connecting);
-        svc.set_active_chat(Some(77));
-        assert_eq!(svc.priority_chat(), Some(77));
-
-        // Coalesce concurrent sync requests per account.
-        let r1 = svc.request_sync(1);
-        let r2 = svc.request_sync(1);
-        assert_eq!(r1, r2);
-        assert_eq!(svc.in_flight_waiters(), 2);
-        svc.cancel_waiter();
-        assert_eq!(svc.in_flight_waiters(), 1);
-
-        // Partial failure in Contacts stays visible without blocking Chats readiness.
-        svc.update_section(SyncSection::Chats, SectionReadiness::Ready);
-        svc.update_section(
-            SyncSection::Contacts,
-            SectionReadiness::Failed("timeout".into()),
-        );
-        assert_eq!(svc.state(), SyncState::PartialFailure);
-        assert_eq!(
-            svc.section_status(SyncSection::Chats),
-            &SectionReadiness::Ready
-        );
-
-        // Switching account discards stale in-flight state.
-        svc.switch_account(2);
-        assert_eq!(svc.account_id(), 2);
-        assert_eq!(svc.in_flight_waiters(), 0);
-        assert_eq!(svc.state(), SyncState::RestoringLocal);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 0.70.0 · SyncService lifecycle, per-section readiness & coalescing (SYNC-01..05)
 // ---------------------------------------------------------------------------
@@ -726,5 +602,129 @@ impl SyncService {
         } else if self.local_ready {
             self.state = SyncState::Syncing;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct BlockAll;
+    impl StanzaInterceptor for BlockAll {
+        fn on_outgoing(&self, _frame_class: FrameClass, _opcode: u16) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn iter_buffer_stops_on_repeat_and_reactions_page_clamps() {
+        assert_eq!(clamp_reactions_first_page_size(None), 15);
+        assert_eq!(clamp_reactions_first_page_size(Some(0)), 15);
+        assert_eq!(clamp_reactions_first_page_size(Some(500)), 15);
+        assert_eq!(clamp_reactions_first_page_size(Some(42)), 42);
+
+        let mut buf = IterBuffer::new();
+        buf.push_page(vec![1, 2], Some(10), Some("c10".to_owned()));
+        assert!(!buf.is_exhausted());
+        buf.push_page(vec![3], Some(10), Some("c10".to_owned())); // repeat stops loop
+        assert_eq!(buf.pop_next(), Some(1));
+        assert_eq!(buf.pop_next(), Some(2));
+        assert_eq!(buf.pop_next(), Some(3));
+        assert!(buf.is_exhausted());
+    }
+
+    #[tokio::test]
+    async fn standby_cleans_up_on_timeout_and_interceptor_protects_critical_frames() {
+        let sb: Standby<i32> = Standby::new();
+        let res = sb.wait_for(Duration::from_millis(15), |&x| x == 42).await;
+        assert_eq!(res, None);
+        assert_eq!(sb.pending_count().await, 0);
+
+        let sb2 = Arc::new(Standby::new());
+        let sb_bg = Arc::clone(&sb2);
+        let waiter =
+            tokio::spawn(async move { sb_bg.wait_for(Duration::from_secs(2), |&x| x == 7).await });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        sb2.process(&3).await;
+        sb2.process(&7).await;
+        assert_eq!(waiter.await.unwrap(), Some(7));
+
+        let reg = InterceptorRegistry::new();
+        let id = reg.register(Arc::new(BlockAll)).await;
+        assert!(reg.allow_outgoing(FrameClass::Ping, 1).await);
+        assert!(reg.allow_outgoing(FrameClass::Ack, 2).await);
+        assert!(!reg.allow_outgoing(FrameClass::Regular, 64).await);
+        reg.unregister(id).await;
+        assert!(reg.allow_outgoing(FrameClass::Regular, 64).await);
+    }
+
+    #[test]
+    fn retry_policy_rate_limiter_account_manager_and_telemetry() {
+        let policy = AutoSleep::default();
+        assert!(matches!(
+            policy.should_retry(0, "io.exception"),
+            ControlFlow::Continue(_)
+        ));
+        assert!(matches!(
+            policy.should_retry(0, "chat.denied"),
+            ControlFlow::Break(())
+        ));
+
+        let mut lim = PingReservedRateLimiter::new(3, 1);
+        assert!(lim.try_acquire(false));
+        assert!(lim.try_acquire(false));
+        assert!(!lim.try_acquire(false)); // reserved slot kept for PING!
+        assert!(lim.try_acquire(true));
+        lim.release();
+
+        let mut mgr = AccountManager::new();
+        mgr.add_account(1, Some("socks5://127.0.0.1:1080".to_owned()));
+        mgr.add_account(2, None);
+        assert!(mgr.should_deliver_event(1));
+        assert!(!mgr.should_deliver_event(2));
+        mgr.switch_active(2);
+        assert!(!mgr.should_deliver_event(1));
+        mgr.record_dropped(2, 4);
+        assert_eq!(mgr.slot(2).unwrap().events_dropped, 4);
+
+        let tel = SdkTelemetry::default();
+        tel.send_window_overflow.fetch_add(2, Ordering::Relaxed);
+        assert_eq!(tel.snapshot().send_window_overflow, 2);
+    }
+
+    #[test]
+    fn sync_01_05_tracks_sections_priority_chat_coalescing_and_account_switch() {
+        let mut svc = SyncService::new(1);
+        assert_eq!(svc.state(), SyncState::RestoringLocal);
+        svc.mark_local_restored(true);
+        assert_eq!(svc.state(), SyncState::Connecting);
+        svc.set_active_chat(Some(77));
+        assert_eq!(svc.priority_chat(), Some(77));
+
+        // Coalesce concurrent sync requests per account.
+        let r1 = svc.request_sync(1);
+        let r2 = svc.request_sync(1);
+        assert_eq!(r1, r2);
+        assert_eq!(svc.in_flight_waiters(), 2);
+        svc.cancel_waiter();
+        assert_eq!(svc.in_flight_waiters(), 1);
+
+        // Partial failure in Contacts stays visible without blocking Chats readiness.
+        svc.update_section(SyncSection::Chats, SectionReadiness::Ready);
+        svc.update_section(
+            SyncSection::Contacts,
+            SectionReadiness::Failed("timeout".into()),
+        );
+        assert_eq!(svc.state(), SyncState::PartialFailure);
+        assert_eq!(
+            svc.section_status(SyncSection::Chats),
+            &SectionReadiness::Ready
+        );
+
+        // Switching account discards stale in-flight state.
+        svc.switch_account(2);
+        assert_eq!(svc.account_id(), 2);
+        assert_eq!(svc.in_flight_waiters(), 0);
+        assert_eq!(svc.state(), SyncState::RestoringLocal);
     }
 }
