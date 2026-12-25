@@ -846,8 +846,43 @@ impl SqliteStore {
         Ok(())
     }
 
+    pub(crate) const DEFAULT_WRITE_BATCH_SIZE: usize = 64;
+
     pub async fn upsert_message(&self, chat_id: i64, cm: &CachedMessage) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        self.upsert_message_in_tx(&mut tx, chat_id, cm).await?;
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    /// Persist a batch of messages for one chat using bounded transactions (`WRITEPERF-03`).
+    /// Each chunk commits atomically; retrying the batch after failure is idempotent.
+    pub(crate) async fn upsert_messages_batch(
+        &self,
+        chat_id: i64,
+        messages: &[CachedMessage],
+        max_batch: usize,
+    ) -> Result<(), StoreError> {
+        if messages.is_empty() {
+            return Ok(());
+        }
+        let chunk_size = max_batch.clamp(1, 128);
+        for chunk in messages.chunks(chunk_size) {
+            let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+            for cm in chunk {
+                self.upsert_message_in_tx(&mut tx, chat_id, cm).await?;
+            }
+            tx.commit().await.map_err(map_sqlx_err)?;
+        }
+        Ok(())
+    }
+
+    async fn upsert_message_in_tx(
+        &self,
+        tx: &mut sqlx::SqliteConnection,
+        chat_id: i64,
+        cm: &CachedMessage,
+    ) -> Result<(), StoreError> {
 
         let mut final_msg = cm.msg.clone();
         let mut final_deleted_at = cm.deleted_remotely_at;
@@ -866,7 +901,6 @@ impl SqliteStore {
             .map_err(map_sqlx_err)?
             .is_some();
             if tombstoned {
-                tx.commit().await.map_err(map_sqlx_err)?;
                 return Ok(());
             }
             let in_deleted_range = sqlx::query(
@@ -883,7 +917,6 @@ impl SqliteStore {
             .map_err(map_sqlx_err)?
             .is_some();
             if in_deleted_range {
-                tx.commit().await.map_err(map_sqlx_err)?;
                 return Ok(());
             }
 
@@ -1080,7 +1113,6 @@ impl SqliteStore {
         .await
         .map_err(map_sqlx_err)?;
 
-        tx.commit().await.map_err(map_sqlx_err)?;
         Ok(())
     }
 
@@ -2253,9 +2285,8 @@ impl SqliteStore {
             self.upsert_contact(contact).await?;
         }
         for (&chat_id, list) in &cache.messages {
-            for cm in list {
-                self.upsert_message(chat_id, cm).await?;
-            }
+            self.upsert_messages_batch(chat_id, list, Self::DEFAULT_WRITE_BATCH_SIZE)
+                .await?;
         }
         if !cache.folders.is_empty() || cache.folder_sync != 0 {
             self.save_folders(cache.folder_sync, &cache.folders, &cache.folders_order)
@@ -3281,6 +3312,92 @@ mod tests {
             assert_eq!(history.len(), 2);
             assert_eq!(history[0].new_text, "edit1");
             assert_eq!(history[1].new_text, "edit2");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rel530_batched_writes_match_sequential_and_are_idempotent() {
+        let dir = std::env::temp_dir().join(format!(
+            "max_rust_rel530_{}_{}",
+            std::process::id(),
+            SystemClock.now_millis()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let chat_id = 91;
+        let mut batch_msgs = Vec::new();
+        // Pending message later confirmed by cid, plus edits, equal timestamps, and tombstoned row.
+        batch_msgs.push(CachedMessage::sent(Message {
+            id: 0,
+            cid: Some(7001),
+            time: 1000,
+            sender: 1,
+            text: "pending-cid".into(),
+            ..Default::default()
+        }));
+        for i in 1..=140i64 {
+            batch_msgs.push(CachedMessage::sent(Message {
+                id: i,
+                cid: if i == 10 { Some(7001) } else { None },
+                time: 1000 + (i / 5) * 10,
+                sender: (i % 3) + 1,
+                text: format!("batch-msg-{i}"),
+                ..Default::default()
+            }));
+        }
+        // Edit id=20 inside the same batch.
+        batch_msgs.push(CachedMessage::sent(Message {
+            id: 20,
+            time: 1040,
+            sender: 3,
+            text: "batch-msg-20-edited".into(),
+            update_time: Some(5000),
+            ..Default::default()
+        }));
+        // Tombstoned id=50 should be ignored in both sequential and batched paths.
+        let seq_db = dir.join("seq.db");
+        let seq_store = SqliteStore::open(&seq_db).await.unwrap();
+        seq_store.delete_messages(chat_id, &[50]).await.unwrap();
+        for cm in &batch_msgs {
+            seq_store.upsert_message(chat_id, cm).await.unwrap();
+        }
+        let seq_rows = seq_store
+            .list_messages_paginated(chat_id, None, 300)
+            .await
+            .unwrap();
+
+        for batch_size in [16usize, 64, 128] {
+            let db_path = dir.join(format!("batch_{batch_size}.db"));
+            let store = SqliteStore::open(&db_path).await.unwrap();
+            store.delete_messages(chat_id, &[50]).await.unwrap();
+            store
+                .upsert_messages_batch(chat_id, &batch_msgs, batch_size)
+                .await
+                .unwrap();
+            // Retry entire batch to verify idempotency (zero duplicates/losses).
+            store
+                .upsert_messages_batch(chat_id, &batch_msgs, batch_size)
+                .await
+                .unwrap();
+            let got = store
+                .list_messages_paginated(chat_id, None, 300)
+                .await
+                .unwrap();
+            assert_eq!(got.len(), seq_rows.len(), "batch_size={batch_size}");
+            for (g, s) in got.iter().zip(seq_rows.iter()) {
+                assert_eq!(g.msg.id, s.msg.id);
+                assert_eq!(g.msg.text, s.msg.text);
+                assert_eq!(g.msg.cid, s.msg.cid);
+                assert_eq!(g.edit_count, s.edit_count);
+            }
+            let hits = store
+                .search_messages_fts("edited", Some(chat_id), 10)
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].message_id, 20);
         }
 
         let _ = std::fs::remove_dir_all(&dir);

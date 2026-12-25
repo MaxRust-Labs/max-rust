@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.53.0
+
+- **WRITEPERF-01–WRITEPERF-05 (`max-client::store::sqlite`):** Extracted `upsert_message_in_tx` and added `pub(crate) SqliteStore::upsert_messages_batch` committing bounded chunks (`16`–`128`, default `64`) per transaction without changing SQLite schema v7 or durability settings. Wired into `MessagesApi::history`, `DbWriteOp::LoggedIn`, and `persist_cache`, collapsing per-message transaction overhead while preserving tombstones, `cid` reconciliation, edit history, anti-delete rules, FTS5 sync, and idempotent retries.
+
 ## 0.52.0
 
 - **CACHEPERF-01–CACHEPERF-05 (`max-client::cache`):** Replaced per-message linear scan + full sort + full trim inside `ClientCache::apply_chat_history` with a temporary page-scoped `id`/pending-`cid` index and single sort/trim pass (delegating pages of ≤1 message directly with zero index overhead). Added `insert_sorted` fast-path and sort-key-change guard in `upsert_message_outcome` to avoid redundant sorts and trims while preserving `(time, id, cid)` order, tombstones, anti-delete protection, edits, and `cid` reconciliation. SQLite schema stays at v7.
