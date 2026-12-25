@@ -2598,7 +2598,10 @@ mod semantic_tests {
             });
         }
         let catchup = tl.catch_up_from(r0);
-        assert!(matches!(catchup.ops.as_slice(), [TimelineDiffOp::Reset { .. }]));
+        assert!(matches!(
+            catchup.ops.as_slice(),
+            [TimelineDiffOp::Reset { .. }]
+        ));
     }
 }
 

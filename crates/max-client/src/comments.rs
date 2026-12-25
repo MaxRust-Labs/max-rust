@@ -607,10 +607,23 @@ mod tests {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EntityKey {
-    Profile { account_id: i64, user_id: i64 },
-    Member { account_id: i64, chat_id: i64, user_id: i64 },
-    Chat { account_id: i64, chat_id: i64 },
-    Permissions { account_id: i64, chat_id: i64 },
+    Profile {
+        account_id: i64,
+        user_id: i64,
+    },
+    Member {
+        account_id: i64,
+        chat_id: i64,
+        user_id: i64,
+    },
+    Chat {
+        account_id: i64,
+        chat_id: i64,
+    },
+    Permissions {
+        account_id: i64,
+        chat_id: i64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
