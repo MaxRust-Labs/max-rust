@@ -59,7 +59,7 @@
     <!-- Right Frame Pipeline Schematic -->
     <rect x="558" y="24" width="314" height="150" rx="13" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1" />
     <text class="mono" x="574" y="44" font-size="9.5" font-weight="600" fill="#64748B" letter-spacing="1.0">WIRE PIPELINE</text>
-    <text class="mono" x="856" y="44" font-size="9.5" fill="#0284C7" text-anchor="end">v0.45.0 · 5 CRATES</text>
+    <text class="mono" x="856" y="44" font-size="9.5" fill="#0284C7" text-anchor="end">v0.50.0 · 5 CRATES</text>
     <line x1="570" y1="53" x2="860" y2="53" stroke="#E2E8F0" />
 
     <rect x="574" y="66" width="128" height="26" rx="7" fill="#FFFFFF" stroke="#EA580C" stroke-width="1.2" />

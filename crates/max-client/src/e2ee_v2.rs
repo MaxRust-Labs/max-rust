@@ -265,9 +265,7 @@ impl RatchetSession {
                 for (_, k) in &mut new_skipped {
                     zeroize_32(k);
                 }
-                ClientError::InvalidArgument(
-                    "E2EE v2 AEAD auth failed; state unchanged".to_owned(),
-                )
+                ClientError::InvalidArgument("E2EE v2 AEAD auth failed; state unchanged".to_owned())
             })?;
         zeroize_32(&mut msg_key);
 
@@ -378,7 +376,9 @@ pub fn decrypt_attachment_chunk(
             },
         )
         .map_err(|_| {
-            ClientError::InvalidArgument("attachment chunk auth failed (tampered or reordered)".to_owned())
+            ClientError::InvalidArgument(
+                "attachment chunk auth failed (tampered or reordered)".to_owned(),
+            )
         })
 }
 
@@ -421,7 +421,11 @@ impl SFrameCipher {
         }
     }
 
-    pub fn encrypt_frame(&mut self, aad_header: &[u8], payload: &[u8]) -> Result<(u64, Vec<u8>), ClientError> {
+    pub fn encrypt_frame(
+        &mut self,
+        aad_header: &[u8],
+        payload: &[u8],
+    ) -> Result<(u64, Vec<u8>), ClientError> {
         let ctr = self.next_counter;
         let cipher = ChaCha20Poly1305::new((&self.key).into());
         let nonce = counter_nonce(ctr);
@@ -529,7 +533,10 @@ mod tests {
     fn sas_pinning_attachments_and_sframe_negative_tests() {
         let ka = [3u8; 32];
         let kb = [9u8; 32];
-        assert_eq!(compute_sas_code(&ka, &kb, 10), compute_sas_code(&kb, &ka, 10));
+        assert_eq!(
+            compute_sas_code(&ka, &kb, 10),
+            compute_sas_code(&kb, &ka, 10)
+        );
         let pin = PeerIdentityPin {
             peer_id: 2,
             pinned_key: kb,
@@ -538,7 +545,10 @@ mod tests {
         assert!(pin.verify(&ka).is_err());
 
         let ct = encrypt_attachment_chunk(&ka, 0, true, b"chunk").unwrap();
-        assert_eq!(decrypt_attachment_chunk(&ka, 0, true, &ct).unwrap(), b"chunk");
+        assert_eq!(
+            decrypt_attachment_chunk(&ka, 0, true, &ct).unwrap(),
+            b"chunk"
+        );
         assert!(decrypt_attachment_chunk(&ka, 1, true, &ct).is_err());
         assert!(decrypt_attachment_chunk(&ka, 0, false, &ct).is_err());
 

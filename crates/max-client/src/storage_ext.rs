@@ -57,12 +57,16 @@ pub trait CryptoStore: Send + Sync {
     fn delete_blob(&self, account_id: i64, label: &str) -> Result<(), ClientError>;
 }
 
+type StateMap = BTreeMap<(i64, String, String), Vec<u8>>;
+type MediaMap = BTreeMap<(i64, String), PathBuf>;
+type CryptoMap = BTreeMap<(i64, String), Vec<u8>>;
+
 /// In-memory reference implementation of `StateStore` / `MediaStore` / `CryptoStore`.
 #[derive(Clone, Default)]
 pub struct MemoryDomainStore {
-    state: Arc<RwLock<BTreeMap<(i64, String, String), Vec<u8>>>>,
-    media: Arc<RwLock<BTreeMap<(i64, String), PathBuf>>>,
-    crypto: Arc<RwLock<BTreeMap<(i64, String), Vec<u8>>>>,
+    state: Arc<RwLock<StateMap>>,
+    media: Arc<RwLock<MediaMap>>,
+    crypto: Arc<RwLock<CryptoMap>>,
 }
 
 impl MemoryDomainStore {
@@ -188,21 +192,31 @@ pub fn verify_state_store_contract(store: &dyn StateStore) -> Result<(), ClientE
     store.put_bytes(1, "ns", "k", b"alpha".to_vec())?;
     store.put_bytes(2, "ns", "k", b"beta".to_vec())?;
     if store.get_bytes(1, "ns", "k")? != Some(b"alpha".to_vec()) {
-        return Err(ClientError::InvalidArgument("account 1 mismatch".to_owned()));
+        return Err(ClientError::InvalidArgument(
+            "account 1 mismatch".to_owned(),
+        ));
     }
     if store.get_bytes(2, "ns", "k")? != Some(b"beta".to_vec()) {
-        return Err(ClientError::InvalidArgument("account 2 mismatch".to_owned()));
+        return Err(ClientError::InvalidArgument(
+            "account 2 mismatch".to_owned(),
+        ));
     }
     store.purge_account(1)?;
     if store.get_bytes(1, "ns", "k")?.is_some() {
-        return Err(ClientError::InvalidArgument("account 1 not purged".to_owned()));
+        return Err(ClientError::InvalidArgument(
+            "account 1 not purged".to_owned(),
+        ));
     }
     if store.get_bytes(2, "ns", "k")? != Some(b"beta".to_vec()) {
-        return Err(ClientError::InvalidArgument("account 2 leaked on purge".to_owned()));
+        return Err(ClientError::InvalidArgument(
+            "account 2 leaked on purge".to_owned(),
+        ));
     }
     store.delete_bytes(2, "ns", "k")?;
     if store.get_bytes(2, "ns", "k")?.is_some() {
-        return Err(ClientError::InvalidArgument("account 2 delete failed".to_owned()));
+        return Err(ClientError::InvalidArgument(
+            "account 2 delete failed".to_owned(),
+        ));
     }
     Ok(())
 }
@@ -276,7 +290,11 @@ impl StoreCipher {
         Ok(out)
     }
 
-    pub fn encrypt(&self, purpose: &[u8], plaintext: &[u8]) -> Result<EncryptedStoreBlob, ClientError> {
+    pub fn encrypt(
+        &self,
+        purpose: &[u8],
+        plaintext: &[u8],
+    ) -> Result<EncryptedStoreBlob, ClientError> {
         use chacha20poly1305::aead::{Aead, KeyInit, Payload};
         use chacha20poly1305::{ChaCha20Poly1305, Nonce};
         use rand_core::{OsRng, RngCore};
@@ -325,7 +343,9 @@ impl StoreCipher {
                 },
             )
             .map_err(|_| {
-                ClientError::InvalidArgument("store decryption failed (wrong key or tampered)".to_owned())
+                ClientError::InvalidArgument(
+                    "store decryption failed (wrong key or tampered)".to_owned(),
+                )
             })
     }
 }
@@ -421,8 +441,11 @@ where
     }
     verify_fn(staged_db)?;
 
-    // Ensure staged data is flushed to disk before swapping.
-    let f = std::fs::File::open(staged_db)
+    // Ensure staged data is flushed to disk before swapping (read+write required for sync_all on Windows).
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(staged_db)
         .map_err(|e| ClientError::InvalidArgument(format!("open staged DB failed: {e}")))?;
     f.sync_all()
         .map_err(|e| ClientError::InvalidArgument(format!("sync staged DB failed: {e}")))?;
@@ -466,7 +489,10 @@ mod tests {
         let store = MemoryDomainStore::new();
         verify_state_store_contract(&store).unwrap();
         store.record_path(1, "m1", PathBuf::from("a.jpg")).unwrap();
-        assert_eq!(store.lookup_path(1, "m1").unwrap(), Some(PathBuf::from("a.jpg")));
+        assert_eq!(
+            store.lookup_path(1, "m1").unwrap(),
+            Some(PathBuf::from("a.jpg"))
+        );
         store.save_blob(1, "id", vec![1, 2, 3]).unwrap();
         assert_eq!(store.load_blob(1, "id").unwrap(), Some(vec![1, 2, 3]));
     }

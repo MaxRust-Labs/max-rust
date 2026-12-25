@@ -4,7 +4,7 @@
 
 Standalone Rust SDK for MAX Mobile. MaxGram and MaxCLI use it directly. Official MAX, SDK and application versions change independently.
 
-**[v0.45.0](CHANGELOG.md)** · [0.2.0](docs/sdk-0.2.md) · [MaxGram](https://github.com/MaxRust-Labs/max-android/blob/main/ROADMAP.md)
+**[v0.50.0](CHANGELOG.md)** · [0.2.0](docs/sdk-0.2.md) · [MaxGram](https://github.com/MaxRust-Labs/max-android/blob/main/ROADMAP.md)
 
 A shared topic links related checks. The SDK milestone does not set a minimum dependency version. Test the pinned tag first. MaxGram releases independently. Keep the SDK tag and Cargo.lock unchanged for UI, navigation and local state changes. If Rust already supports the operation, extend the bridge in max-android and rebuild Kotlin bindings and .so from one revision. A new MaxRust tag is needed only for a confirmed SDK gap or defect with no suitable existing tag.
 
@@ -56,6 +56,11 @@ Steps below are planned increments leading to each minor. Tags identify releases
 | 0.43.0 | [0.43.0 · Disk LRU `MediaCache` and `ObjectStore`](docs/roadmap/0.43.0.md) | — |
 | 0.44.0 | [0.44.0 · Outbox v2 DAG and send scheduler](docs/roadmap/0.44.0.md) | — |
 | 0.45.0 | [0.45.0 · Client state, privacy read gate and FTS5 helpers](docs/roadmap/0.45.0.md) | — |
+| 0.46.0 | [0.46.0 · Modular storage traits and at-rest encryption](docs/roadmap/0.46.0.md) | — |
+| 0.47.0 | [0.47.0 · Optional E2EE v2 (`e2ee` feature)](docs/roadmap/0.47.0.md) | — |
+| 0.48.0 | [0.48.0 · Text parsers, validators and `EventKind`](docs/roadmap/0.48.0.md) | — |
+| 0.49.0 | [0.49.0 · Ergonomics, streams, interceptors and multi-account](docs/roadmap/0.49.0.md) | — |
+| 0.50.0 | [0.50.0 · Thread-scoped comment actions](docs/roadmap/0.50.0.md) | — |
 | 0.34.1–0.34.6 | [1.0.0 · Stable public API](docs/roadmap/1.0.0.md) | [1.0.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/1.0.0.md) |
 
 ## Change policy

@@ -94,7 +94,11 @@ impl<T, C: Eq + Clone> IterBuffer<T, C> {
 // DX-02 · Standby one-shot event waiter with guaranteed cleanup on timeout
 // ---------------------------------------------------------------------------
 
-type StandbyWaiter<T> = (u64, Box<dyn Fn(&T) -> bool + Send + Sync>, oneshot::Sender<T>);
+type StandbyWaiter<T> = (
+    u64,
+    Box<dyn Fn(&T) -> bool + Send + Sync>,
+    oneshot::Sender<T>,
+);
 
 /// Leak-free waiter matching incoming events against registered predicates (`DX-02`).
 pub struct Standby<T: Clone + Send + 'static> {
@@ -123,7 +127,10 @@ impl<T: Clone + Send + 'static> Standby<T> {
     {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.waiters.lock().await.push((id, Box::new(predicate), tx));
+        self.waiters
+            .lock()
+            .await
+            .push((id, Box::new(predicate), tx));
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(val)) => Some(val),
             _ => {
@@ -179,10 +186,12 @@ pub trait StanzaInterceptor: Send + Sync {
     fn on_outgoing(&self, frame_class: FrameClass, opcode: u16) -> bool;
 }
 
+type InterceptorList = Vec<(u64, Arc<dyn StanzaInterceptor>)>;
+
 /// Registry holding active interceptors; zero overhead when empty.
 #[derive(Clone, Default)]
 pub struct InterceptorRegistry {
-    list: Arc<Mutex<Vec<(u64, Arc<dyn StanzaInterceptor>)>>>,
+    list: Arc<Mutex<InterceptorList>>,
     next_id: Arc<AtomicU64>,
 }
 
@@ -210,7 +219,9 @@ impl InterceptorRegistry {
         if guard.is_empty() {
             return true;
         }
-        guard.iter().all(|(_, ic)| ic.on_outgoing(frame_class, opcode))
+        guard
+            .iter()
+            .all(|(_, ic)| ic.on_outgoing(frame_class, opcode))
     }
 }
 
@@ -456,9 +467,8 @@ mod tests {
 
         let sb2 = Arc::new(Standby::new());
         let sb_bg = Arc::clone(&sb2);
-        let waiter = tokio::spawn(async move {
-            sb_bg.wait_for(Duration::from_secs(2), |&x| x == 7).await
-        });
+        let waiter =
+            tokio::spawn(async move { sb_bg.wait_for(Duration::from_secs(2), |&x| x == 7).await });
         tokio::time::sleep(Duration::from_millis(10)).await;
         sb2.process(&3).await;
         sb2.process(&7).await;

@@ -434,7 +434,10 @@ mod tests {
         assert_eq!(md.entities[0].from_utf16, 3); // 😀 = 2 UTF-16 units + space
         assert_eq!(md.entities[0].len_utf16, 2);
         assert_eq!(md.entities[1].kind, EntityKind::Link);
-        assert_eq!(md.entities[1].target.as_deref(), Some("https://example.com"));
+        assert_eq!(
+            md.entities[1].target.as_deref(),
+            Some("https://example.com")
+        );
 
         let html = parse_html("<b>Привет</b> <i><a href=\"https://a.test\">мир</a></i>");
         assert_eq!(html.text, "Привет мир");

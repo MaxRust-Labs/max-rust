@@ -2,6 +2,7 @@ pub mod api;
 pub mod cache;
 pub mod call_runtime;
 pub mod client_state;
+pub mod comments;
 pub mod config;
 pub mod dx;
 #[cfg(feature = "e2ee")]
@@ -64,6 +65,7 @@ pub use client_state::{
     GhostReadStore, ImplicitRevealAction, MessageRanges, PrivacyReadPolicy, ReadGateDecision,
     ScrollAnchor, TimeRange, FTS_HYDRATE_CHUNK_SIZE, HISTORY_SETTLE_WINDOW_MS, MIN_RANKED_TERM_LEN,
 };
+pub use comments::{CommentKey, CommentMutationResult, CommentRecord, CommentThreadStore};
 pub use config::{ClientConfig, MaxClientBuilder, ResourceProfile};
 pub use dx::{
     clamp_reactions_first_page_size, AccountManager, AccountSlot, AutoSleep, FrameClass,
@@ -72,13 +74,6 @@ pub use dx::{
     DEFAULT_REACTIONS_FIRST_PAGE_SIZE,
 };
 pub use error::ClientError;
-pub use storage_ext::{
-    atomic_replace_db_file, check_db_copy_space, check_session_stopped_for_transfer,
-    validate_archive_entry_path, verify_state_store_contract, CryptoStore, KdfParams, MediaStore,
-    MemoryDomainStore, StateStore, StorageSpaceStatus, TransferGuardError, DB_COPY_RESERVE_BYTES,
-};
-#[cfg(feature = "e2ee")]
-pub use storage_ext::{EncryptedStoreBlob, StoreCipher};
 pub use media_cache::{
     deterministic_cache_key, validate_resume_response, CacheCategory, CacheCommitOutcome,
     CacheJanitor, CallSoundEntry, CallSoundManifest, KeepOutcome, LinkPreviewLimits,
@@ -97,6 +92,13 @@ pub use outbox::{
     NewChatWindowLimits, OutboxDagNode, OutboxDagQueue, OutboxJobKind, OutboxJobState, OutboxScope,
     OutboxSnapshot, ScheduledSendItem, ScheduledSendQueue, SendBackpressureKind, TerminalOutcome,
 };
+pub use storage_ext::{
+    atomic_replace_db_file, check_db_copy_space, check_session_stopped_for_transfer,
+    validate_archive_entry_path, verify_state_store_contract, CryptoStore, KdfParams, MediaStore,
+    MemoryDomainStore, StateStore, StorageSpaceStatus, TransferGuardError, DB_COPY_RESERVE_BYTES,
+};
+#[cfg(feature = "e2ee")]
+pub use storage_ext::{EncryptedStoreBlob, StoreCipher};
 pub use store::{MemoryStore, SessionRecord, SessionStore, StoreError};
 pub use text_tools::{
     escape_html, format_mention, parse_html, parse_markdown, parse_vcard, validate_album_size,

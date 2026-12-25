@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.50.0
+
+- **CMT-01–CMT-05 (`max-client::comments`):** Added thread-scoped `CommentThreadStore` keyed by `(account_id, chat_id, post_id, comment_id)` supporting single-comment lookup (`get_comment`), thread-validated optimistic editing with exact rollback on `PermissionDenied`, typed deletion refusal without mutating state, revision-checked reactions, and `apply_server_push` preventing stale push/response reordering or resurrecting deleted comments. SQLite schema stays at v7.
+
 ## 0.49.0
 
 - **DX-01–DX-06 (`max-client::dx`):** Added cursor-safe `IterBuffer` + `clamp_reactions_first_page_size` (`1..=100`, default `15`), leak-free `Standby` event waiter (auto-cleanup on timeout/cancel), `StanzaInterceptor` / `InterceptorRegistry` protecting `Ping`/`Ack`/`Auth` frames, `RetryPolicy` (`NoRetries` / `AutoSleep` with default retryable `["io.exception"]`), `SendWindowSignal`, `PingReservedRateLimiter`, multi-account `AccountManager` (per-account proxy slot, active-account event filtering, `events_dropped`), and PII-free atomic `SdkTelemetry`. SQLite schema stays at v7.
