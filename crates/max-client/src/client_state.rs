@@ -495,6 +495,271 @@ pub fn chunk_ids_for_hydration(ids: &[i64]) -> Vec<&[i64]> {
     ids.chunks(FTS_HYDRATE_CHUNK_SIZE).collect()
 }
 
+// ---------------------------------------------------------------------------
+// 0.65.0 · Privacy management, scope diff, preview & conflicts (PRIV-01..05)
+// ---------------------------------------------------------------------------
+
+/// Explicitly surfaces whether a privacy setting applies to device, account, or server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PrivacyScope {
+    Device,
+    Account,
+    Server,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivacyDiffEntry {
+    pub key: String,
+    pub scope: PrivacyScope,
+    pub local_value: Option<String>,
+    pub server_value: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivacyPreview {
+    pub applicable: Vec<PrivacyDiffEntry>,
+    pub unknown_or_unavailable: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrivacyApplyOutcome {
+    Applied {
+        revision: u64,
+        key: String,
+        value: String,
+    },
+    Conflict {
+        server_revision: u64,
+        key: String,
+        server_value: Option<String>,
+        local_intent: String,
+    },
+    Cancelled,
+}
+
+/// Manages privacy settings, exceptions, diff vs server, and optimistic conflict detection.
+#[derive(Debug, Clone)]
+pub struct PrivacyApi {
+    pub account_id: i64,
+    server_revision: u64,
+    server_values: BTreeMap<String, String>,
+    local_policies: BTreeMap<String, (PrivacyScope, String)>,
+    exceptions: BTreeMap<String, Vec<i64>>,
+    supported_keys: BTreeMap<String, PrivacyScope>,
+}
+
+impl PrivacyApi {
+    pub fn new(
+        account_id: i64,
+        server_revision: u64,
+        server_values: BTreeMap<String, String>,
+    ) -> Self {
+        let mut supported_keys = BTreeMap::new();
+        supported_keys.insert("phone_visibility".to_owned(), PrivacyScope::Server);
+        supported_keys.insert("last_seen".to_owned(), PrivacyScope::Server);
+        supported_keys.insert("calls".to_owned(), PrivacyScope::Server);
+        supported_keys.insert("group_invites".to_owned(), PrivacyScope::Server);
+        supported_keys.insert("ghost_mode".to_owned(), PrivacyScope::Device);
+        supported_keys.insert("anti_read".to_owned(), PrivacyScope::Device);
+        Self {
+            account_id,
+            server_revision,
+            server_values,
+            local_policies: BTreeMap::new(),
+            exceptions: BTreeMap::new(),
+            supported_keys,
+        }
+    }
+
+    pub fn server_revision(&self) -> u64 {
+        self.server_revision
+    }
+
+    pub fn server_value(&self, key: &str) -> Option<&str> {
+        self.server_values.get(key).map(String::as_str)
+    }
+
+    pub fn set_local_policy(
+        &mut self,
+        key: impl Into<String>,
+        value: impl Into<String>,
+        scope: PrivacyScope,
+    ) {
+        self.local_policies
+            .insert(key.into(), (scope, value.into()));
+    }
+
+    pub fn set_exception(&mut self, key: impl Into<String>, user_ids: Vec<i64>) {
+        self.exceptions.insert(key.into(), user_ids);
+    }
+
+    pub fn exceptions(&self, key: &str) -> &[i64] {
+        self.exceptions.get(key).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    pub fn diff_local_vs_server(&self) -> Vec<PrivacyDiffEntry> {
+        let mut diffs = Vec::new();
+        for (key, (scope, local_val)) in &self.local_policies {
+            let server_val = self.server_values.get(key).cloned();
+            if server_val.as_deref() != Some(local_val.as_str()) {
+                diffs.push(PrivacyDiffEntry {
+                    key: key.clone(),
+                    scope: *scope,
+                    local_value: Some(local_val.clone()),
+                    server_value: server_val,
+                });
+            }
+        }
+        diffs
+    }
+
+    pub fn preview_changes(&self, desired: &BTreeMap<String, String>) -> PrivacyPreview {
+        let mut applicable = Vec::new();
+        let mut unknown_or_unavailable = Vec::new();
+        for (key, val) in desired {
+            match self.supported_keys.get(key) {
+                Some(&scope) => applicable.push(PrivacyDiffEntry {
+                    key: key.clone(),
+                    scope,
+                    local_value: Some(val.clone()),
+                    server_value: self.server_values.get(key).cloned(),
+                }),
+                None => unknown_or_unavailable.push(key.clone()),
+            }
+        }
+        PrivacyPreview {
+            applicable,
+            unknown_or_unavailable,
+        }
+    }
+
+    /// Detect concurrent change from another device before overwriting (`PRIV-04`).
+    pub fn apply_server_update(
+        &mut self,
+        incoming_revision: u64,
+        key: impl Into<String>,
+        server_value: impl Into<String>,
+        expected_revision: Option<u64>,
+        local_intent: impl Into<String>,
+    ) -> PrivacyApplyOutcome {
+        let key = key.into();
+        let server_value = server_value.into();
+        let local_intent = local_intent.into();
+        self.server_values.insert(key.clone(), server_value.clone());
+        self.server_revision = self.server_revision.max(incoming_revision);
+        if let Some(expected) = expected_revision {
+            if expected != incoming_revision {
+                return PrivacyApplyOutcome::Conflict {
+                    server_revision: self.server_revision,
+                    key,
+                    server_value: Some(server_value),
+                    local_intent,
+                };
+            }
+        }
+        PrivacyApplyOutcome::Applied {
+            revision: self.server_revision,
+            key,
+            value: server_value,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0.72.0 · History focus, gaps & stale-page cancellation (FOCUS-01..05)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryFocusTarget {
+    Latest,
+    FirstUnread,
+    MessageId(i64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FocusWindow {
+    pub generation: u64,
+    pub target: HistoryFocusTarget,
+    pub anchor_id: Option<i64>,
+    pub item_ids: Vec<i64>,
+    pub gap_before: bool,
+    pub gap_after: bool,
+    pub force_load_around: bool,
+    pub fallback_reason: Option<String>,
+}
+
+/// Manages history navigation windows without sending network read marks (`FOCUS-01..05`).
+#[derive(Debug)]
+pub struct HistoryFocusController {
+    max_window_items: usize,
+    window: FocusWindow,
+}
+
+impl HistoryFocusController {
+    pub fn new(max_window_items: usize) -> Self {
+        Self {
+            max_window_items: max_window_items.max(1),
+            window: FocusWindow {
+                generation: 0,
+                target: HistoryFocusTarget::Latest,
+                anchor_id: None,
+                item_ids: Vec::new(),
+                gap_before: false,
+                gap_after: false,
+                force_load_around: false,
+                fallback_reason: None,
+            },
+        }
+    }
+
+    pub fn focus(
+        &mut self,
+        target: HistoryFocusTarget,
+        is_unsubscribed_public_channel: bool,
+        is_regular_tier: bool,
+    ) -> u64 {
+        self.window.generation = self.window.generation.saturating_add(1);
+        self.window.target = target;
+        self.window.anchor_id = match target {
+            HistoryFocusTarget::MessageId(id) => Some(id),
+            HistoryFocusTarget::Latest | HistoryFocusTarget::FirstUnread => None,
+        };
+        // Per MAX 26.46.0 `chat-history-force-update-uns-pchannels` for `REGULAR`.
+        self.window.force_load_around = is_unsubscribed_public_channel && is_regular_tier;
+        self.window.fallback_reason = None;
+        self.window.generation
+    }
+
+    pub fn requires_force_load_around(&self) -> bool {
+        self.window.force_load_around
+    }
+
+    pub fn apply_window_page(
+        &mut self,
+        generation: u64,
+        mut item_ids: Vec<i64>,
+        gap_before: bool,
+        gap_after: bool,
+        fallback_reason: Option<String>,
+    ) -> bool {
+        if generation != self.window.generation {
+            return false;
+        }
+        if item_ids.len() > self.max_window_items {
+            item_ids.truncate(self.max_window_items);
+        }
+        self.window.item_ids = item_ids;
+        self.window.gap_before = gap_before;
+        self.window.gap_after = gap_after;
+        self.window.fallback_reason = fallback_reason;
+        true
+    }
+
+    pub fn current_window(&self) -> &FocusWindow {
+        &self.window
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -716,270 +981,5 @@ mod tests {
         assert!(w.gap_before);
         assert!(!w.gap_after);
         assert_eq!(w.fallback_reason.as_deref(), Some("target_deleted"));
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 0.72.0 · History focus, gaps & stale-page cancellation (FOCUS-01..05)
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HistoryFocusTarget {
-    Latest,
-    FirstUnread,
-    MessageId(i64),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FocusWindow {
-    pub generation: u64,
-    pub target: HistoryFocusTarget,
-    pub anchor_id: Option<i64>,
-    pub item_ids: Vec<i64>,
-    pub gap_before: bool,
-    pub gap_after: bool,
-    pub force_load_around: bool,
-    pub fallback_reason: Option<String>,
-}
-
-/// Manages history navigation windows without sending network read marks (`FOCUS-01..05`).
-#[derive(Debug)]
-pub struct HistoryFocusController {
-    max_window_items: usize,
-    window: FocusWindow,
-}
-
-impl HistoryFocusController {
-    pub fn new(max_window_items: usize) -> Self {
-        Self {
-            max_window_items: max_window_items.max(1),
-            window: FocusWindow {
-                generation: 0,
-                target: HistoryFocusTarget::Latest,
-                anchor_id: None,
-                item_ids: Vec::new(),
-                gap_before: false,
-                gap_after: false,
-                force_load_around: false,
-                fallback_reason: None,
-            },
-        }
-    }
-
-    pub fn focus(
-        &mut self,
-        target: HistoryFocusTarget,
-        is_unsubscribed_public_channel: bool,
-        is_regular_tier: bool,
-    ) -> u64 {
-        self.window.generation = self.window.generation.saturating_add(1);
-        self.window.target = target;
-        self.window.anchor_id = match target {
-            HistoryFocusTarget::MessageId(id) => Some(id),
-            HistoryFocusTarget::Latest | HistoryFocusTarget::FirstUnread => None,
-        };
-        // Per MAX 26.46.0 `chat-history-force-update-uns-pchannels` for `REGULAR`.
-        self.window.force_load_around = is_unsubscribed_public_channel && is_regular_tier;
-        self.window.fallback_reason = None;
-        self.window.generation
-    }
-
-    pub fn requires_force_load_around(&self) -> bool {
-        self.window.force_load_around
-    }
-
-    pub fn apply_window_page(
-        &mut self,
-        generation: u64,
-        mut item_ids: Vec<i64>,
-        gap_before: bool,
-        gap_after: bool,
-        fallback_reason: Option<String>,
-    ) -> bool {
-        if generation != self.window.generation {
-            return false;
-        }
-        if item_ids.len() > self.max_window_items {
-            item_ids.truncate(self.max_window_items);
-        }
-        self.window.item_ids = item_ids;
-        self.window.gap_before = gap_before;
-        self.window.gap_after = gap_after;
-        self.window.fallback_reason = fallback_reason;
-        true
-    }
-
-    pub fn current_window(&self) -> &FocusWindow {
-        &self.window
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 0.65.0 · Privacy management, scope diff, preview & conflicts (PRIV-01..05)
-// ---------------------------------------------------------------------------
-
-/// Explicitly surfaces whether a privacy setting applies to device, account, or server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PrivacyScope {
-    Device,
-    Account,
-    Server,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PrivacyDiffEntry {
-    pub key: String,
-    pub scope: PrivacyScope,
-    pub local_value: Option<String>,
-    pub server_value: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PrivacyPreview {
-    pub applicable: Vec<PrivacyDiffEntry>,
-    pub unknown_or_unavailable: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PrivacyApplyOutcome {
-    Applied {
-        revision: u64,
-        key: String,
-        value: String,
-    },
-    Conflict {
-        server_revision: u64,
-        key: String,
-        server_value: Option<String>,
-        local_intent: String,
-    },
-    Cancelled,
-}
-
-/// Manages privacy settings, exceptions, diff vs server, and optimistic conflict detection.
-#[derive(Debug, Clone)]
-pub struct PrivacyApi {
-    pub account_id: i64,
-    server_revision: u64,
-    server_values: BTreeMap<String, String>,
-    local_policies: BTreeMap<String, (PrivacyScope, String)>,
-    exceptions: BTreeMap<String, Vec<i64>>,
-    supported_keys: BTreeMap<String, PrivacyScope>,
-}
-
-impl PrivacyApi {
-    pub fn new(
-        account_id: i64,
-        server_revision: u64,
-        server_values: BTreeMap<String, String>,
-    ) -> Self {
-        let mut supported_keys = BTreeMap::new();
-        supported_keys.insert("phone_visibility".to_owned(), PrivacyScope::Server);
-        supported_keys.insert("last_seen".to_owned(), PrivacyScope::Server);
-        supported_keys.insert("calls".to_owned(), PrivacyScope::Server);
-        supported_keys.insert("group_invites".to_owned(), PrivacyScope::Server);
-        supported_keys.insert("ghost_mode".to_owned(), PrivacyScope::Device);
-        supported_keys.insert("anti_read".to_owned(), PrivacyScope::Device);
-        Self {
-            account_id,
-            server_revision,
-            server_values,
-            local_policies: BTreeMap::new(),
-            exceptions: BTreeMap::new(),
-            supported_keys,
-        }
-    }
-
-    pub fn server_revision(&self) -> u64 {
-        self.server_revision
-    }
-
-    pub fn server_value(&self, key: &str) -> Option<&str> {
-        self.server_values.get(key).map(String::as_str)
-    }
-
-    pub fn set_local_policy(
-        &mut self,
-        key: impl Into<String>,
-        value: impl Into<String>,
-        scope: PrivacyScope,
-    ) {
-        self.local_policies
-            .insert(key.into(), (scope, value.into()));
-    }
-
-    pub fn set_exception(&mut self, key: impl Into<String>, user_ids: Vec<i64>) {
-        self.exceptions.insert(key.into(), user_ids);
-    }
-
-    pub fn exceptions(&self, key: &str) -> &[i64] {
-        self.exceptions.get(key).map(Vec::as_slice).unwrap_or(&[])
-    }
-
-    pub fn diff_local_vs_server(&self) -> Vec<PrivacyDiffEntry> {
-        let mut diffs = Vec::new();
-        for (key, (scope, local_val)) in &self.local_policies {
-            let server_val = self.server_values.get(key).cloned();
-            if server_val.as_deref() != Some(local_val.as_str()) {
-                diffs.push(PrivacyDiffEntry {
-                    key: key.clone(),
-                    scope: *scope,
-                    local_value: Some(local_val.clone()),
-                    server_value: server_val,
-                });
-            }
-        }
-        diffs
-    }
-
-    pub fn preview_changes(&self, desired: &BTreeMap<String, String>) -> PrivacyPreview {
-        let mut applicable = Vec::new();
-        let mut unknown_or_unavailable = Vec::new();
-        for (key, val) in desired {
-            match self.supported_keys.get(key) {
-                Some(&scope) => applicable.push(PrivacyDiffEntry {
-                    key: key.clone(),
-                    scope,
-                    local_value: Some(val.clone()),
-                    server_value: self.server_values.get(key).cloned(),
-                }),
-                None => unknown_or_unavailable.push(key.clone()),
-            }
-        }
-        PrivacyPreview {
-            applicable,
-            unknown_or_unavailable,
-        }
-    }
-
-    /// Detect concurrent change from another device before overwriting (`PRIV-04`).
-    pub fn apply_server_update(
-        &mut self,
-        incoming_revision: u64,
-        key: impl Into<String>,
-        server_value: impl Into<String>,
-        expected_revision: Option<u64>,
-        local_intent: impl Into<String>,
-    ) -> PrivacyApplyOutcome {
-        let key = key.into();
-        let server_value = server_value.into();
-        let local_intent = local_intent.into();
-        self.server_values.insert(key.clone(), server_value.clone());
-        self.server_revision = self.server_revision.max(incoming_revision);
-        if let Some(expected) = expected_revision {
-            if expected != incoming_revision {
-                return PrivacyApplyOutcome::Conflict {
-                    server_revision: self.server_revision,
-                    key,
-                    server_value: Some(server_value),
-                    local_intent,
-                };
-            }
-        }
-        PrivacyApplyOutcome::Applied {
-            revision: self.server_revision,
-            key,
-            value: server_value,
-        }
     }
 }

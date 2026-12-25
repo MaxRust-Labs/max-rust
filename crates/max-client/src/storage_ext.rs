@@ -480,133 +480,6 @@ where
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn memory_domain_store_passes_contract_suite() {
-        let store = MemoryDomainStore::new();
-        verify_state_store_contract(&store).unwrap();
-        store.record_path(1, "m1", PathBuf::from("a.jpg")).unwrap();
-        assert_eq!(
-            store.lookup_path(1, "m1").unwrap(),
-            Some(PathBuf::from("a.jpg"))
-        );
-        store.save_blob(1, "id", vec![1, 2, 3]).unwrap();
-        assert_eq!(store.load_blob(1, "id").unwrap(), Some(vec![1, 2, 3]));
-    }
-
-    #[test]
-    fn transfer_guards_and_space_budget() {
-        assert!(check_session_stopped_for_transfer(true).is_err());
-        assert!(check_session_stopped_for_transfer(false).is_ok());
-        assert!(validate_archive_entry_path("../evil").is_err());
-        assert!(validate_archive_entry_path("sessions/a.json").is_ok());
-
-        assert_eq!(
-            check_db_copy_space(10 * 1024 * 1024, 59 * 1024 * 1024),
-            StorageSpaceStatus::Insufficient {
-                available_bytes: 59 * 1024 * 1024,
-                needed_bytes: 60 * 1024 * 1024,
-            }
-        );
-        assert_eq!(
-            check_db_copy_space(10 * 1024 * 1024, 60 * 1024 * 1024),
-            StorageSpaceStatus::Sufficient
-        );
-    }
-
-    #[test]
-    fn atomic_replace_rejects_sidecar_and_preserves_target_on_verify_error() {
-        let dir = std::env::temp_dir().join(format!("max_rust_storex_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let target = dir.join("app.db");
-        let staged = dir.join("staged.db");
-        std::fs::write(&target, b"OLD_DB").unwrap();
-        std::fs::write(&staged, b"NEW_DB").unwrap();
-
-        // Failing verifier leaves original DB intact.
-        assert!(atomic_replace_db_file(&target, &staged, |_| {
-            Err(ClientError::InvalidArgument("corrupt".to_owned()))
-        })
-        .is_err());
-        assert_eq!(std::fs::read(&target).unwrap(), b"OLD_DB");
-
-        // Staged WAL sidecar rejected.
-        let wal = dir.join("staged.db-wal");
-        std::fs::write(&wal, b"wal").unwrap();
-        assert!(atomic_replace_db_file(&target, &staged, |_| Ok(())).is_err());
-        std::fs::remove_file(&wal).unwrap();
-
-        // Clean swap succeeds.
-        atomic_replace_db_file(&target, &staged, |_| Ok(())).unwrap();
-        assert_eq!(std::fs::read(&target).unwrap(), b"NEW_DB");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(feature = "e2ee")]
-    #[test]
-    fn store_cipher_roundtrip_wrong_key_and_kdf_mismatch() {
-        let p = KdfParams {
-            version: 1,
-            iterations: 100_000,
-            salt: vec![7u8; 16],
-        };
-        let c1 = StoreCipher::from_master_key([1u8; 32], p.clone());
-        let c2 = StoreCipher::from_master_key([2u8; 32], p);
-        let blob = c1.encrypt(b"db-key", b"secret-data").unwrap();
-        assert_eq!(c1.decrypt(b"db-key", &blob).unwrap(), b"secret-data");
-        assert!(c2.decrypt(b"db-key", &blob).is_err());
-        assert!(c1.decrypt(b"other-purpose", &blob).is_err());
-
-        let c_diff = StoreCipher::from_master_key(
-            [1u8; 32],
-            KdfParams {
-                version: 2,
-                iterations: 100_000,
-                salt: vec![7u8; 16],
-            },
-        );
-        let err = c_diff.decrypt(b"db-key", &blob).unwrap_err().to_string();
-        assert!(err.contains("KdfMismatch"));
-    }
-
-    #[test]
-    fn org_01_05_archive_labels_pins_reminders_undo_and_cleanup() {
-        let mut org = LocalChatOrgStore::new();
-        org.set_archived(1, 10, true);
-        org.add_label(1, 10, "work");
-        org.set_favorite(1, 10, true);
-        org.set_local_pins(1, vec![10, 20]);
-        assert!(!org.is_archived(2, 10));
-
-        org.add_reminder(1, 10, 500, 9_999);
-        org.mark_message_deleted(1, 10, 500);
-        let reminders = org.reminders(1);
-        assert!(reminders[0].target_deleted);
-
-        // Undoable delete restores chat from pending delete state.
-        org.mark_delete_pending(1, 20);
-        assert!(org.undo_delete(1, 20));
-        assert!(!org.is_delete_pending(1, 20));
-
-        // Cleanup estimate excludes chats with active outbox items.
-        let est = org.estimate_cleanup(1, 10, 4_096, 2);
-        assert_eq!(est.reclaimable_bytes, 0);
-        assert_eq!(est.skipped_active_outbox_items, 2);
-        let est_clean = org.estimate_cleanup(1, 10, 4_096, 0);
-        assert_eq!(est_clean.reclaimable_bytes, 4_096);
-
-        // Round-trip snapshot survives restart.
-        let snap = org.export_snapshot();
-        let restored = LocalChatOrgStore::from_snapshot(snap);
-        assert!(restored.is_archived(1, 10));
-        assert_eq!(restored.local_pins(1), &[10, 20]);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 0.67.0 · Local chat organization, reminders & cleanup policy (ORG-01..05)
 // ---------------------------------------------------------------------------
@@ -787,5 +660,132 @@ impl LocalChatOrgStore {
                 skipped_active_outbox_items: 0,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_domain_store_passes_contract_suite() {
+        let store = MemoryDomainStore::new();
+        verify_state_store_contract(&store).unwrap();
+        store.record_path(1, "m1", PathBuf::from("a.jpg")).unwrap();
+        assert_eq!(
+            store.lookup_path(1, "m1").unwrap(),
+            Some(PathBuf::from("a.jpg"))
+        );
+        store.save_blob(1, "id", vec![1, 2, 3]).unwrap();
+        assert_eq!(store.load_blob(1, "id").unwrap(), Some(vec![1, 2, 3]));
+    }
+
+    #[test]
+    fn transfer_guards_and_space_budget() {
+        assert!(check_session_stopped_for_transfer(true).is_err());
+        assert!(check_session_stopped_for_transfer(false).is_ok());
+        assert!(validate_archive_entry_path("../evil").is_err());
+        assert!(validate_archive_entry_path("sessions/a.json").is_ok());
+
+        assert_eq!(
+            check_db_copy_space(10 * 1024 * 1024, 59 * 1024 * 1024),
+            StorageSpaceStatus::Insufficient {
+                available_bytes: 59 * 1024 * 1024,
+                needed_bytes: 60 * 1024 * 1024,
+            }
+        );
+        assert_eq!(
+            check_db_copy_space(10 * 1024 * 1024, 60 * 1024 * 1024),
+            StorageSpaceStatus::Sufficient
+        );
+    }
+
+    #[test]
+    fn atomic_replace_rejects_sidecar_and_preserves_target_on_verify_error() {
+        let dir = std::env::temp_dir().join(format!("max_rust_storex_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("app.db");
+        let staged = dir.join("staged.db");
+        std::fs::write(&target, b"OLD_DB").unwrap();
+        std::fs::write(&staged, b"NEW_DB").unwrap();
+
+        // Failing verifier leaves original DB intact.
+        assert!(atomic_replace_db_file(&target, &staged, |_| {
+            Err(ClientError::InvalidArgument("corrupt".to_owned()))
+        })
+        .is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"OLD_DB");
+
+        // Staged WAL sidecar rejected.
+        let wal = dir.join("staged.db-wal");
+        std::fs::write(&wal, b"wal").unwrap();
+        assert!(atomic_replace_db_file(&target, &staged, |_| Ok(())).is_err());
+        std::fs::remove_file(&wal).unwrap();
+
+        // Clean swap succeeds.
+        atomic_replace_db_file(&target, &staged, |_| Ok(())).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"NEW_DB");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "e2ee")]
+    #[test]
+    fn store_cipher_roundtrip_wrong_key_and_kdf_mismatch() {
+        let p = KdfParams {
+            version: 1,
+            iterations: 100_000,
+            salt: vec![7u8; 16],
+        };
+        let c1 = StoreCipher::from_master_key([1u8; 32], p.clone());
+        let c2 = StoreCipher::from_master_key([2u8; 32], p);
+        let blob = c1.encrypt(b"db-key", b"secret-data").unwrap();
+        assert_eq!(c1.decrypt(b"db-key", &blob).unwrap(), b"secret-data");
+        assert!(c2.decrypt(b"db-key", &blob).is_err());
+        assert!(c1.decrypt(b"other-purpose", &blob).is_err());
+
+        let c_diff = StoreCipher::from_master_key(
+            [1u8; 32],
+            KdfParams {
+                version: 2,
+                iterations: 100_000,
+                salt: vec![7u8; 16],
+            },
+        );
+        let err = c_diff.decrypt(b"db-key", &blob).unwrap_err().to_string();
+        assert!(err.contains("KdfMismatch"));
+    }
+
+    #[test]
+    fn org_01_05_archive_labels_pins_reminders_undo_and_cleanup() {
+        let mut org = LocalChatOrgStore::new();
+        org.set_archived(1, 10, true);
+        org.add_label(1, 10, "work");
+        org.set_favorite(1, 10, true);
+        org.set_local_pins(1, vec![10, 20]);
+        assert!(!org.is_archived(2, 10));
+
+        org.add_reminder(1, 10, 500, 9_999);
+        org.mark_message_deleted(1, 10, 500);
+        let reminders = org.reminders(1);
+        assert!(reminders[0].target_deleted);
+
+        // Undoable delete restores chat from pending delete state.
+        org.mark_delete_pending(1, 20);
+        assert!(org.undo_delete(1, 20));
+        assert!(!org.is_delete_pending(1, 20));
+
+        // Cleanup estimate excludes chats with active outbox items.
+        let est = org.estimate_cleanup(1, 10, 4_096, 2);
+        assert_eq!(est.reclaimable_bytes, 0);
+        assert_eq!(est.skipped_active_outbox_items, 2);
+        let est_clean = org.estimate_cleanup(1, 10, 4_096, 0);
+        assert_eq!(est_clean.reclaimable_bytes, 4_096);
+
+        // Round-trip snapshot survives restart.
+        let snap = org.export_snapshot();
+        let restored = LocalChatOrgStore::from_snapshot(snap);
+        assert!(restored.is_archived(1, 10));
+        assert_eq!(restored.local_pins(1), &[10, 20]);
     }
 }
