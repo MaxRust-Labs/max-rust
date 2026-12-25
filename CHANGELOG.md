@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.58.0
+
+- **QUEUEPERF-01–QUEUEPERF-05 (`max-client::outbox`):** Replaced `ScheduledSendQueue`'s `Vec` (sort-on-every-insert, full-realloc `drain_due`) with per-account `BTreeMap<(i64, u64), Vec<ScheduledSendItem>>` preserving exact `(send_at_ms, id)` FIFO order (including duplicate keys and `u64::MAX`), isolating accounts, and removing empty account buckets after draining.
+
 ## 0.57.0
 
 - **EVENTPERF-01–EVENTPERF-05 (`max-client::runtime`):** Avoided cloning `notif.message` / `notif.chat` and constructing `Update` payloads on `IncomingMessage` and `MessageEdited` when `updates_tx.receiver_count() == 0` (moving directly into `DbWriteOp` when SQLite is active), and moved `notif.message` directly into `Update::MessageEdited` when sending to subscribers. Preserves bounded queues, ACK/event ordering, lag signaling, reconnects, and clean shutdown.
