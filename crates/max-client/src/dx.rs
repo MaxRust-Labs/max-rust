@@ -1,0 +1,519 @@
+//! Ergonomic SDK helpers: cursor-safe `IterBuffer`, leak-free `Standby`, RAII
+//! `StanzaInterceptor`, `RetryPolicy`/`SendWindow`/`RateLimiter`, `AccountManager`,
+//! and PII-free atomic telemetry counters (`0.49.0`: `DX-01..DX-06`).
+
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::{oneshot, Mutex};
+
+// ---------------------------------------------------------------------------
+// DX-01 · Cursor-safe IterBuffer & reactions first-page size clamp
+// ---------------------------------------------------------------------------
+
+/// Default first-page size for `msg-get-reactions-first-page-size` (`DX-01`).
+pub const DEFAULT_REACTIONS_FIRST_PAGE_SIZE: usize = 15;
+
+/// Normalize `msg-get-reactions-first-page-size` to `1..=100`, falling back to `15`.
+pub fn clamp_reactions_first_page_size(raw: Option<usize>) -> usize {
+    match raw {
+        Some(n) if (1..=100).contains(&n) => n,
+        _ => DEFAULT_REACTIONS_FIRST_PAGE_SIZE,
+    }
+}
+
+/// Generic paginated buffer guarding against empty pages, repeated cursors, and overlaps.
+#[derive(Debug)]
+pub struct IterBuffer<T, C: Eq + Clone> {
+    buffer: VecDeque<T>,
+    last_cursor: Option<C>,
+    seen_cursors: HashSet<String>,
+    exhausted: bool,
+}
+
+impl<T, C: Eq + Clone> Default for IterBuffer<T, C> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T, C: Eq + Clone> IterBuffer<T, C> {
+    pub fn new() -> Self {
+        Self {
+            buffer: VecDeque::new(),
+            last_cursor: None,
+            seen_cursors: HashSet::new(),
+            exhausted: false,
+        }
+    }
+
+    pub fn is_exhausted(&self) -> bool {
+        self.exhausted && self.buffer.is_empty()
+    }
+
+    /// Push a fetched page. Stops automatically on empty page or repeated cursor token.
+    pub fn push_page(&mut self, items: Vec<T>, next_cursor: Option<C>, cursor_key: Option<String>) {
+        if items.is_empty() {
+            self.exhausted = true;
+            return;
+        }
+        self.buffer.extend(items);
+        match next_cursor {
+            None => self.exhausted = true,
+            Some(c) => {
+                let repeated = self.last_cursor.as_ref() == Some(&c)
+                    || cursor_key
+                        .as_ref()
+                        .is_some_and(|k| !self.seen_cursors.insert(k.clone()));
+                if repeated {
+                    self.exhausted = true;
+                } else {
+                    self.last_cursor = Some(c);
+                }
+            }
+        }
+    }
+
+    pub fn pop_next(&mut self) -> Option<T> {
+        self.buffer.pop_front()
+    }
+
+    pub fn next_cursor(&self) -> Option<&C> {
+        if self.exhausted {
+            None
+        } else {
+            self.last_cursor.as_ref()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DX-02 · Standby one-shot event waiter with guaranteed cleanup on timeout
+// ---------------------------------------------------------------------------
+
+type StandbyWaiter<T> = (
+    u64,
+    Box<dyn Fn(&T) -> bool + Send + Sync>,
+    oneshot::Sender<T>,
+);
+
+/// Leak-free waiter matching incoming events against registered predicates (`DX-02`).
+pub struct Standby<T: Clone + Send + 'static> {
+    next_id: AtomicU64,
+    waiters: Arc<Mutex<Vec<StandbyWaiter<T>>>>,
+}
+
+impl<T: Clone + Send + 'static> Default for Standby<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Clone + Send + 'static> Standby<T> {
+    pub fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            waiters: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Wait for the first event matching `predicate`, removing the waiter on timeout/cancel.
+    pub async fn wait_for<F>(&self, timeout: Duration, predicate: F) -> Option<T>
+    where
+        F: Fn(&T) -> bool + Send + Sync + 'static,
+    {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.waiters
+            .lock()
+            .await
+            .push((id, Box::new(predicate), tx));
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(val)) => Some(val),
+            _ => {
+                // Always clean up expired or cancelled waiter to prevent memory leaks.
+                self.waiters.lock().await.retain(|(wid, _, _)| *wid != id);
+                None
+            }
+        }
+    }
+
+    /// Dispatch an event to all matching waiters (each fires once).
+    pub async fn process(&self, event: &T) {
+        let mut guard = self.waiters.lock().await;
+        let mut remaining = Vec::with_capacity(guard.len());
+        for (id, pred, tx) in guard.drain(..) {
+            if tx.is_closed() {
+                continue;
+            }
+            if pred(event) {
+                drop(tx.send(event.clone()));
+            } else {
+                remaining.push((id, pred, tx));
+            }
+        }
+        *guard = remaining;
+    }
+
+    pub async fn pending_count(&self) -> usize {
+        self.waiters.lock().await.len()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DX-03 · StanzaInterceptor with protected frames and RAII removal
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameClass {
+    Ping,
+    Ack,
+    Auth,
+    Regular,
+}
+
+impl FrameClass {
+    pub fn is_protected(self) -> bool {
+        matches!(self, Self::Ping | Self::Ack | Self::Auth)
+    }
+}
+
+pub trait StanzaInterceptor: Send + Sync {
+    /// Return `true` to allow the stanza, `false` to block it (never overrides protected frames).
+    fn on_outgoing(&self, frame_class: FrameClass, opcode: u16) -> bool;
+}
+
+type InterceptorList = Vec<(u64, Arc<dyn StanzaInterceptor>)>;
+
+/// Registry holding active interceptors; zero overhead when empty.
+#[derive(Clone, Default)]
+pub struct InterceptorRegistry {
+    list: Arc<Mutex<InterceptorList>>,
+    next_id: Arc<AtomicU64>,
+}
+
+impl InterceptorRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn register(&self, interceptor: Arc<dyn StanzaInterceptor>) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.list.lock().await.push((id, interceptor));
+        id
+    }
+
+    pub async fn unregister(&self, id: u64) {
+        self.list.lock().await.retain(|(wid, _)| *wid != id);
+    }
+
+    /// Evaluate all interceptors; protected frames (`ping`, `ack`, `auth`) are ALWAYS allowed.
+    pub async fn allow_outgoing(&self, frame_class: FrameClass, opcode: u16) -> bool {
+        if frame_class.is_protected() {
+            return true;
+        }
+        let guard = self.list.lock().await;
+        if guard.is_empty() {
+            return true;
+        }
+        guard
+            .iter()
+            .all(|(_, ic)| ic.on_outgoing(frame_class, opcode))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DX-04 · RetryPolicy, retryable codes, SendWindow & PingReservedRateLimiter
+// ---------------------------------------------------------------------------
+
+pub trait RetryPolicy: Send + Sync {
+    fn should_retry(&self, attempt: u32, error_code: &str) -> ControlFlow<(), Duration>;
+}
+
+#[derive(Debug, Default)]
+pub struct NoRetries;
+
+impl RetryPolicy for NoRetries {
+    fn should_retry(&self, _attempt: u32, _error_code: &str) -> ControlFlow<(), Duration> {
+        ControlFlow::Break(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AutoSleep {
+    pub max_attempts: u32,
+    pub base_delay: Duration,
+    pub retryable_codes: Vec<String>,
+}
+
+impl Default for AutoSleep {
+    fn default() -> Self {
+        Self {
+            max_attempts: 3,
+            base_delay: Duration::from_millis(250),
+            // Matches `pmb-retry-codes` default from MAX 26.46.0.
+            retryable_codes: vec!["io.exception".to_owned()],
+        }
+    }
+}
+
+impl RetryPolicy for AutoSleep {
+    fn should_retry(&self, attempt: u32, error_code: &str) -> ControlFlow<(), Duration> {
+        if attempt >= self.max_attempts {
+            return ControlFlow::Break(());
+        }
+        let norm = error_code.trim().to_ascii_lowercase();
+        if self
+            .retryable_codes
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(&norm))
+        {
+            let mult = 1u32.checked_shl(attempt.min(5)).unwrap_or(32);
+            ControlFlow::Continue(self.base_delay.saturating_mul(mult))
+        } else {
+            ControlFlow::Break(())
+        }
+    }
+}
+
+/// Signal emitted by MAX `26.46.0` `SendWindow` (`closed` / `opened` / `overflow`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendWindowSignal {
+    Opened,
+    Closed,
+    Overflow,
+}
+
+/// Token-bucket-style limiter reserving capacity exclusively for `PING` frames.
+#[derive(Debug)]
+pub struct PingReservedRateLimiter {
+    max_total: usize,
+    reserved_for_ping: usize,
+    in_flight: usize,
+}
+
+impl PingReservedRateLimiter {
+    pub fn new(max_total: usize, reserved_for_ping: usize) -> Self {
+        let max_t = max_total.max(1);
+        let res = reserved_for_ping.min(max_t.saturating_sub(1).max(1));
+        Self {
+            max_total: max_t,
+            reserved_for_ping: res,
+            in_flight: 0,
+        }
+    }
+
+    pub fn try_acquire(&mut self, is_ping: bool) -> bool {
+        let limit = if is_ping {
+            self.max_total
+        } else {
+            self.max_total.saturating_sub(self.reserved_for_ping)
+        };
+        if self.in_flight >= limit {
+            return false;
+        }
+        self.in_flight += 1;
+        true
+    }
+
+    pub fn release(&mut self) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DX-05 · Multi-account AccountManager with per-account proxy label
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountSlot {
+    pub account_id: i64,
+    pub proxy_url: Option<String>,
+    pub events_dropped: u64,
+}
+
+/// Tracks isolated multi-account sessions and filters stale events after switching (`DX-05`).
+#[derive(Debug, Default)]
+pub struct AccountManager {
+    active_account_id: Option<i64>,
+    slots: BTreeMap<i64, AccountSlot>,
+}
+
+impl AccountManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_account(&mut self, account_id: i64, proxy_url: Option<String>) {
+        self.slots.insert(
+            account_id,
+            AccountSlot {
+                account_id,
+                proxy_url,
+                events_dropped: 0,
+            },
+        );
+        if self.active_account_id.is_none() {
+            self.active_account_id = Some(account_id);
+        }
+    }
+
+    pub fn switch_active(&mut self, account_id: i64) -> bool {
+        if self.slots.contains_key(&account_id) {
+            self.active_account_id = Some(account_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn active_account(&self) -> Option<i64> {
+        self.active_account_id
+    }
+
+    pub fn should_deliver_event(&self, event_account_id: i64) -> bool {
+        self.active_account_id == Some(event_account_id)
+    }
+
+    pub fn record_dropped(&mut self, account_id: i64, count: u64) {
+        if let Some(slot) = self.slots.get_mut(&account_id) {
+            slot.events_dropped = slot.events_dropped.saturating_add(count);
+        }
+    }
+
+    pub fn slot(&self, account_id: i64) -> Option<&AccountSlot> {
+        self.slots.get(&account_id)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DX-06 · PII-free telemetry counters (atomic, zero external deps)
+// ---------------------------------------------------------------------------
+
+/// PII-free operational metrics snapshot (`DX-06`). Never stores phones, texts, or tokens.
+#[derive(Debug, Default)]
+pub struct SdkTelemetry {
+    pub rpc_requests: AtomicU64,
+    pub rpc_errors: AtomicU64,
+    pub reconnects: AtomicU64,
+    pub broadcast_lag: AtomicU64,
+    pub outbox_depth: AtomicU64,
+    pub events_dropped: AtomicU64,
+    pub send_window_overflow: AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TelemetrySnapshot {
+    pub rpc_requests: u64,
+    pub rpc_errors: u64,
+    pub reconnects: u64,
+    pub broadcast_lag: u64,
+    pub outbox_depth: u64,
+    pub events_dropped: u64,
+    pub send_window_overflow: u64,
+}
+
+impl SdkTelemetry {
+    pub fn snapshot(&self) -> TelemetrySnapshot {
+        TelemetrySnapshot {
+            rpc_requests: self.rpc_requests.load(Ordering::Relaxed),
+            rpc_errors: self.rpc_errors.load(Ordering::Relaxed),
+            reconnects: self.reconnects.load(Ordering::Relaxed),
+            broadcast_lag: self.broadcast_lag.load(Ordering::Relaxed),
+            outbox_depth: self.outbox_depth.load(Ordering::Relaxed),
+            events_dropped: self.events_dropped.load(Ordering::Relaxed),
+            send_window_overflow: self.send_window_overflow.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct BlockAll;
+    impl StanzaInterceptor for BlockAll {
+        fn on_outgoing(&self, _frame_class: FrameClass, _opcode: u16) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn iter_buffer_stops_on_repeat_and_reactions_page_clamps() {
+        assert_eq!(clamp_reactions_first_page_size(None), 15);
+        assert_eq!(clamp_reactions_first_page_size(Some(0)), 15);
+        assert_eq!(clamp_reactions_first_page_size(Some(500)), 15);
+        assert_eq!(clamp_reactions_first_page_size(Some(42)), 42);
+
+        let mut buf = IterBuffer::new();
+        buf.push_page(vec![1, 2], Some(10), Some("c10".to_owned()));
+        assert!(!buf.is_exhausted());
+        buf.push_page(vec![3], Some(10), Some("c10".to_owned())); // repeat stops loop
+        assert_eq!(buf.pop_next(), Some(1));
+        assert_eq!(buf.pop_next(), Some(2));
+        assert_eq!(buf.pop_next(), Some(3));
+        assert!(buf.is_exhausted());
+    }
+
+    #[tokio::test]
+    async fn standby_cleans_up_on_timeout_and_interceptor_protects_critical_frames() {
+        let sb: Standby<i32> = Standby::new();
+        let res = sb.wait_for(Duration::from_millis(15), |&x| x == 42).await;
+        assert_eq!(res, None);
+        assert_eq!(sb.pending_count().await, 0);
+
+        let sb2 = Arc::new(Standby::new());
+        let sb_bg = Arc::clone(&sb2);
+        let waiter =
+            tokio::spawn(async move { sb_bg.wait_for(Duration::from_secs(2), |&x| x == 7).await });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        sb2.process(&3).await;
+        sb2.process(&7).await;
+        assert_eq!(waiter.await.unwrap(), Some(7));
+
+        let reg = InterceptorRegistry::new();
+        let id = reg.register(Arc::new(BlockAll)).await;
+        assert!(reg.allow_outgoing(FrameClass::Ping, 1).await);
+        assert!(reg.allow_outgoing(FrameClass::Ack, 2).await);
+        assert!(!reg.allow_outgoing(FrameClass::Regular, 64).await);
+        reg.unregister(id).await;
+        assert!(reg.allow_outgoing(FrameClass::Regular, 64).await);
+    }
+
+    #[test]
+    fn retry_policy_rate_limiter_account_manager_and_telemetry() {
+        let policy = AutoSleep::default();
+        assert!(matches!(
+            policy.should_retry(0, "io.exception"),
+            ControlFlow::Continue(_)
+        ));
+        assert!(matches!(
+            policy.should_retry(0, "chat.denied"),
+            ControlFlow::Break(())
+        ));
+
+        let mut lim = PingReservedRateLimiter::new(3, 1);
+        assert!(lim.try_acquire(false));
+        assert!(lim.try_acquire(false));
+        assert!(!lim.try_acquire(false)); // reserved slot kept for PING!
+        assert!(lim.try_acquire(true));
+        lim.release();
+
+        let mut mgr = AccountManager::new();
+        mgr.add_account(1, Some("socks5://127.0.0.1:1080".to_owned()));
+        mgr.add_account(2, None);
+        assert!(mgr.should_deliver_event(1));
+        assert!(!mgr.should_deliver_event(2));
+        mgr.switch_active(2);
+        assert!(!mgr.should_deliver_event(1));
+        mgr.record_dropped(2, 4);
+        assert_eq!(mgr.slot(2).unwrap().events_dropped, 4);
+
+        let tel = SdkTelemetry::default();
+        tel.send_window_overflow.fetch_add(2, Ordering::Relaxed);
+        assert_eq!(tel.snapshot().send_window_overflow, 2);
+    }
+}

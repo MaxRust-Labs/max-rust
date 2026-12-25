@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.50.0
+
+- **CMT-01–CMT-05 (`max-client::comments`):** Added thread-scoped `CommentThreadStore` keyed by `(account_id, chat_id, post_id, comment_id)` supporting single-comment lookup (`get_comment`), thread-validated optimistic editing with exact rollback on `PermissionDenied`, typed deletion refusal without mutating state, revision-checked reactions, and `apply_server_push` preventing stale push/response reordering or resurrecting deleted comments. SQLite schema stays at v7.
+
+## 0.49.0
+
+- **DX-01–DX-06 (`max-client::dx`):** Added cursor-safe `IterBuffer` + `clamp_reactions_first_page_size` (`1..=100`, default `15`), leak-free `Standby` event waiter (auto-cleanup on timeout/cancel), `StanzaInterceptor` / `InterceptorRegistry` protecting `Ping`/`Ack`/`Auth` frames, `RetryPolicy` (`NoRetries` / `AutoSleep` with default retryable `["io.exception"]`), `SendWindowSignal`, `PingReservedRateLimiter`, multi-account `AccountManager` (per-account proxy slot, active-account event filtering, `events_dropped`), and PII-free atomic `SdkTelemetry`. SQLite schema stays at v7.
+
+## 0.48.0
+
+- **TEXT-01–TEXT-05 (`max-client::text_tools`):** Added `parse_markdown`, `parse_html`, and `escape_html` computing exact UTF-16 entity offsets (verified on emoji surrogate pairs and Cyrillic), `MSG_SEND_ATTACHES_FIELD` (`"attaches"`) vs `MSG_EDIT_ATTACHMENTS_FIELD` (`"attachments"`) constants, `format_mention` and safe bounded `parse_vcard`, pre-flight validators (`validate_message_text`, `validate_chat_title`, `validate_bot_commands_count` max `32`, `validate_start_payload` max `128`, `validate_album_size` max `10`), and `EventKind` bitmask filter. SQLite schema stays at v7.
+
+## 0.47.0
+
+- **E2EEX-01–E2EEX-06 (`max-client::e2ee_v2`, gated by `feature = "e2ee"`):** Added transactional `RatchetSession` (separate `MAX_ADVANCE = 65_536` and `MAX_SKIP = 256` bounds, state advances only after AEAD success, replay protection, volatile zeroize on `Drop`), `OfferBinding` binding `(version, chat_id, from_id, to_id)` into AAD, `PeerIdentityPin` & symmetric 6-digit `compute_sas_code`, chunked `encrypt_attachment_chunk`/`decrypt_attachment_chunk`, `import_with_force_dh`, `PqHybridMode` X-Wing capability boundary, and `SFrameCipher` call media-frame encryption hook with replay/AAD negative checks. SQLite schema stays at v7.
+
+## 0.46.0
+
+- **STOREX-01–STOREX-06 (`max-client::storage_ext`):** Added modular `StateStore`, `MediaStore`, `CryptoStore` traits with `MemoryDomainStore` and reusable `verify_state_store_contract`; feature-gated (`e2ee`) `StoreCipher` (ChaCha20-Poly1305 + HKDF-SHA256 subkeys, volatile zeroize on `Drop`, explicit `KdfMismatch` error); stop-before-export/import and archive path-traversal guards; 50 MiB `VACUUM INTO` free-space check (`check_db_copy_space`); and `atomic_replace_db_file` with stale `-wal`/`-shm` rejection and rollback. SQLite schema stays at v7.
+
 ## 0.45.0
 
 - **STATE-01–STATE-05 (`max-client::client_state`):** Added `GhostReadStore` / `PrivacyReadPolicy` separating `ghost_mode` (presence) and `anti_read` (auto `CHAT_MARK 50`), supporting `15 -> 0 -> 3` local unread tracking, explicit `reveal`/`reveal_all`, and `ReadGateDecision::RequireExplicitReveal` for implicit reveals such as poll voting; local-only `DraftStore` isolated by `(account_id, chat_id, post_id)` with deduplication, account switch memory wipe, and account deletion purge (no speculative draft opcodes); deferred `ChatScrollMemory` (`flush_on_close`); `MessageRanges` coverage algebra (`covers_window`, `coverage_of_fetch`, `clip_older`, `clip_newer`, `clip_around`) and `should_confirm_remote_delete` enforcing the 2-minute `HISTORY_SETTLE_WINDOW_MS`; and pure-Rust FTS5 helpers (`build_fts5_prefix_query`, `should_rank_fts5_query` with `MIN_RANKED_TERM_LEN = 3`, `chunk_ids_for_hydration` with `900`). SQLite schema stays at v7.

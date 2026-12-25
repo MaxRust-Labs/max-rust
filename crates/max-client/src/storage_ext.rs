@@ -1,0 +1,575 @@
+//! Modular storage traits (`StateStore`, `MediaStore`, `CryptoStore`), `StoreCipher`
+//! (ChaCha20-Poly1305 + HKDF-SHA256 behind `e2ee`), stop-before-export/import guard,
+//! 50 MiB `VACUUM INTO` space check, and atomic DB replacement with rollback
+//! (`0.46.0`: `STOREX-01..STOREX-06`).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::RwLock;
+
+use crate::error::ClientError;
+
+/// Required free-space safety margin before `VACUUM INTO` or DB copy (`STOREX-05`: 50 MiB).
+pub const DB_COPY_RESERVE_BYTES: u64 = 50 * 1024 * 1024;
+
+// ---------------------------------------------------------------------------
+// STOREX-01 · Modular storage traits compatible with existing SessionStore
+// ---------------------------------------------------------------------------
+
+/// Key-value state store isolated by `(account_id, namespace, key)` (`STOREX-01`).
+pub trait StateStore: Send + Sync {
+    fn get_bytes(
+        &self,
+        account_id: i64,
+        namespace: &str,
+        key: &str,
+    ) -> Result<Option<Vec<u8>>, ClientError>;
+    fn put_bytes(
+        &self,
+        account_id: i64,
+        namespace: &str,
+        key: &str,
+        value: Vec<u8>,
+    ) -> Result<(), ClientError>;
+    fn delete_bytes(&self, account_id: i64, namespace: &str, key: &str) -> Result<(), ClientError>;
+    fn purge_account(&self, account_id: i64) -> Result<usize, ClientError>;
+}
+
+/// Media index/metadata store trait (`STOREX-01`).
+pub trait MediaStore: Send + Sync {
+    fn lookup_path(&self, account_id: i64, media_id: &str) -> Result<Option<PathBuf>, ClientError>;
+    fn record_path(
+        &self,
+        account_id: i64,
+        media_id: &str,
+        path: PathBuf,
+    ) -> Result<(), ClientError>;
+    fn remove_path(&self, account_id: i64, media_id: &str) -> Result<(), ClientError>;
+}
+
+/// Cryptographic key/state persistence trait (`STOREX-01`).
+pub trait CryptoStore: Send + Sync {
+    fn load_blob(&self, account_id: i64, label: &str) -> Result<Option<Vec<u8>>, ClientError>;
+    fn save_blob(&self, account_id: i64, label: &str, data: Vec<u8>) -> Result<(), ClientError>;
+    fn delete_blob(&self, account_id: i64, label: &str) -> Result<(), ClientError>;
+}
+
+type StateMap = BTreeMap<(i64, String, String), Vec<u8>>;
+type MediaMap = BTreeMap<(i64, String), PathBuf>;
+type CryptoMap = BTreeMap<(i64, String), Vec<u8>>;
+
+/// In-memory reference implementation of `StateStore` / `MediaStore` / `CryptoStore`.
+#[derive(Clone, Default)]
+pub struct MemoryDomainStore {
+    state: Arc<RwLock<StateMap>>,
+    media: Arc<RwLock<MediaMap>>,
+    crypto: Arc<RwLock<CryptoMap>>,
+}
+
+impl MemoryDomainStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl StateStore for MemoryDomainStore {
+    fn get_bytes(
+        &self,
+        account_id: i64,
+        namespace: &str,
+        key: &str,
+    ) -> Result<Option<Vec<u8>>, ClientError> {
+        let guard = self
+            .state
+            .try_read()
+            .map_err(|_| ClientError::InvalidArgument("state store lock busy".to_owned()))?;
+        Ok(guard
+            .get(&(account_id, namespace.to_owned(), key.to_owned()))
+            .cloned())
+    }
+
+    fn put_bytes(
+        &self,
+        account_id: i64,
+        namespace: &str,
+        key: &str,
+        value: Vec<u8>,
+    ) -> Result<(), ClientError> {
+        let mut guard = self
+            .state
+            .try_write()
+            .map_err(|_| ClientError::InvalidArgument("state store lock busy".to_owned()))?;
+        guard.insert((account_id, namespace.to_owned(), key.to_owned()), value);
+        Ok(())
+    }
+
+    fn delete_bytes(&self, account_id: i64, namespace: &str, key: &str) -> Result<(), ClientError> {
+        let mut guard = self
+            .state
+            .try_write()
+            .map_err(|_| ClientError::InvalidArgument("state store lock busy".to_owned()))?;
+        guard.remove(&(account_id, namespace.to_owned(), key.to_owned()));
+        Ok(())
+    }
+
+    fn purge_account(&self, account_id: i64) -> Result<usize, ClientError> {
+        let mut guard = self
+            .state
+            .try_write()
+            .map_err(|_| ClientError::InvalidArgument("state store lock busy".to_owned()))?;
+        let before = guard.len();
+        guard.retain(|(acc, _, _), _| *acc != account_id);
+        Ok(before - guard.len())
+    }
+}
+
+impl MediaStore for MemoryDomainStore {
+    fn lookup_path(&self, account_id: i64, media_id: &str) -> Result<Option<PathBuf>, ClientError> {
+        let guard = self
+            .media
+            .try_read()
+            .map_err(|_| ClientError::InvalidArgument("media store lock busy".to_owned()))?;
+        Ok(guard.get(&(account_id, media_id.to_owned())).cloned())
+    }
+
+    fn record_path(
+        &self,
+        account_id: i64,
+        media_id: &str,
+        path: PathBuf,
+    ) -> Result<(), ClientError> {
+        let mut guard = self
+            .media
+            .try_write()
+            .map_err(|_| ClientError::InvalidArgument("media store lock busy".to_owned()))?;
+        guard.insert((account_id, media_id.to_owned()), path);
+        Ok(())
+    }
+
+    fn remove_path(&self, account_id: i64, media_id: &str) -> Result<(), ClientError> {
+        let mut guard = self
+            .media
+            .try_write()
+            .map_err(|_| ClientError::InvalidArgument("media store lock busy".to_owned()))?;
+        guard.remove(&(account_id, media_id.to_owned()));
+        Ok(())
+    }
+}
+
+impl CryptoStore for MemoryDomainStore {
+    fn load_blob(&self, account_id: i64, label: &str) -> Result<Option<Vec<u8>>, ClientError> {
+        let guard = self
+            .crypto
+            .try_read()
+            .map_err(|_| ClientError::InvalidArgument("crypto store lock busy".to_owned()))?;
+        Ok(guard.get(&(account_id, label.to_owned())).cloned())
+    }
+
+    fn save_blob(&self, account_id: i64, label: &str, data: Vec<u8>) -> Result<(), ClientError> {
+        let mut guard = self
+            .crypto
+            .try_write()
+            .map_err(|_| ClientError::InvalidArgument("crypto store lock busy".to_owned()))?;
+        guard.insert((account_id, label.to_owned()), data);
+        Ok(())
+    }
+
+    fn delete_blob(&self, account_id: i64, label: &str) -> Result<(), ClientError> {
+        let mut guard = self
+            .crypto
+            .try_write()
+            .map_err(|_| ClientError::InvalidArgument("crypto store lock busy".to_owned()))?;
+        guard.remove(&(account_id, label.to_owned()));
+        Ok(())
+    }
+}
+
+/// Reusable contract test runner verifying isolation & CRUD on any `StateStore` (`STOREX-04`).
+pub fn verify_state_store_contract(store: &dyn StateStore) -> Result<(), ClientError> {
+    store.put_bytes(1, "ns", "k", b"alpha".to_vec())?;
+    store.put_bytes(2, "ns", "k", b"beta".to_vec())?;
+    if store.get_bytes(1, "ns", "k")? != Some(b"alpha".to_vec()) {
+        return Err(ClientError::InvalidArgument(
+            "account 1 mismatch".to_owned(),
+        ));
+    }
+    if store.get_bytes(2, "ns", "k")? != Some(b"beta".to_vec()) {
+        return Err(ClientError::InvalidArgument(
+            "account 2 mismatch".to_owned(),
+        ));
+    }
+    store.purge_account(1)?;
+    if store.get_bytes(1, "ns", "k")?.is_some() {
+        return Err(ClientError::InvalidArgument(
+            "account 1 not purged".to_owned(),
+        ));
+    }
+    if store.get_bytes(2, "ns", "k")? != Some(b"beta".to_vec()) {
+        return Err(ClientError::InvalidArgument(
+            "account 2 leaked on purge".to_owned(),
+        ));
+    }
+    store.delete_bytes(2, "ns", "k")?;
+    if store.get_bytes(2, "ns", "k")?.is_some() {
+        return Err(ClientError::InvalidArgument(
+            "account 2 delete failed".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// STOREX-02 · At-rest StoreCipher (ChaCha20-Poly1305 + HKDF-SHA256, e2ee gate)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KdfParams {
+    pub version: u8,
+    pub iterations: u32,
+    pub salt: Vec<u8>,
+}
+
+#[cfg(feature = "e2ee")]
+pub struct StoreCipher {
+    master_key: [u8; 32],
+    params: KdfParams,
+}
+
+#[cfg(feature = "e2ee")]
+impl Drop for StoreCipher {
+    fn drop(&mut self) {
+        for byte in &mut self.master_key {
+            // SAFETY: volatile write zeroes key bytes on drop without leaving plaintext key material.
+            unsafe {
+                std::ptr::write_volatile(byte, 0);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "e2ee")]
+impl std::fmt::Debug for StoreCipher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreCipher")
+            .field("master_key", &"[REDACTED]")
+            .field("kdf_version", &self.params.version)
+            .field("iterations", &self.params.iterations)
+            .finish()
+    }
+}
+
+#[cfg(feature = "e2ee")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EncryptedStoreBlob {
+    pub params: KdfParams,
+    pub nonce: [u8; 12],
+    pub ciphertext: Vec<u8>,
+}
+
+#[cfg(feature = "e2ee")]
+impl StoreCipher {
+    pub fn from_master_key(master_key: [u8; 32], params: KdfParams) -> Self {
+        Self { master_key, params }
+    }
+
+    pub fn params(&self) -> &KdfParams {
+        &self.params
+    }
+
+    /// Derive a domain-separated 32-byte subkey via HKDF-SHA256.
+    pub fn derive_subkey(&self, purpose: &[u8]) -> Result<[u8; 32], ClientError> {
+        use hkdf::Hkdf;
+        use sha2::Sha256;
+        let hk = Hkdf::<Sha256>::new(Some(&self.params.salt), &self.master_key);
+        let mut out = [0u8; 32];
+        hk.expand(purpose, &mut out)
+            .map_err(|e| ClientError::InvalidArgument(format!("HKDF expand failed: {e}")))?;
+        Ok(out)
+    }
+
+    pub fn encrypt(
+        &self,
+        purpose: &[u8],
+        plaintext: &[u8],
+    ) -> Result<EncryptedStoreBlob, ClientError> {
+        use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+        use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+        use rand_core::{OsRng, RngCore};
+
+        let subkey = self.derive_subkey(purpose)?;
+        let cipher = ChaCha20Poly1305::new((&subkey).into());
+        let mut nonce_bytes = [0u8; 12];
+        OsRng.fill_bytes(&mut nonce_bytes);
+        let ciphertext = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: plaintext,
+                    aad: purpose,
+                },
+            )
+            .map_err(|e| ClientError::InvalidArgument(format!("store encrypt failed: {e}")))?;
+        Ok(EncryptedStoreBlob {
+            params: self.params.clone(),
+            nonce: nonce_bytes,
+            ciphertext,
+        })
+    }
+
+    pub fn decrypt(
+        &self,
+        purpose: &[u8],
+        blob: &EncryptedStoreBlob,
+    ) -> Result<Vec<u8>, ClientError> {
+        use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+        use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+
+        if blob.params != self.params {
+            return Err(ClientError::InvalidArgument(
+                "KdfMismatch: stored KDF parameters differ from current cipher".to_owned(),
+            ));
+        }
+        let subkey = self.derive_subkey(purpose)?;
+        let cipher = ChaCha20Poly1305::new((&subkey).into());
+        cipher
+            .decrypt(
+                Nonce::from_slice(&blob.nonce),
+                Payload {
+                    msg: &blob.ciphertext,
+                    aad: purpose,
+                },
+            )
+            .map_err(|_| {
+                ClientError::InvalidArgument(
+                    "store decryption failed (wrong key or tampered)".to_owned(),
+                )
+            })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// STOREX-03 · Stop-before-export / import guard
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferGuardError {
+    SessionStillActive,
+    InvalidArchiveEntry,
+}
+
+/// Validates safe stop-before-export/import invariants (`STOREX-03`).
+pub fn check_session_stopped_for_transfer(is_connected: bool) -> Result<(), ClientError> {
+    if is_connected {
+        return Err(ClientError::InvalidArgument(
+            "session must be stopped before export or import".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Reject archive member paths containing traversal segments or absolute prefixes.
+pub fn validate_archive_entry_path(entry: &str) -> Result<(), ClientError> {
+    if entry.is_empty()
+        || entry.starts_with('/')
+        || entry.starts_with('\\')
+        || entry.contains("..")
+        || entry.contains(':')
+    {
+        return Err(ClientError::InvalidArgument(
+            "unsafe archive entry path rejected".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// STOREX-05 · Free-space check for VACUUM INTO / DB copy (50 MiB reserve)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageSpaceStatus {
+    Sufficient,
+    Insufficient {
+        available_bytes: u64,
+        needed_bytes: u64,
+    },
+}
+
+pub fn check_db_copy_space(db_size_bytes: u64, available_bytes: u64) -> StorageSpaceStatus {
+    let needed_bytes = db_size_bytes.saturating_add(DB_COPY_RESERVE_BYTES);
+    if available_bytes >= needed_bytes {
+        StorageSpaceStatus::Sufficient
+    } else {
+        StorageSpaceStatus::Insufficient {
+            available_bytes,
+            needed_bytes,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// STOREX-06 · Atomic DB replacement with sidecar hygiene & rollback
+// ---------------------------------------------------------------------------
+
+/// Safely replace `target_db` with verified `staged_db` after callers stopped writes
+/// and closed connections (`STOREX-06`). Rejects stale `-wal`/`-shm` files on the staged copy,
+/// verifies integrity via `verify_fn`, syncs the copy, backups `target_db`, and rolls back on error.
+pub fn atomic_replace_db_file<F>(
+    target_db: &Path,
+    staged_db: &Path,
+    verify_fn: F,
+) -> Result<(), ClientError>
+where
+    F: FnOnce(&Path) -> Result<(), ClientError>,
+{
+    if !staged_db.exists() {
+        return Err(ClientError::InvalidArgument(
+            "staged DB file does not exist".to_owned(),
+        ));
+    }
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = PathBuf::from(format!("{}{}", staged_db.display(), suffix));
+        if sidecar.exists() {
+            return Err(ClientError::InvalidArgument(format!(
+                "staged DB has uncheckpointed sidecar {}",
+                sidecar.display()
+            )));
+        }
+    }
+    verify_fn(staged_db)?;
+
+    // Ensure staged data is flushed to disk before swapping (read+write required for sync_all on Windows).
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(staged_db)
+        .map_err(|e| ClientError::InvalidArgument(format!("open staged DB failed: {e}")))?;
+    f.sync_all()
+        .map_err(|e| ClientError::InvalidArgument(format!("sync staged DB failed: {e}")))?;
+    drop(f);
+
+    let backup = PathBuf::from(format!("{}.bak", target_db.display()));
+    let had_target = target_db.exists();
+    if had_target {
+        std::fs::rename(target_db, &backup)
+            .map_err(|e| ClientError::InvalidArgument(format!("backup target DB failed: {e}")))?;
+    }
+
+    // Remove stale target sidecars so old WAL/SHM never mix with the replaced DB.
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = PathBuf::from(format!("{}{}", target_db.display(), suffix));
+        if sidecar.exists() {
+            drop(std::fs::remove_file(sidecar));
+        }
+    }
+
+    if let Err(err) = std::fs::rename(staged_db, target_db) {
+        if had_target && backup.exists() {
+            drop(std::fs::rename(&backup, target_db));
+        }
+        return Err(ClientError::InvalidArgument(format!(
+            "atomic DB swap failed (rolled back): {err}"
+        )));
+    }
+    if backup.exists() {
+        drop(std::fs::remove_file(&backup));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_domain_store_passes_contract_suite() {
+        let store = MemoryDomainStore::new();
+        verify_state_store_contract(&store).unwrap();
+        store.record_path(1, "m1", PathBuf::from("a.jpg")).unwrap();
+        assert_eq!(
+            store.lookup_path(1, "m1").unwrap(),
+            Some(PathBuf::from("a.jpg"))
+        );
+        store.save_blob(1, "id", vec![1, 2, 3]).unwrap();
+        assert_eq!(store.load_blob(1, "id").unwrap(), Some(vec![1, 2, 3]));
+    }
+
+    #[test]
+    fn transfer_guards_and_space_budget() {
+        assert!(check_session_stopped_for_transfer(true).is_err());
+        assert!(check_session_stopped_for_transfer(false).is_ok());
+        assert!(validate_archive_entry_path("../evil").is_err());
+        assert!(validate_archive_entry_path("sessions/a.json").is_ok());
+
+        assert_eq!(
+            check_db_copy_space(10 * 1024 * 1024, 59 * 1024 * 1024),
+            StorageSpaceStatus::Insufficient {
+                available_bytes: 59 * 1024 * 1024,
+                needed_bytes: 60 * 1024 * 1024,
+            }
+        );
+        assert_eq!(
+            check_db_copy_space(10 * 1024 * 1024, 60 * 1024 * 1024),
+            StorageSpaceStatus::Sufficient
+        );
+    }
+
+    #[test]
+    fn atomic_replace_rejects_sidecar_and_preserves_target_on_verify_error() {
+        let dir = std::env::temp_dir().join(format!("max_rust_storex_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("app.db");
+        let staged = dir.join("staged.db");
+        std::fs::write(&target, b"OLD_DB").unwrap();
+        std::fs::write(&staged, b"NEW_DB").unwrap();
+
+        // Failing verifier leaves original DB intact.
+        assert!(atomic_replace_db_file(&target, &staged, |_| {
+            Err(ClientError::InvalidArgument("corrupt".to_owned()))
+        })
+        .is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"OLD_DB");
+
+        // Staged WAL sidecar rejected.
+        let wal = dir.join("staged.db-wal");
+        std::fs::write(&wal, b"wal").unwrap();
+        assert!(atomic_replace_db_file(&target, &staged, |_| Ok(())).is_err());
+        std::fs::remove_file(&wal).unwrap();
+
+        // Clean swap succeeds.
+        atomic_replace_db_file(&target, &staged, |_| Ok(())).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"NEW_DB");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "e2ee")]
+    #[test]
+    fn store_cipher_roundtrip_wrong_key_and_kdf_mismatch() {
+        let p = KdfParams {
+            version: 1,
+            iterations: 100_000,
+            salt: vec![7u8; 16],
+        };
+        let c1 = StoreCipher::from_master_key([1u8; 32], p.clone());
+        let c2 = StoreCipher::from_master_key([2u8; 32], p);
+        let blob = c1.encrypt(b"db-key", b"secret-data").unwrap();
+        assert_eq!(c1.decrypt(b"db-key", &blob).unwrap(), b"secret-data");
+        assert!(c2.decrypt(b"db-key", &blob).is_err());
+        assert!(c1.decrypt(b"other-purpose", &blob).is_err());
+
+        let c_diff = StoreCipher::from_master_key(
+            [1u8; 32],
+            KdfParams {
+                version: 2,
+                iterations: 100_000,
+                salt: vec![7u8; 16],
+            },
+        );
+        let err = c_diff.decrypt(b"db-key", &blob).unwrap_err().to_string();
+        assert!(err.contains("KdfMismatch"));
+    }
+}
