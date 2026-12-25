@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.49.0
+
+- **DX-01–DX-06 (`max-client::dx`):** Added cursor-safe `IterBuffer` + `clamp_reactions_first_page_size` (`1..=100`, default `15`), leak-free `Standby` event waiter (auto-cleanup on timeout/cancel), `StanzaInterceptor` / `InterceptorRegistry` protecting `Ping`/`Ack`/`Auth` frames, `RetryPolicy` (`NoRetries` / `AutoSleep` with default retryable `["io.exception"]`), `SendWindowSignal`, `PingReservedRateLimiter`, multi-account `AccountManager` (per-account proxy slot, active-account event filtering, `events_dropped`), and PII-free atomic `SdkTelemetry`. SQLite schema stays at v7.
+
 ## 0.48.0
 
 - **TEXT-01–TEXT-05 (`max-client::text_tools`):** Added `parse_markdown`, `parse_html`, and `escape_html` computing exact UTF-16 entity offsets (verified on emoji surrogate pairs and Cyrillic), `MSG_SEND_ATTACHES_FIELD` (`"attaches"`) vs `MSG_EDIT_ATTACHMENTS_FIELD` (`"attachments"`) constants, `format_mention` and safe bounded `parse_vcard`, pre-flight validators (`validate_message_text`, `validate_chat_title`, `validate_bot_commands_count` max `32`, `validate_start_payload` max `128`, `validate_album_size` max `10`), and `EventKind` bitmask filter. SQLite schema stays at v7.

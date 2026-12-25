@@ -3,6 +3,7 @@ pub mod cache;
 pub mod call_runtime;
 pub mod client_state;
 pub mod config;
+pub mod dx;
 #[cfg(feature = "e2ee")]
 pub mod e2ee;
 #[cfg(feature = "e2ee")]
@@ -64,6 +65,12 @@ pub use client_state::{
     ScrollAnchor, TimeRange, FTS_HYDRATE_CHUNK_SIZE, HISTORY_SETTLE_WINDOW_MS, MIN_RANKED_TERM_LEN,
 };
 pub use config::{ClientConfig, MaxClientBuilder, ResourceProfile};
+pub use dx::{
+    clamp_reactions_first_page_size, AccountManager, AccountSlot, AutoSleep, FrameClass,
+    InterceptorRegistry, IterBuffer, NoRetries, PingReservedRateLimiter, RetryPolicy, SdkTelemetry,
+    SendWindowSignal, Standby, StanzaInterceptor, TelemetrySnapshot,
+    DEFAULT_REACTIONS_FIRST_PAGE_SIZE,
+};
 pub use error::ClientError;
 pub use storage_ext::{
     atomic_replace_db_file, check_db_copy_space, check_session_stopped_for_transfer,
