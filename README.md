@@ -54,11 +54,11 @@ Applications · [MaxCLI](https://github.com/MaxRust-Labs/max-cli) · [MaxGram / 
 
 ### Use the SDK
 
-[MaxRust 0.70.0](CHANGELOG.md) adds [0.66.0 `AddressBookStore` (`BOOK-01–05`), 0.67.0 `LocalChatOrgStore` (`ORG-01–05`), 0.68.0 `SharedContentLibrary` (`LIBRARY-01–05`), 0.69.0 `parse_max_link` (`LINK-01–05`), and 0.70.0 `SyncService` (`SYNC-01–05`)](docs/roadmap/0.70.0.md). The example pins the SDK revision so it also works before the release tag is published.
+[MaxRust 0.75.0](CHANGELOG.md) adds [0.71.0 `TimelineModel` (`TL-01–05`), 0.72.0 `HistoryFocusController` (`FOCUS-01–05`), 0.73.0 `ObservableChatList` (`LIST-01–05`), 0.74.0 `EntityWatcherRegistry` (`WATCH-01–05`), and 0.75.0 `EventJournal` (`INBOX-01–05`)](docs/roadmap/0.75.0.md). The example pins the SDK revision so it also works before the release tag is published.
 
 ```toml
 [dependencies]
-max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.70.0", rev = "45c7f72" }
+max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.75.0", rev = "fa26292" }
 tokio = { version = "1", features = ["full"] }
 ```
 
