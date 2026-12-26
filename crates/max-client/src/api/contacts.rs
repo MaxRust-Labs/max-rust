@@ -298,3 +298,302 @@ impl<'a> ContactsApi<'a> {
             .await
     }
 }
+
+// ---------------------------------------------------------------------------
+// 0.66.0 · Address book normalization, vCard diff & selective sync (BOOK-01..05)
+// ---------------------------------------------------------------------------
+
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AvatarSource {
+    Server,
+    Device,
+    LocalOverride,
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddressBookRecord {
+    pub contact_id: Option<i64>,
+    pub normalized_phone: String,
+    pub server_name: Option<String>,
+    pub local_alias: Option<String>,
+    pub device_name: Option<String>,
+    pub avatar_source: AvatarSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BookMatchKind {
+    Exact { contact_id: i64 },
+    Ambiguous { candidate_ids: Vec<i64> },
+    New,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookDiffEntry {
+    pub key: String,
+    pub normalized_phone: String,
+    pub match_kind: BookMatchKind,
+    pub proposed_name: String,
+    pub approved: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BookApplyResult {
+    Applied {
+        key: String,
+        contact_id: Option<i64>,
+    },
+    SkippedUnapproved {
+        key: String,
+    },
+    PermissionDenied {
+        key: String,
+    },
+    AmbiguousManualReview {
+        key: String,
+        candidate_ids: Vec<i64>,
+    },
+}
+
+pub fn normalize_phone_digits(raw: &str) -> String {
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() == 11 && digits.starts_with('8') {
+        format!("+7{}", &digits[1..])
+    } else if !digits.is_empty() {
+        format!("+{digits}")
+    } else {
+        String::new()
+    }
+}
+
+/// Manages local aliases, device entries, vCard diff and explicit approval before sync.
+#[derive(Debug, Default)]
+pub struct AddressBookStore {
+    by_phone: BTreeMap<String, Vec<AddressBookRecord>>,
+    aliases_by_id: BTreeMap<i64, String>,
+    permission_granted: bool,
+}
+
+impl AddressBookStore {
+    pub fn new(permission_granted: bool) -> Self {
+        Self {
+            by_phone: BTreeMap::new(),
+            aliases_by_id: BTreeMap::new(),
+            permission_granted,
+        }
+    }
+
+    pub fn set_permission(&mut self, granted: bool) {
+        self.permission_granted = granted;
+    }
+
+    pub fn upsert_server_contact(&mut self, contact_id: i64, phone: &str, name: impl Into<String>) {
+        let norm = normalize_phone_digits(phone);
+        let list = self.by_phone.entry(norm.clone()).or_default();
+        if let Some(existing) = list.iter_mut().find(|r| r.contact_id == Some(contact_id)) {
+            existing.server_name = Some(name.into());
+            return;
+        }
+        list.push(AddressBookRecord {
+            contact_id: Some(contact_id),
+            normalized_phone: norm,
+            server_name: Some(name.into()),
+            local_alias: self.aliases_by_id.get(&contact_id).cloned(),
+            device_name: None,
+            avatar_source: AvatarSource::Server,
+        });
+    }
+
+    pub fn set_local_alias(&mut self, contact_id: i64, alias: impl Into<String>) {
+        let alias = alias.into();
+        self.aliases_by_id.insert(contact_id, alias.clone());
+        for list in self.by_phone.values_mut() {
+            for rec in list.iter_mut().filter(|r| r.contact_id == Some(contact_id)) {
+                rec.local_alias = Some(alias.clone());
+            }
+        }
+    }
+
+    pub fn remove_device_entry(&mut self, phone: &str) {
+        let norm = normalize_phone_digits(phone);
+        if let Some(list) = self.by_phone.get_mut(&norm) {
+            for rec in list.iter_mut() {
+                rec.device_name = None;
+            }
+            // Keep server contacts and local aliases intact even when removed from device.
+            list.retain(|r| r.contact_id.is_some() || r.local_alias.is_some());
+        }
+    }
+
+    /// Build a deduplicated diff without auto-merging ambiguous phone matches (`BOOK-02/03`).
+    pub fn diff_vcard_import(&self, entries: &[(String, String)]) -> Vec<BookDiffEntry> {
+        let mut seen = BTreeSet::new();
+        let mut diff = Vec::new();
+        for (raw_phone, name) in entries {
+            let norm = normalize_phone_digits(raw_phone);
+            if norm.is_empty() || !seen.insert(norm.clone()) {
+                continue;
+            }
+            let match_kind = match self.by_phone.get(&norm) {
+                Some(list) if list.len() > 1 => BookMatchKind::Ambiguous {
+                    candidate_ids: list.iter().filter_map(|r| r.contact_id).collect(),
+                },
+                Some(list) if list.len() == 1 => match list[0].contact_id {
+                    Some(id) => BookMatchKind::Exact { contact_id: id },
+                    None => BookMatchKind::New,
+                },
+                _ => BookMatchKind::New,
+            };
+            diff.push(BookDiffEntry {
+                key: norm.clone(),
+                normalized_phone: norm,
+                match_kind,
+                proposed_name: name.clone(),
+                approved: false,
+            });
+        }
+        diff
+    }
+
+    /// Apply only user-approved non-ambiguous entries when permission is granted (`BOOK-04`).
+    pub fn apply_selected(&mut self, diff: &[BookDiffEntry]) -> Vec<BookApplyResult> {
+        let mut out = Vec::with_capacity(diff.len());
+        for entry in diff {
+            if !entry.approved {
+                out.push(BookApplyResult::SkippedUnapproved {
+                    key: entry.key.clone(),
+                });
+                continue;
+            }
+            if !self.permission_granted {
+                out.push(BookApplyResult::PermissionDenied {
+                    key: entry.key.clone(),
+                });
+                continue;
+            }
+            match &entry.match_kind {
+                BookMatchKind::Ambiguous { candidate_ids } => {
+                    out.push(BookApplyResult::AmbiguousManualReview {
+                        key: entry.key.clone(),
+                        candidate_ids: candidate_ids.clone(),
+                    });
+                }
+                BookMatchKind::Exact { contact_id } => {
+                    let list = self
+                        .by_phone
+                        .entry(entry.normalized_phone.clone())
+                        .or_default();
+                    if let Some(rec) = list.iter_mut().find(|r| r.contact_id == Some(*contact_id)) {
+                        rec.device_name = Some(entry.proposed_name.clone());
+                    }
+                    out.push(BookApplyResult::Applied {
+                        key: entry.key.clone(),
+                        contact_id: Some(*contact_id),
+                    });
+                }
+                BookMatchKind::New => {
+                    self.by_phone
+                        .entry(entry.normalized_phone.clone())
+                        .or_default()
+                        .push(AddressBookRecord {
+                            contact_id: None,
+                            normalized_phone: entry.normalized_phone.clone(),
+                            server_name: None,
+                            local_alias: None,
+                            device_name: Some(entry.proposed_name.clone()),
+                            avatar_source: AvatarSource::Device,
+                        });
+                    out.push(BookApplyResult::Applied {
+                        key: entry.key.clone(),
+                        contact_id: None,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    pub fn export_selected_vcard(&self, phones: &[&str]) -> String {
+        let mut out = String::new();
+        for raw in phones {
+            let norm = normalize_phone_digits(raw);
+            if let Some(list) = self.by_phone.get(&norm) {
+                for rec in list {
+                    let display = rec
+                        .local_alias
+                        .as_deref()
+                        .or(rec.server_name.as_deref())
+                        .or(rec.device_name.as_deref())
+                        .unwrap_or("Unknown");
+                    out.push_str(&format!(
+                        "BEGIN:VCARD\nVERSION:3.0\nFN:{display}\nTEL:{}\nEND:VCARD\n",
+                        rec.normalized_phone
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn records_for_phone(&self, phone: &str) -> &[AddressBookRecord] {
+        let norm = normalize_phone_digits(phone);
+        self.by_phone.get(&norm).map(Vec::as_slice).unwrap_or(&[])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn book_01_05_dedups_blocks_ambiguous_merge_and_preserves_alias() {
+        let mut book = AddressBookStore::new(true);
+        book.upsert_server_contact(1, "8 (999) 111-22-33", "Alice");
+        book.upsert_server_contact(2, "+79991112233", "Alice Dup");
+        book.upsert_server_contact(3, "+7 999 444-55-66", "Bob");
+        book.set_local_alias(3, "Bobby");
+
+        let incoming = vec![
+            ("+7 999 111-22-33".into(), "Alice Imported".into()),
+            ("89991112233".into(), "Alice Dup Imported".into()),
+            ("+79994445566".into(), "Bob Device".into()),
+        ];
+        let mut diff = book.diff_vcard_import(&incoming);
+        assert_eq!(diff.len(), 2); // Deduplicated normalized phone
+        assert!(matches!(
+            diff[0].match_kind,
+            BookMatchKind::Ambiguous { .. }
+        ));
+        diff[0].approved = true;
+        diff[1].approved = true;
+
+        let results = book.apply_selected(&diff);
+        assert!(matches!(
+            results[0],
+            BookApplyResult::AmbiguousManualReview { .. }
+        ));
+        assert!(matches!(
+            results[1],
+            BookApplyResult::Applied {
+                contact_id: Some(3),
+                ..
+            }
+        ));
+
+        // Removing device entry preserves server contact and local alias.
+        book.remove_device_entry("+79994445566");
+        let bob = &book.records_for_phone("+79994445566")[0];
+        assert_eq!(bob.local_alias.as_deref(), Some("Bobby"));
+        assert!(bob.device_name.is_none());
+
+        // Permission denied blocks network/device writes.
+        book.set_permission(false);
+        let denied = book.apply_selected(&diff);
+        assert!(matches!(
+            denied[1],
+            BookApplyResult::PermissionDenied { .. }
+        ));
+    }
+}
