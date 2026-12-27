@@ -665,6 +665,101 @@ impl PrivacyApi {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 0.72.0 · History focus, gaps & stale-page cancellation (FOCUS-01..05)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryFocusTarget {
+    Latest,
+    FirstUnread,
+    MessageId(i64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FocusWindow {
+    pub generation: u64,
+    pub target: HistoryFocusTarget,
+    pub anchor_id: Option<i64>,
+    pub item_ids: Vec<i64>,
+    pub gap_before: bool,
+    pub gap_after: bool,
+    pub force_load_around: bool,
+    pub fallback_reason: Option<String>,
+}
+
+/// Manages history navigation windows without sending network read marks (`FOCUS-01..05`).
+#[derive(Debug)]
+pub struct HistoryFocusController {
+    max_window_items: usize,
+    window: FocusWindow,
+}
+
+impl HistoryFocusController {
+    pub fn new(max_window_items: usize) -> Self {
+        Self {
+            max_window_items: max_window_items.max(1),
+            window: FocusWindow {
+                generation: 0,
+                target: HistoryFocusTarget::Latest,
+                anchor_id: None,
+                item_ids: Vec::new(),
+                gap_before: false,
+                gap_after: false,
+                force_load_around: false,
+                fallback_reason: None,
+            },
+        }
+    }
+
+    pub fn focus(
+        &mut self,
+        target: HistoryFocusTarget,
+        is_unsubscribed_public_channel: bool,
+        is_regular_tier: bool,
+    ) -> u64 {
+        self.window.generation = self.window.generation.saturating_add(1);
+        self.window.target = target;
+        self.window.anchor_id = match target {
+            HistoryFocusTarget::MessageId(id) => Some(id),
+            HistoryFocusTarget::Latest | HistoryFocusTarget::FirstUnread => None,
+        };
+        // Per MAX 26.46.0 `chat-history-force-update-uns-pchannels` for `REGULAR`.
+        self.window.force_load_around = is_unsubscribed_public_channel && is_regular_tier;
+        self.window.fallback_reason = None;
+        self.window.generation
+    }
+
+    pub fn requires_force_load_around(&self) -> bool {
+        self.window.force_load_around
+    }
+
+    pub fn apply_window_page(
+        &mut self,
+        generation: u64,
+        mut item_ids: Vec<i64>,
+        gap_before: bool,
+        gap_after: bool,
+        fallback_reason: Option<String>,
+    ) -> bool {
+        if generation != self.window.generation {
+            return false;
+        }
+        if item_ids.len() > self.max_window_items {
+            item_ids.truncate(self.max_window_items);
+        }
+        self.window.item_ids = item_ids;
+        self.window.gap_before = gap_before;
+        self.window.gap_after = gap_after;
+        self.window.fallback_reason = fallback_reason;
+        true
+    }
+
+    pub fn current_window(&self) -> &FocusWindow {
+        &self.window
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -862,5 +957,29 @@ mod tests {
             api.apply_server_update(2, "phone_visibility", "everyone", Some(1), "nobody");
         assert!(matches!(conflict, PrivacyApplyOutcome::Conflict { .. }));
         assert_eq!(api.server_value("phone_visibility"), Some("everyone"));
+    }
+
+    #[test]
+    fn focus_01_05_ignores_stale_pages_and_forces_unsub_public_channel() {
+        let mut ctrl = HistoryFocusController::new(10);
+        let g1 = ctrl.focus(HistoryFocusTarget::MessageId(500), true, true);
+        assert!(ctrl.requires_force_load_around());
+
+        // Switching focus advances generation; late page from g1 is ignored.
+        let g2 = ctrl.focus(HistoryFocusTarget::FirstUnread, false, true);
+        assert_ne!(g1, g2);
+        assert!(!ctrl.apply_window_page(g1, vec![100, 101], true, true, None));
+        assert!(ctrl.apply_window_page(
+            g2,
+            vec![600, 601],
+            true,
+            false,
+            Some("target_deleted".into())
+        ));
+        let w = ctrl.current_window();
+        assert_eq!(w.item_ids, vec![600, 601]);
+        assert!(w.gap_before);
+        assert!(!w.gap_after);
+        assert_eq!(w.fallback_reason.as_deref(), Some("target_deleted"));
     }
 }

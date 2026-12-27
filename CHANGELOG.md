@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.75.0
+
+- **INBOX-01–INBOX-05 (`max-client::update`):** Added optional bounded `EventJournal`, `EventJournalEntry`, `EventJournalSnapshot`, and `JournalReadOutcome` with named per-account cursors, restart recovery via snapshot (SQLite schema unchanged at v7), disabled mode, and explicit `Gap` reporting on eviction or write failure.
+
+## 0.74.0
+
+- **WATCH-01–WATCH-05 (`max-client::comments`):** Added `EntityWatcherRegistry`, `EntityKey`, `EntityState`, and `EntityPresence` with ref-counted observer coalescing, SDK-clock typing/presence expiration, explicit deleted/revoked states, and teardown on last unsubscribe.
+
+## 0.73.0
+
+- **LIST-01–LIST-05 (`max-client::dx`):** Added `ObservableChatList`, `ChatListRow`, and `ChatListFilter` with deterministic pin/timestamp/id ordering, draft-aware previews, revision tracking, and folder/archive filtering.
+
+## 0.72.0
+
+- **FOCUS-01–FOCUS-05 (`max-client::client_state`):** Added `HistoryFocusController`, `HistoryFocusTarget`, and `FocusWindow` with stale-page generation cancellation, explicit gap flags, deleted-target fallback reason, and forced `load_around` for unsubscribed public channels (`REGULAR` in MAX `26.46.0`).
+
+## 0.71.0
+
+- **TL-01–TL-05 (`max-client::cache`):** Added `TimelineModel`, `TimelineItem`, `TimelineDiffOp`, `TimelineDiffBatch`, and `apply_timeline_diff` with atomic `(revision, snapshot)`, identity-preserving `cid` -> `server_id` promotion, and bounded-buffer `Reset` catch-up.
+
 ## 0.70.0
 
 - **SYNC-01–SYNC-05 (`max-client::dx`):** Added `SyncService`, `SyncState`, `SyncSection`, and `SectionReadiness` with local-first restore ordering, per-section readiness/partial-failure reporting, open-chat priority, coalesced sync waiters with cancellation, and epoch reset on account switch.

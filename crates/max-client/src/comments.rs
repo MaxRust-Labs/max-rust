@@ -372,6 +372,124 @@ impl CommentThreadStore {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 0.74.0 · Ref-counted entity watcher & expiring presence (WATCH-01..05)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EntityKey {
+    Profile {
+        account_id: i64,
+        user_id: i64,
+    },
+    Member {
+        account_id: i64,
+        chat_id: i64,
+        user_id: i64,
+    },
+    Chat {
+        account_id: i64,
+        chat_id: i64,
+    },
+    Permissions {
+        account_id: i64,
+        chat_id: i64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntityState {
+    Loading,
+    Ready(String),
+    Missing,
+    Deleted,
+    AccessRevoked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntityPresence {
+    pub online: bool,
+    pub typing: bool,
+    pub expires_at_ms: i64,
+}
+
+/// Coalesces subscriptions and frees per-key state/presence when the last observer leaves.
+#[derive(Debug, Default)]
+pub struct EntityWatcherRegistry {
+    observers: BTreeMap<EntityKey, usize>,
+    states: BTreeMap<EntityKey, EntityState>,
+    presence: BTreeMap<EntityKey, EntityPresence>,
+}
+
+impl EntityWatcherRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` when caller should trigger a single coalesced fetch (`0 -> 1`).
+    pub fn subscribe(&mut self, key: EntityKey) -> bool {
+        let count = self.observers.entry(key).or_insert(0);
+        let first = *count == 0;
+        *count = count.saturating_add(1);
+        if first {
+            self.states.entry(key).or_insert(EntityState::Loading);
+        }
+        first
+    }
+
+    /// Returns `true` when the last observer unsubscribed and resources were freed.
+    pub fn unsubscribe(&mut self, key: &EntityKey) -> bool {
+        let Some(count) = self.observers.get_mut(key) else {
+            return false;
+        };
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.observers.remove(key);
+            self.states.remove(key);
+            self.presence.remove(key);
+            return true;
+        }
+        false
+    }
+
+    pub fn observer_count(&self, key: &EntityKey) -> usize {
+        self.observers.get(key).copied().unwrap_or(0)
+    }
+
+    pub fn set_state(&mut self, key: EntityKey, state: EntityState) {
+        if self.observers.contains_key(&key) {
+            self.states.insert(key, state);
+        }
+    }
+
+    pub fn state(&self, key: &EntityKey) -> Option<&EntityState> {
+        self.states.get(key)
+    }
+
+    pub fn set_presence(&mut self, key: EntityKey, online: bool, typing: bool, expires_at_ms: i64) {
+        if self.observers.contains_key(&key) {
+            self.presence.insert(
+                key,
+                EntityPresence {
+                    online,
+                    typing,
+                    expires_at_ms,
+                },
+            );
+        }
+    }
+
+    pub fn active_typing(&self, key: &EntityKey, now_ms: i64) -> bool {
+        self.presence
+            .get(key)
+            .is_some_and(|p| p.typing && p.expires_at_ms > now_ms)
+    }
+
+    pub fn active_keys(&self) -> usize {
+        self.observers.len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -574,5 +692,29 @@ mod tests {
             "a2-c1"
         );
         assert_eq!(restored.observer_count(&t1), 0);
+    }
+
+    #[test]
+    fn watch_01_05_coalesces_observers_expires_presence_and_frees_on_last_unsub() {
+        let mut reg = EntityWatcherRegistry::new();
+        let key = EntityKey::Chat {
+            account_id: 1,
+            chat_id: 42,
+        };
+        assert!(reg.subscribe(key));
+        assert!(!reg.subscribe(key));
+        assert_eq!(reg.observer_count(&key), 2);
+        reg.set_state(key, EntityState::AccessRevoked);
+        assert_eq!(reg.state(&key), Some(&EntityState::AccessRevoked));
+
+        // Typing expires cleanly against SDK clock.
+        reg.set_presence(key, true, true, 1_500);
+        assert!(reg.active_typing(&key, 1_499));
+        assert!(!reg.active_typing(&key, 1_500));
+
+        assert!(!reg.unsubscribe(&key));
+        assert!(reg.unsubscribe(&key));
+        assert_eq!(reg.observer_count(&key), 0);
+        assert!(reg.state(&key).is_none());
     }
 }
