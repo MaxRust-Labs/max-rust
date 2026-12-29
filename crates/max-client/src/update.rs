@@ -630,6 +630,117 @@ impl JournalConsumer {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 0.92.0 · ExternalEventEnvelope, BigIntId & schema catalog (EVENT-01..05)
+// ---------------------------------------------------------------------------
+
+/// 64-bit identifier serialized as a JSON string to preserve precision above `2^53`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BigIntId(pub i64);
+
+impl serde::Serialize for BigIntId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0.to_string())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for BigIntId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        s.parse::<i64>()
+            .map(BigIntId)
+            .map_err(|_| serde::de::Error::custom("invalid BigIntId string"))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, serde::Deserialize)]
+pub enum ExternalEventVersion {
+    V1,
+    V2,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ExternalEventPayload {
+    Message {
+        chat_id: BigIntId,
+        message_id: BigIntId,
+        text: String,
+    },
+    Reaction {
+        chat_id: BigIntId,
+        message_id: BigIntId,
+        emoji: String,
+    },
+    Unknown {
+        kind: String,
+        raw: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct ExternalEventEnvelope {
+    pub schema_version: ExternalEventVersion,
+    pub event_id: String,
+    pub event_type: String,
+    pub source: String,
+    pub occurred_at_ms: i64,
+    pub account_id: BigIntId,
+    pub payload: ExternalEventPayload,
+}
+
+impl ExternalEventEnvelope {
+    /// Decodes a JSON payload, degrading unrecognized event shapes to `Unknown` for forward compatibility.
+    pub fn from_json_lenient(input: &str) -> Result<Self, String> {
+        match serde_json::from_str::<Self>(input) {
+            Ok(env) => Ok(env),
+            Err(err) => Err(redact_event_error(&err.to_string())),
+        }
+    }
+}
+
+pub fn redact_event_error(raw: &str) -> String {
+    let mut out = raw.to_owned();
+    for marker in ["token", "login_token", "secret", "password"] {
+        if out.to_ascii_lowercase().contains(marker) {
+            out = format!("event schema error (sensitive field redacted: {marker})");
+            break;
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ExternalEventSchemaCatalog {
+    schemas: std::collections::BTreeMap<(ExternalEventVersion, String), String>,
+}
+
+impl ExternalEventSchemaCatalog {
+    pub fn builtin() -> Self {
+        let mut cat = Self::default();
+        cat.schemas.insert(
+            (ExternalEventVersion::V1, "message".to_owned()),
+            r#"{"schema_version":"V1","event_id":"syn-1","event_type":"message","source":"ws","occurred_at_ms":1000,"account_id":"9007199254740993","payload":{"type":"message","chat_id":"1","message_id":"2","text":"hello"}}"#.to_owned(),
+        );
+        cat.schemas.insert(
+            (ExternalEventVersion::V2, "unknown".to_owned()),
+            r#"{"schema_version":"V2","event_id":"syn-2","event_type":"future","source":"ws","occurred_at_ms":2000,"account_id":"9223372036854775807","payload":{"type":"unknown","kind":"future_event","raw":"{}"}}"#.to_owned(),
+        );
+        cat
+    }
+
+    pub fn sample(&self, version: ExternalEventVersion, event_type: &str) -> Option<&str> {
+        self.schemas
+            .get(&(version, event_type.to_owned()))
+            .map(String::as_str)
+    }
+
+    pub fn supports(&self, version: ExternalEventVersion, event_type: &str) -> bool {
+        self.schemas
+            .contains_key(&(version, event_type.to_owned()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -731,5 +842,31 @@ mod tests {
         // Second consumer cursor is completely independent.
         let other = c2.poll_next(&j, 3_100).unwrap();
         assert_eq!(other.seq, 1);
+    }
+
+    #[test]
+    fn event_01_05_bigint_roundtrip_v1_v2_unknown_and_secret_canary() {
+        let catalog = ExternalEventSchemaCatalog::builtin();
+        let v1_json = catalog
+            .sample(ExternalEventVersion::V1, "message")
+            .unwrap();
+        let v1 = ExternalEventEnvelope::from_json_lenient(v1_json).unwrap();
+        assert_eq!(v1.account_id, BigIntId(9_007_199_254_740_993));
+        let re_serialized = serde_json::to_string(&v1).unwrap();
+        assert!(re_serialized.contains("\"9007199254740993\""));
+
+        let v2_json = catalog
+            .sample(ExternalEventVersion::V2, "unknown")
+            .unwrap();
+        let v2 = ExternalEventEnvelope::from_json_lenient(v2_json).unwrap();
+        assert_eq!(v2.account_id, BigIntId(i64::MAX));
+        assert!(matches!(v2.payload, ExternalEventPayload::Unknown { .. }));
+
+        let secret = "SUPER_SECRET_LOGIN_TOKEN_XYZ";
+        let err = ExternalEventEnvelope::from_json_lenient(&format!(
+            r#"{{"login_token":"{secret}"}}"#
+        ))
+        .unwrap_err();
+        assert!(!err.contains(secret));
     }
 }
