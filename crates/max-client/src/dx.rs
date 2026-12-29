@@ -1248,8 +1248,7 @@ impl AccountGroup {
     }
 
     pub fn add_member(&mut self, account_id: i64) {
-        self.members
-            .insert(account_id, AccountMemberStatus::Active);
+        self.members.insert(account_id, AccountMemberStatus::Active);
         self.revision = self.revision.saturating_add(1);
     }
 

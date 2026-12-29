@@ -1074,28 +1074,6 @@ pub enum ArchiveExportError {
     UnsafePath { path: String },
 }
 
-/// Validates a relative archive entry path against traversal, absolute prefixes, backslashes, and drive letters.
-pub fn validate_archive_entry_path(rel: &str) -> Result<String, ArchiveExportError> {
-    if rel.is_empty()
-        || rel.starts_with('/')
-        || rel.contains('\\')
-        || rel.contains('\0')
-        || (rel.len() >= 2 && rel.as_bytes()[1] == b':')
-    {
-        return Err(ArchiveExportError::UnsafePath {
-            path: rel.to_owned(),
-        });
-    }
-    for segment in rel.split('/') {
-        if segment.is_empty() || segment == "." || segment == ".." {
-            return Err(ArchiveExportError::UnsafePath {
-                path: rel.to_owned(),
-            });
-        }
-    }
-    Ok(rel.to_owned())
-}
-
 #[derive(Debug, Default)]
 pub struct ChatArchiveExporter;
 
@@ -1104,8 +1082,30 @@ impl ChatArchiveExporter {
         Self
     }
 
-    fn deduplicate_name(used: &mut BTreeMap<String, usize>, raw: &str) -> Result<String, ArchiveExportError> {
-        let safe = validate_archive_entry_path(raw)?;
+    fn normalize_entry_path(raw: &str) -> Result<String, ArchiveExportError> {
+        validate_archive_entry_path(raw).map_err(|_| ArchiveExportError::UnsafePath {
+            path: raw.to_owned(),
+        })?;
+        if raw.contains('\\') || raw.contains('\0') {
+            return Err(ArchiveExportError::UnsafePath {
+                path: raw.to_owned(),
+            });
+        }
+        for segment in raw.split('/') {
+            if segment.is_empty() || segment == "." || segment == ".." {
+                return Err(ArchiveExportError::UnsafePath {
+                    path: raw.to_owned(),
+                });
+            }
+        }
+        Ok(raw.to_owned())
+    }
+
+    fn deduplicate_name(
+        used: &mut BTreeMap<String, usize>,
+        raw: &str,
+    ) -> Result<String, ArchiveExportError> {
+        let safe = Self::normalize_entry_path(raw)?;
         let count = used.entry(safe.clone()).or_insert(0);
         *count += 1;
         if *count == 1 {
@@ -1433,7 +1433,8 @@ mod tests {
 
     #[test]
     fn lease_01_05_file_lock_fencing_token_handoff_and_expiry() {
-        let lock_path = std::env::temp_dir().join(format!("max_rust_lease_{}.lock", std::process::id()));
+        let lock_path =
+            std::env::temp_dir().join(format!("max_rust_lease_{}.lock", std::process::id()));
         {
             let lock1 = LocalProcessFileLock::acquire(&lock_path, "proc-a").unwrap();
             assert_eq!(lock1.owner_id(), "proc-a");
@@ -1452,7 +1453,9 @@ mod tests {
             account_id: 1,
             store_id: "main".into(),
         };
-        let l1 = mgr.acquire(contract.clone(), "node-1", 5_000, 1_000).unwrap();
+        let l1 = mgr
+            .acquire(contract.clone(), "node-1", 5_000, 1_000)
+            .unwrap();
         assert!(matches!(
             mgr.acquire(contract.clone(), "node-2", 5_000, 2_000),
             Err(LeaseError::SessionBusy { .. })
@@ -1460,9 +1463,13 @@ mod tests {
 
         let mut plan = LeaseHandoffPlan::standard();
         assert_eq!(plan.advance(), Some(LeaseHandoffStep::StopIntake));
-        assert!(mgr.transfer(&contract, &plan, "node-2", 5_000, 2_000).is_err());
+        assert!(mgr
+            .transfer(&contract, &plan, "node-2", 5_000, 2_000)
+            .is_err());
         while plan.advance().is_some() {}
-        let l2 = mgr.transfer(&contract, &plan, "node-2", 5_000, 2_000).unwrap();
+        let l2 = mgr
+            .transfer(&contract, &plan, "node-2", 5_000, 2_000)
+            .unwrap();
         assert!(l2.fencing_token > l1.fencing_token);
 
         // Late write from old owner is rejected as StaleFencingToken.
@@ -1470,7 +1477,9 @@ mod tests {
             mgr.validate_write(&contract, l1.fencing_token, 2_500),
             Err(LeaseError::StaleFencingToken { .. })
         ));
-        assert!(mgr.validate_write(&contract, l2.fencing_token, 2_500).is_ok());
+        assert!(mgr
+            .validate_write(&contract, l2.fencing_token, 2_500)
+            .is_ok());
     }
 
     #[test]

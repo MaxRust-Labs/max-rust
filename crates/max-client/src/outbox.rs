@@ -1200,7 +1200,7 @@ pub struct BridgeIdPair {
     pub external_id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct BridgeOriginTag {
     pub adapter_id: String,
     pub origin_event_id: String,
@@ -1259,7 +1259,11 @@ pub struct BridgeIncomingMessage<'a> {
 }
 
 impl MessageBridgeEngine {
-    pub fn new(adapter_id: impl Into<String>, max_pending_parents: usize, parent_ttl_ms: i64) -> Self {
+    pub fn new(
+        adapter_id: impl Into<String>,
+        max_pending_parents: usize,
+        parent_ttl_ms: i64,
+    ) -> Self {
         Self {
             adapter_id: adapter_id.into(),
             max_pending_parents: max_pending_parents.max(1),
@@ -1310,8 +1314,10 @@ impl MessageBridgeEngine {
     }
 
     pub fn record_mapping(&mut self, pair: BridgeIdPair) {
-        self.local_to_external
-            .insert((pair.scope.clone(), pair.local_id), pair.external_id.clone());
+        self.local_to_external.insert(
+            (pair.scope.clone(), pair.local_id),
+            pair.external_id.clone(),
+        );
         self.external_to_local
             .insert((pair.scope, pair.external_id), pair.local_id);
     }
@@ -1340,7 +1346,9 @@ impl MessageBridgeEngine {
                 };
             }
         }
-        if self.external_to_local.contains_key(&(scope.clone(), external_id.clone()))
+        if self
+            .external_to_local
+            .contains_key(&(scope.clone(), external_id.clone()))
             || !self.seen_origins.insert(origin)
         {
             return BridgeOutcome::Duplicate;
@@ -1383,7 +1391,7 @@ impl MessageBridgeEngine {
     pub fn flush_resolved_parents(&mut self, now_ms: i64) -> Vec<BridgeIdPair> {
         let mut resolved = Vec::new();
         let mut remaining = Vec::new();
-        for entry in self.pending_parents.drain(..) {
+        for entry in std::mem::take(&mut self.pending_parents) {
             if entry.expires_at_ms <= now_ms {
                 continue;
             }
@@ -1409,7 +1417,7 @@ impl MessageBridgeEngine {
     pub fn prune_expired_parents(&mut self, now_ms: i64) -> Vec<PendingParentEntry> {
         let mut expired = Vec::new();
         let mut kept = Vec::new();
-        for entry in self.pending_parents.drain(..) {
+        for entry in std::mem::take(&mut self.pending_parents) {
             if entry.expires_at_ms <= now_ms {
                 expired.push(entry);
             } else {

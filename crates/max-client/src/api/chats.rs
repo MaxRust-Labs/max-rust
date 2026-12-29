@@ -1375,7 +1375,9 @@ pub struct CommonChatsResult {
 // 0.86.0 · UnifiedSearchSession & SearchSuggests source (SEARCH-01..05)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum SearchSource {
     Local,
     Server,
@@ -1533,8 +1535,8 @@ impl UnifiedSearchSession {
             let key = (hit.chat_id, hit.message_id);
             match self.hits.get(&key) {
                 Some(existing) if existing.version > hit.version => {}
-                Some(existing)
-                    if existing.version == hit.version && existing.score > hit.score => {}
+                Some(existing) if existing.version == hit.version && existing.score > hit.score => {
+                }
                 _ => {
                     self.hits.insert(key, hit);
                 }
@@ -1571,13 +1573,17 @@ impl UnifiedSearchSession {
 // 0.88.0 · CapabilityEvaluator & ChannelAdminSection (CAP-01..05)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum ChannelAdminSection {
     Posts,
     Stories,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum CapabilityAction {
     SendMessage,
     EditMessage,
@@ -1654,8 +1660,10 @@ impl CapabilityEvaluator {
         now_ms: i64,
     ) -> CapabilityDecision {
         let decision = self.compute(action, ctx, now_ms);
-        self.cache
-            .insert((chat_id, action), (self.epoch.max(ctx.epoch), decision.clone()));
+        self.cache.insert(
+            (chat_id, action),
+            (self.epoch.max(ctx.epoch), decision.clone()),
+        );
         decision
     }
 
@@ -1681,19 +1689,40 @@ impl CapabilityEvaluator {
         };
 
         if !ctx.feature_enabled {
-            return make(CapabilityStatus::Denied, "feature disabled in build", "build_features");
+            return make(
+                CapabilityStatus::Denied,
+                "feature disabled in build",
+                "build_features",
+            );
         }
         if !ctx.transport_connected {
-            return make(CapabilityStatus::Unknown, "transport disconnected", "transport");
+            return make(
+                CapabilityStatus::Unknown,
+                "transport disconnected",
+                "transport",
+            );
         }
         if !ctx.snapshot_complete {
-            return make(CapabilityStatus::Unknown, "incomplete role snapshot", "snapshot");
+            return make(
+                CapabilityStatus::Unknown,
+                "incomplete role snapshot",
+                "snapshot",
+            );
         }
         let Some(role) = ctx.role else {
             return make(CapabilityStatus::Unknown, "missing member role", "snapshot");
         };
-        if ctx.chat_restricted && matches!(action, CapabilityAction::SendMessage | CapabilityAction::ReplyInThread) {
-            return make(CapabilityStatus::Denied, "chat is restricted", "chat_policy");
+        if ctx.chat_restricted
+            && matches!(
+                action,
+                CapabilityAction::SendMessage | CapabilityAction::ReplyInThread
+            )
+        {
+            return make(
+                CapabilityStatus::Denied,
+                "chat is restricted",
+                "chat_policy",
+            );
         }
 
         match action {
@@ -1704,16 +1733,26 @@ impl CapabilityEvaluator {
                 MemberRole::Owner | MemberRole::Admin => {
                     make(CapabilityStatus::Allowed, "moderator role", "role")
                 }
-                MemberRole::Member => {
-                    make(CapabilityStatus::Unknown, "depends on message authorship", "role")
-                }
+                MemberRole::Member => make(
+                    CapabilityStatus::Unknown,
+                    "depends on message authorship",
+                    "role",
+                ),
             },
             CapabilityAction::PostInChannel => match role {
                 MemberRole::Owner => make(CapabilityStatus::Allowed, "owner", "role"),
                 MemberRole::Admin if ctx.admin_sections.contains(&ChannelAdminSection::Posts) => {
-                    make(CapabilityStatus::Allowed, "admin posts section", "admin_section")
+                    make(
+                        CapabilityStatus::Allowed,
+                        "admin posts section",
+                        "admin_section",
+                    )
                 }
-                _ => make(CapabilityStatus::Denied, "missing posts admin right", "admin_section"),
+                _ => make(
+                    CapabilityStatus::Denied,
+                    "missing posts admin right",
+                    "admin_section",
+                ),
             },
             CapabilityAction::PostStories => {
                 if !ctx.stories_channel_entry_point {
@@ -1751,15 +1790,21 @@ impl CapabilityEvaluator {
                 }
                 match (role, ctx.can_delete_other_stories) {
                     (MemberRole::Owner, _) => make(CapabilityStatus::Allowed, "owner", "role"),
-                    (MemberRole::Admin, Some(true)) => {
-                        make(CapabilityStatus::Allowed, "explicit stories delete right", "admin_section")
-                    }
-                    (MemberRole::Admin, Some(false)) | (MemberRole::Member, _) => {
-                        make(CapabilityStatus::Denied, "cannot delete other stories", "admin_section")
-                    }
-                    (MemberRole::Admin, None) => {
-                        make(CapabilityStatus::Unknown, "stories delete right absent in snapshot", "snapshot")
-                    }
+                    (MemberRole::Admin, Some(true)) => make(
+                        CapabilityStatus::Allowed,
+                        "explicit stories delete right",
+                        "admin_section",
+                    ),
+                    (MemberRole::Admin, Some(false)) | (MemberRole::Member, _) => make(
+                        CapabilityStatus::Denied,
+                        "cannot delete other stories",
+                        "admin_section",
+                    ),
+                    (MemberRole::Admin, None) => make(
+                        CapabilityStatus::Unknown,
+                        "stories delete right absent in snapshot",
+                        "snapshot",
+                    ),
                 }
             }
             CapabilityAction::ManageAdmins => match role {
@@ -1779,7 +1824,11 @@ mod tests {
         let mut sess = UnifiedSearchSession::new();
         let g1 = sess.start_query(UnifiedSearchQuery {
             text: "rust".into(),
-            sources: vec![SearchSource::Local, SearchSource::Server, SearchSource::Suggests],
+            sources: vec![
+                SearchSource::Local,
+                SearchSource::Server,
+                SearchSource::Suggests,
+            ],
             chat_id: None,
             author_id: None,
             from_ms: None,
@@ -1810,18 +1859,31 @@ mod tests {
             focus_target_message_id: 10,
         };
         // Late page from g1 is ignored.
-        assert!(!sess.apply_page(g1, SearchSource::Local, vec![local_hit.clone()], SourceReadiness::Ready));
+        assert!(!sess.apply_page(
+            g1,
+            SearchSource::Local,
+            vec![local_hit.clone()],
+            SourceReadiness::Ready
+        ));
         assert!(sess.merged_hits().is_empty());
 
         // Local succeeds first, server fails -> overall readiness is Partial.
-        assert!(sess.apply_page(g2, SearchSource::Local, vec![local_hit], SourceReadiness::Ready));
+        assert!(sess.apply_page(
+            g2,
+            SearchSource::Local,
+            vec![local_hit],
+            SourceReadiness::Ready
+        ));
         assert!(sess.apply_page(
             g2,
             SearchSource::Server,
             vec![],
             SourceReadiness::Unavailable("network_timeout".into())
         ));
-        assert!(matches!(sess.overall_readiness(), SourceReadiness::Partial(_)));
+        assert!(matches!(
+            sess.overall_readiness(),
+            SourceReadiness::Partial(_)
+        ));
         assert_eq!(sess.merged_hits().len(), 1);
 
         // Removing a hit deletes it from merged results.
@@ -1845,31 +1907,36 @@ mod tests {
         };
 
         assert_eq!(
-            eval.evaluate(10, CapabilityAction::PostInChannel, &base_admin, 1_000).status,
+            eval.evaluate(10, CapabilityAction::PostInChannel, &base_admin, 1_000)
+                .status,
             CapabilityStatus::Allowed
         );
         // Admin with Posts only cannot post Stories.
         assert_eq!(
-            eval.evaluate(10, CapabilityAction::PostStories, &base_admin, 1_000).status,
+            eval.evaluate(10, CapabilityAction::PostStories, &base_admin, 1_000)
+                .status,
             CapabilityStatus::Denied
         );
         // Missing right info always yields Unknown, never Allowed.
         assert_eq!(
-            eval.evaluate(10, CapabilityAction::DeleteOtherStories, &base_admin, 1_000).status,
+            eval.evaluate(10, CapabilityAction::DeleteOtherStories, &base_admin, 1_000)
+                .status,
             CapabilityStatus::Unknown
         );
         // Incomplete snapshot yields Unknown.
         let mut incomplete = base_admin.clone();
         incomplete.snapshot_complete = false;
         assert_eq!(
-            eval.evaluate(10, CapabilityAction::SendMessage, &incomplete, 1_000).status,
+            eval.evaluate(10, CapabilityAction::SendMessage, &incomplete, 1_000)
+                .status,
             CapabilityStatus::Unknown
         );
         // Disconnected transport yields Unknown.
         let mut disconnected = base_admin;
         disconnected.transport_connected = false;
         assert_eq!(
-            eval.evaluate(10, CapabilityAction::PostInChannel, &disconnected, 1_000).status,
+            eval.evaluate(10, CapabilityAction::PostInChannel, &disconnected, 1_000)
+                .status,
             CapabilityStatus::Unknown
         );
         // Invalidation clears cache.

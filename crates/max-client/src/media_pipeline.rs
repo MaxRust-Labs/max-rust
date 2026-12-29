@@ -681,7 +681,9 @@ impl UploadsCleanupScheduler {
 // 0.89.0 · OperationTracker, ProgressUnit & MonotonicProgressThrottle (PROGRESS-01..05)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct OperationId(pub String);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -763,13 +765,14 @@ impl OperationSnapshot {
     }
 }
 
+/// Millisecond-based progress event throttle for [`OperationTracker`] (`PROGRESS-03`).
 #[derive(Debug, Clone, Copy)]
-pub struct MonotonicProgressThrottle {
+pub struct OperationProgressThrottle {
     min_interval_ms: i64,
     last_emit_ms: Option<i64>,
 }
 
-impl MonotonicProgressThrottle {
+impl OperationProgressThrottle {
     pub fn new(min_interval_ms: i64) -> Self {
         Self {
             min_interval_ms: min_interval_ms.max(0),
@@ -799,7 +802,7 @@ impl MonotonicProgressThrottle {
 #[derive(Debug, Default)]
 pub struct OperationTracker {
     snapshots: std::collections::BTreeMap<OperationId, OperationSnapshot>,
-    throttles: std::collections::BTreeMap<OperationId, MonotonicProgressThrottle>,
+    throttles: std::collections::BTreeMap<OperationId, OperationProgressThrottle>,
 }
 
 impl OperationTracker {
@@ -824,7 +827,7 @@ impl OperationTracker {
             updated_at_ms: now_ms,
         };
         self.throttles
-            .insert(id.clone(), MonotonicProgressThrottle::new(throttle_ms));
+            .insert(id.clone(), OperationProgressThrottle::new(throttle_ms));
         self.snapshots.insert(id, snap.clone());
         snap
     }
@@ -904,12 +907,7 @@ impl OperationTracker {
 
     /// Transitions an operation to a terminal outcome exactly once.
     /// Returns `false` if a terminal outcome (`Completed`, `Cancelled`, `Failed`) was already set.
-    pub fn finish(
-        &mut self,
-        id: &OperationId,
-        outcome: OperationOutcome,
-        now_ms: i64,
-    ) -> bool {
+    pub fn finish(&mut self, id: &OperationId, outcome: OperationOutcome, now_ms: i64) -> bool {
         let Some(snap) = self.snapshots.get_mut(id) else {
             return false;
         };

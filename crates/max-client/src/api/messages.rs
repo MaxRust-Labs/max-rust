@@ -1161,9 +1161,11 @@ impl MessageComposer {
                     entities: self.draft.entities.clone(),
                 }]
             }
-            SplitStrategy::SplitSafeUtf16 { max_utf16_units } => {
-                split_text_utf16_safe(&self.draft.text, &self.draft.entities, max_utf16_units.max(1))
-            }
+            SplitStrategy::SplitSafeUtf16 { max_utf16_units } => split_text_utf16_safe(
+                &self.draft.text,
+                &self.draft.entities,
+                max_utf16_units.max(1),
+            ),
         };
 
         let attachment_fingerprints = self
@@ -1330,7 +1332,8 @@ mod tests {
         assert_eq!(rejoined, text);
 
         // Changed fingerprint between preview and send is rejected.
-        let changed = std::collections::BTreeMap::from([("a1".to_owned(), "sha256:bbb".to_owned())]);
+        let changed =
+            std::collections::BTreeMap::from([("a1".to_owned(), "sha256:bbb".to_owned())]);
         assert_eq!(
             composer.verify_matches_preview(&preview, &changed),
             Err(ComposeError::AttachmentChangedSincePreview {

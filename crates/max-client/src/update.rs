@@ -653,7 +653,9 @@ impl<'de> serde::Deserialize<'de> for BigIntId {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, serde::Deserialize,
+)]
 pub enum ExternalEventVersion {
     V1,
     V2,
@@ -736,8 +738,7 @@ impl ExternalEventSchemaCatalog {
     }
 
     pub fn supports(&self, version: ExternalEventVersion, event_type: &str) -> bool {
-        self.schemas
-            .contains_key(&(version, event_type.to_owned()))
+        self.schemas.contains_key(&(version, event_type.to_owned()))
     }
 }
 
@@ -759,16 +760,14 @@ pub struct SinkBatchResult {
 }
 
 pub trait EventSink {
-    fn deliver_one(&mut self, idempotency_key: &str, event: &ExternalEventEnvelope) -> SinkItemOutcome;
-
-    fn deliver_batch(
+    fn deliver_one(
         &mut self,
-        items: &[(String, ExternalEventEnvelope)],
-    ) -> SinkBatchResult {
-        let outcomes = items
-            .iter()
-            .map(|(k, e)| self.deliver_one(k, e))
-            .collect();
+        idempotency_key: &str,
+        event: &ExternalEventEnvelope,
+    ) -> SinkItemOutcome;
+
+    fn deliver_batch(&mut self, items: &[(String, ExternalEventEnvelope)]) -> SinkBatchResult {
+        let outcomes = items.iter().map(|(k, e)| self.deliver_one(k, e)).collect();
         SinkBatchResult { outcomes }
     }
 }
@@ -879,7 +878,7 @@ impl JournalSinkBridge {
             dead_lettered: 0,
             ambiguous: Vec::new(),
         };
-        for (lease, outcome) in leases.iter().zip(batch.outcomes.into_iter()) {
+        for (lease, outcome) in leases.iter().zip(batch.outcomes) {
             match outcome {
                 SinkItemOutcome::Delivered => {
                     if consumer.ack(&lease.lease_id, journal, now_ms).is_ok() {
@@ -1015,26 +1014,21 @@ mod tests {
     #[test]
     fn event_01_05_bigint_roundtrip_v1_v2_unknown_and_secret_canary() {
         let catalog = ExternalEventSchemaCatalog::builtin();
-        let v1_json = catalog
-            .sample(ExternalEventVersion::V1, "message")
-            .unwrap();
+        let v1_json = catalog.sample(ExternalEventVersion::V1, "message").unwrap();
         let v1 = ExternalEventEnvelope::from_json_lenient(v1_json).unwrap();
         assert_eq!(v1.account_id, BigIntId(9_007_199_254_740_993));
         let re_serialized = serde_json::to_string(&v1).unwrap();
         assert!(re_serialized.contains("\"9007199254740993\""));
 
-        let v2_json = catalog
-            .sample(ExternalEventVersion::V2, "unknown")
-            .unwrap();
+        let v2_json = catalog.sample(ExternalEventVersion::V2, "unknown").unwrap();
         let v2 = ExternalEventEnvelope::from_json_lenient(v2_json).unwrap();
         assert_eq!(v2.account_id, BigIntId(i64::MAX));
         assert!(matches!(v2.payload, ExternalEventPayload::Unknown { .. }));
 
         let secret = "SUPER_SECRET_LOGIN_TOKEN_XYZ";
-        let err = ExternalEventEnvelope::from_json_lenient(&format!(
-            r#"{{"login_token":"{secret}"}}"#
-        ))
-        .unwrap_err();
+        let err =
+            ExternalEventEnvelope::from_json_lenient(&format!(r#"{{"login_token":"{secret}"}}"#))
+                .unwrap_err();
         assert!(!err.contains(secret));
     }
 
