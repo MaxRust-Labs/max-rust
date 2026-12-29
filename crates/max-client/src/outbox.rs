@@ -818,6 +818,181 @@ impl ForwardBuilder {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 0.79.0 · OfflineAvailabilityMatrix & OfflineReconciler (OFFLINE-01..05)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OfflineAvailability {
+    LocalRead,
+    DeferredWrite,
+    OnlineOnly,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OfflineAvailabilityMatrix {
+    entries: BTreeMap<String, (OfflineAvailability, String)>,
+}
+
+impl OfflineAvailabilityMatrix {
+    pub fn with_defaults() -> Self {
+        let mut m = Self::default();
+        m.set("read_history", OfflineAvailability::LocalRead, "served from local cache");
+        m.set("send_message", OfflineAvailability::DeferredWrite, "queued in OutboxDagQueue");
+        m.set("edit_message", OfflineAvailability::DeferredWrite, "queued for 3-way reconcile");
+        m.set("start_call", OfflineAvailability::OnlineOnly, "requires live signaling transport");
+        m.set("qr_login", OfflineAvailability::OnlineOnly, "requires interactive server challenge");
+        m
+    }
+
+    pub fn set(
+        &mut self,
+        operation: impl Into<String>,
+        mode: OfflineAvailability,
+        reason: impl Into<String>,
+    ) {
+        self.entries.insert(operation.into(), (mode, reason.into()));
+    }
+
+    pub fn check(&self, operation: &str) -> (OfflineAvailability, &str) {
+        match self.entries.get(operation) {
+            Some((mode, reason)) => (*mode, reason.as_str()),
+            None => (OfflineAvailability::OnlineOnly, "unclassified operation"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfflineIntent {
+    pub intent_id: String,
+    pub account_id: i64,
+    pub target_id: String,
+    pub base_version: u64,
+    pub base_fields: BTreeMap<String, String>,
+    pub local_patch: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConflictResolution {
+    KeepLocal,
+    KeepServer,
+    Merged(BTreeMap<String, String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfflineConflict {
+    pub intent_id: String,
+    pub target_id: String,
+    pub base_version: u64,
+    pub server_version: u64,
+    pub conflicting_keys: Vec<String>,
+    pub local_values: BTreeMap<String, String>,
+    pub server_values: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThreeWayMergeOutcome {
+    Merged {
+        version: u64,
+        fields: BTreeMap<String, String>,
+    },
+    Conflict(OfflineConflict),
+    PermissionRevoked {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OfflineReconciler {
+    pending_conflicts: BTreeMap<String, OfflineConflict>,
+}
+
+impl OfflineReconciler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn pending_conflicts(&self) -> &BTreeMap<String, OfflineConflict> {
+        &self.pending_conflicts
+    }
+
+    pub fn export_snapshot(&self) -> BTreeMap<String, OfflineConflict> {
+        self.pending_conflicts.clone()
+    }
+
+    pub fn from_snapshot(pending_conflicts: BTreeMap<String, OfflineConflict>) -> Self {
+        Self { pending_conflicts }
+    }
+
+    pub fn reconcile(
+        &mut self,
+        intent: &OfflineIntent,
+        server_version: u64,
+        server_fields: &BTreeMap<String, String>,
+        has_permission: bool,
+    ) -> ThreeWayMergeOutcome {
+        if !has_permission {
+            return ThreeWayMergeOutcome::PermissionRevoked {
+                reason: "permission revoked while offline".to_owned(),
+            };
+        }
+
+        let mut merged = server_fields.clone();
+        let mut conflicting_keys = Vec::new();
+        let mut local_values = BTreeMap::new();
+        let mut server_values = BTreeMap::new();
+
+        for (key, local_val) in &intent.local_patch {
+            let base_val = intent.base_fields.get(key);
+            let server_val = server_fields.get(key);
+            if server_val == base_val || server_val == Some(local_val) {
+                merged.insert(key.clone(), local_val.clone());
+            } else {
+                conflicting_keys.push(key.clone());
+                local_values.insert(key.clone(), local_val.clone());
+                if let Some(sv) = server_val {
+                    server_values.insert(key.clone(), sv.clone());
+                }
+            }
+        }
+
+        if !conflicting_keys.is_empty() {
+            let conflict = OfflineConflict {
+                intent_id: intent.intent_id.clone(),
+                target_id: intent.target_id.clone(),
+                base_version: intent.base_version,
+                server_version,
+                conflicting_keys,
+                local_values,
+                server_values,
+            };
+            self.pending_conflicts
+                .insert(intent.intent_id.clone(), conflict.clone());
+            return ThreeWayMergeOutcome::Conflict(conflict);
+        }
+
+        self.pending_conflicts.remove(&intent.intent_id);
+        ThreeWayMergeOutcome::Merged {
+            version: server_version.saturating_add(1),
+            fields: merged,
+        }
+    }
+
+    pub fn resolve_conflict(
+        &mut self,
+        intent_id: &str,
+        resolution: ConflictResolution,
+    ) -> Option<BTreeMap<String, String>> {
+        let conflict = self.pending_conflicts.remove(intent_id)?;
+        let resolved = match resolution {
+            ConflictResolution::KeepLocal => conflict.local_values,
+            ConflictResolution::KeepServer => conflict.server_values,
+            ConflictResolution::Merged(fields) => fields,
+        };
+        Some(resolved)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1118,5 +1293,64 @@ mod tests {
         ));
         // Only failed/cancelled pairs can be retried; succeeded pair (2, 20) is never resent.
         assert_eq!(report.retryable_pairs(), vec![(2, 30), (2, 40)]);
+    }
+
+    #[test]
+    fn offline_01_05_three_way_merge_conflict_and_permission_revoked() {
+        let matrix = OfflineAvailabilityMatrix::with_defaults();
+        assert_eq!(matrix.check("read_history").0, OfflineAvailability::LocalRead);
+        assert_eq!(
+            matrix.check("send_message").0,
+            OfflineAvailability::DeferredWrite
+        );
+        assert_eq!(matrix.check("start_call").0, OfflineAvailability::OnlineOnly);
+
+        let mut rec = OfflineReconciler::new();
+        let intent = OfflineIntent {
+            intent_id: "i1".into(),
+            account_id: 1,
+            target_id: "chat:10".into(),
+            base_version: 1,
+            base_fields: BTreeMap::from([
+                ("title".into(), "Old".into()),
+                ("topic".into(), "Base".into()),
+            ]),
+            local_patch: BTreeMap::from([("title".into(), "LocalTitle".into())]),
+        };
+
+        // Independent field changed on server -> automatic 3-way merge.
+        let server_clean = BTreeMap::from([
+            ("title".into(), "Old".into()),
+            ("topic".into(), "ServerTopic".into()),
+        ]);
+        match rec.reconcile(&intent, 2, &server_clean, true) {
+            ThreeWayMergeOutcome::Merged { version, fields } => {
+                assert_eq!(version, 3);
+                assert_eq!(fields["title"], "LocalTitle");
+                assert_eq!(fields["topic"], "ServerTopic");
+            }
+            other => panic!("expected Merged, got {other:?}"),
+        }
+
+        // Same field changed on both devices -> explicit conflict persisted across snapshot.
+        let server_conflict = BTreeMap::from([
+            ("title".into(), "ServerTitle".into()),
+            ("topic".into(), "ServerTopic".into()),
+        ]);
+        assert!(matches!(
+            rec.reconcile(&intent, 3, &server_conflict, true),
+            ThreeWayMergeOutcome::Conflict(_)
+        ));
+        let mut restored = OfflineReconciler::from_snapshot(rec.export_snapshot());
+        let resolved = restored
+            .resolve_conflict("i1", ConflictResolution::KeepLocal)
+            .unwrap();
+        assert_eq!(resolved["title"], "LocalTitle");
+
+        // Revoked permission returns explicit PermissionRevoked.
+        assert!(matches!(
+            restored.reconcile(&intent, 4, &server_conflict, false),
+            ThreeWayMergeOutcome::PermissionRevoked { .. }
+        ));
     }
 }
