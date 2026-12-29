@@ -760,6 +760,278 @@ impl HistoryFocusController {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 0.77.0 · NotificationDecisionEngine & ChannelViewFilterPolicy (NOTIFY-01..05)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NotificationContentVisibility {
+    Full,
+    SenderOnly,
+    Hidden,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NotificationEventKind {
+    New,
+    Edited,
+    Deleted,
+    ReadOnOtherDevice,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct NotificationGroupKey {
+    pub account_id: i64,
+    pub chat_id: i64,
+    pub thread_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NotificationReason {
+    Visible,
+    MentionOverride,
+    EditedExisting,
+    DeletedMessage,
+    ReadElsewhere,
+    DuplicateEvent,
+    MutedChat,
+    ActiveChat,
+    LocallyRead,
+    ChannelViewFiltered,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationPayload {
+    pub notification_id: String,
+    pub group: NotificationGroupKey,
+    pub message_id: i64,
+    pub sender_label: Option<String>,
+    pub text_preview: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NotificationDecision {
+    Show {
+        payload: NotificationPayload,
+        reason: NotificationReason,
+    },
+    Replace {
+        payload: NotificationPayload,
+        reason: NotificationReason,
+    },
+    Dismiss {
+        notification_id: String,
+        group: NotificationGroupKey,
+        reason: NotificationReason,
+    },
+    Suppress {
+        group: NotificationGroupKey,
+        reason: NotificationReason,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationInput {
+    pub account_id: i64,
+    pub chat_id: i64,
+    pub thread_id: Option<i64>,
+    pub message_id: i64,
+    pub event_id: String,
+    pub kind: NotificationEventKind,
+    pub sender_name: String,
+    pub body_text: String,
+    pub muted: bool,
+    pub is_mention: bool,
+    pub is_active_chat: bool,
+    pub locally_read: bool,
+    pub lock_screen: bool,
+    pub channel_views: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ChannelViewFilterPolicy {
+    pub channel_view_filter: bool,
+    pub channel_view_skip_debounce: bool,
+}
+
+impl ChannelViewFilterPolicy {
+    pub fn should_suppress_view_count(&self, views: Option<u32>) -> bool {
+        self.channel_view_filter && views == Some(1)
+    }
+}
+
+/// Resets single-view placeholder entries (`channel_views == 1`) to `0` for the given message ids.
+/// Mirrors `UPDATE messages SET channel_views = 0 WHERE channel_views = 1 AND id IN (...)`
+/// (`decompiled/26.46.1/sources/defpackage/fbi.java:2642`).
+pub fn batch_reset_single_channel_views(views: &mut BTreeMap<i64, u32>, ids: &[i64]) -> usize {
+    let mut updated = 0usize;
+    for id in ids {
+        if let Some(v) = views.get_mut(id) {
+            if *v == 1 {
+                *v = 0;
+                updated += 1;
+            }
+        }
+    }
+    updated
+}
+
+#[derive(Debug, Default)]
+pub struct NotificationDecisionEngine {
+    visibility: Option<NotificationContentVisibility>,
+    channel_view_policy: ChannelViewFilterPolicy,
+    seen_events: std::collections::BTreeSet<String>,
+    active_ids: std::collections::BTreeSet<String>,
+    suppressed_ids: std::collections::BTreeSet<String>,
+}
+
+impl NotificationDecisionEngine {
+    pub fn new(
+        visibility: NotificationContentVisibility,
+        channel_view_policy: ChannelViewFilterPolicy,
+    ) -> Self {
+        Self {
+            visibility: Some(visibility),
+            channel_view_policy,
+            seen_events: std::collections::BTreeSet::new(),
+            active_ids: std::collections::BTreeSet::new(),
+            suppressed_ids: std::collections::BTreeSet::new(),
+        }
+    }
+
+    pub fn notification_id(group: NotificationGroupKey, message_id: i64) -> String {
+        match group.thread_id {
+            Some(t) => format!("{}:{}:{}:{}", group.account_id, group.chat_id, t, message_id),
+            None => format!("{}:{}:{}", group.account_id, group.chat_id, message_id),
+        }
+    }
+
+    pub fn evaluate(&mut self, input: &NotificationInput) -> NotificationDecision {
+        let group = NotificationGroupKey {
+            account_id: input.account_id,
+            chat_id: input.chat_id,
+            thread_id: input.thread_id,
+        };
+        let notification_id = Self::notification_id(group, input.message_id);
+
+        if !self.seen_events.insert(input.event_id.clone()) {
+            return NotificationDecision::Suppress {
+                group,
+                reason: NotificationReason::DuplicateEvent,
+            };
+        }
+
+        match input.kind {
+            NotificationEventKind::Deleted => {
+                self.active_ids.remove(&notification_id);
+                return NotificationDecision::Dismiss {
+                    notification_id,
+                    group,
+                    reason: NotificationReason::DeletedMessage,
+                };
+            }
+            NotificationEventKind::ReadOnOtherDevice => {
+                self.active_ids.remove(&notification_id);
+                return NotificationDecision::Dismiss {
+                    notification_id,
+                    group,
+                    reason: NotificationReason::ReadElsewhere,
+                };
+            }
+            NotificationEventKind::Edited => {
+                if input.locally_read
+                    || self.suppressed_ids.contains(&notification_id)
+                    || !self.active_ids.contains(&notification_id)
+                {
+                    return NotificationDecision::Suppress {
+                        group,
+                        reason: NotificationReason::LocallyRead,
+                    };
+                }
+                let payload = self.build_payload(notification_id, group, input);
+                return NotificationDecision::Replace {
+                    payload,
+                    reason: NotificationReason::EditedExisting,
+                };
+            }
+            NotificationEventKind::New => {}
+        }
+
+        if self
+            .channel_view_policy
+            .should_suppress_view_count(input.channel_views)
+        {
+            self.suppressed_ids.insert(notification_id);
+            return NotificationDecision::Suppress {
+                group,
+                reason: NotificationReason::ChannelViewFiltered,
+            };
+        }
+        if input.locally_read {
+            self.suppressed_ids.insert(notification_id);
+            return NotificationDecision::Suppress {
+                group,
+                reason: NotificationReason::LocallyRead,
+            };
+        }
+        if input.is_active_chat {
+            self.suppressed_ids.insert(notification_id);
+            return NotificationDecision::Suppress {
+                group,
+                reason: NotificationReason::ActiveChat,
+            };
+        }
+        if input.muted && !input.is_mention {
+            self.suppressed_ids.insert(notification_id);
+            return NotificationDecision::Suppress {
+                group,
+                reason: NotificationReason::MutedChat,
+            };
+        }
+
+        let payload = self.build_payload(notification_id.clone(), group, input);
+        self.active_ids.insert(notification_id);
+        NotificationDecision::Show {
+            payload,
+            reason: if input.muted && input.is_mention {
+                NotificationReason::MentionOverride
+            } else {
+                NotificationReason::Visible
+            },
+        }
+    }
+
+    fn build_payload(
+        &self,
+        notification_id: String,
+        group: NotificationGroupKey,
+        input: &NotificationInput,
+    ) -> NotificationPayload {
+        let effective_visibility = if input.lock_screen {
+            match self.visibility.unwrap_or(NotificationContentVisibility::Full) {
+                NotificationContentVisibility::Full => NotificationContentVisibility::Hidden,
+                other => other,
+            }
+        } else {
+            self.visibility.unwrap_or(NotificationContentVisibility::Full)
+        };
+        let (sender_label, text_preview) = match effective_visibility {
+            NotificationContentVisibility::Full => {
+                (Some(input.sender_name.clone()), Some(input.body_text.clone()))
+            }
+            NotificationContentVisibility::SenderOnly => (Some(input.sender_name.clone()), None),
+            NotificationContentVisibility::Hidden => (None, None),
+        };
+        NotificationPayload {
+            notification_id,
+            group,
+            message_id: input.message_id,
+            sender_label,
+            text_preview,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -981,5 +1253,72 @@ mod tests {
         assert!(w.gap_before);
         assert!(!w.gap_after);
         assert_eq!(w.fallback_reason.as_deref(), Some("target_deleted"));
+    }
+
+    #[test]
+    fn notify_01_05_lockscreen_canary_dedup_edit_dismiss_and_channel_views() {
+        let mut engine = NotificationDecisionEngine::new(
+            NotificationContentVisibility::Full,
+            ChannelViewFilterPolicy {
+                channel_view_filter: true,
+                channel_view_skip_debounce: false,
+            },
+        );
+        let secret = "CANARY_SECRET_OTP_994411";
+        let mut input = NotificationInput {
+            account_id: 1,
+            chat_id: 50,
+            thread_id: Some(7),
+            message_id: 100,
+            event_id: "ev-1".into(),
+            kind: NotificationEventKind::New,
+            sender_name: "Alice".into(),
+            body_text: secret.into(),
+            muted: false,
+            is_mention: false,
+            is_active_chat: false,
+            locally_read: false,
+            lock_screen: true,
+            channel_views: None,
+        };
+
+        let d = engine.evaluate(&input);
+        let serialized = serde_json::to_string(&d).unwrap();
+        assert!(!serialized.contains(secret));
+        assert!(!serialized.contains("Alice"));
+        assert!(matches!(d, NotificationDecision::Show { .. }));
+
+        // Duplicate event is suppressed.
+        assert!(matches!(
+            engine.evaluate(&input),
+            NotificationDecision::Suppress {
+                reason: NotificationReason::DuplicateEvent,
+                ..
+            }
+        ));
+
+        // Edit replaces active notification.
+        input.event_id = "ev-2".into();
+        input.kind = NotificationEventKind::Edited;
+        assert!(matches!(
+            engine.evaluate(&input),
+            NotificationDecision::Replace { .. }
+        ));
+
+        // Delete dismisses it.
+        input.event_id = "ev-3".into();
+        input.kind = NotificationEventKind::Deleted;
+        assert!(matches!(
+            engine.evaluate(&input),
+            NotificationDecision::Dismiss { .. }
+        ));
+
+        // Channel view reset helper mirrors fbi.java:2642.
+        let mut views = BTreeMap::from([(1_i64, 1_u32), (2, 5), (3, 1)]);
+        let changed = batch_reset_single_channel_views(&mut views, &[1, 2, 3]);
+        assert_eq!(changed, 2);
+        assert_eq!(views[&1], 0);
+        assert_eq!(views[&2], 5);
+        assert_eq!(views[&3], 0);
     }
 }
