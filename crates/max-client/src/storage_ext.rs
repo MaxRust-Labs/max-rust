@@ -806,6 +806,217 @@ impl FsmStore for MemoryFsmStore {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 0.90.0 · SessionOwnerContract, LocalProcessFileLock & fencing (LEASE-01..05)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct SessionOwnerContract {
+    pub account_id: i64,
+    pub store_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct FencingToken(pub u64);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeaseError {
+    SessionBusy { owner_id: String },
+    StaleFencingToken { expected_min: u64, actual: u64 },
+    LeaseExpired,
+    Io(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DistributedLease {
+    pub contract: SessionOwnerContract,
+    pub owner_id: String,
+    pub fencing_token: FencingToken,
+    pub expires_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LeaseHandoffStep {
+    StopIntake,
+    FlushPositions,
+    ShutdownClient,
+    TransferLease,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseHandoffPlan {
+    pub steps: Vec<LeaseHandoffStep>,
+    pub completed: usize,
+}
+
+impl LeaseHandoffPlan {
+    pub fn standard() -> Self {
+        Self {
+            steps: vec![
+                LeaseHandoffStep::StopIntake,
+                LeaseHandoffStep::FlushPositions,
+                LeaseHandoffStep::ShutdownClient,
+                LeaseHandoffStep::TransferLease,
+            ],
+            completed: 0,
+        }
+    }
+
+    pub fn advance(&mut self) -> Option<LeaseHandoffStep> {
+        let step = self.steps.get(self.completed).copied()?;
+        self.completed += 1;
+        Some(step)
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.completed >= self.steps.len()
+    }
+}
+
+/// Safe cross-process exclusive `.lock` file using `OpenOptions::create_new(true)`.
+#[derive(Debug)]
+pub struct LocalProcessFileLock {
+    path: std::path::PathBuf,
+    owner_id: String,
+}
+
+impl LocalProcessFileLock {
+    pub fn acquire(
+        path: impl Into<std::path::PathBuf>,
+        owner_id: impl Into<String>,
+    ) -> Result<Self, LeaseError> {
+        let path = path.into();
+        let owner_id = owner_id.into();
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                use std::io::Write;
+                if let Err(err) = file.write_all(owner_id.as_bytes()) {
+                    if std::fs::remove_file(&path).is_err() {
+                        return Err(LeaseError::Io(format!("write+cleanup failed: {err}")));
+                    }
+                    return Err(LeaseError::Io(err.to_string()));
+                }
+                Ok(Self { path, owner_id })
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let existing = std::fs::read_to_string(&path).unwrap_or_else(|_| "unknown".into());
+                Err(LeaseError::SessionBusy {
+                    owner_id: existing.trim().to_owned(),
+                })
+            }
+            Err(err) => Err(LeaseError::Io(err.to_string())),
+        }
+    }
+
+    pub fn owner_id(&self) -> &str {
+        &self.owner_id
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for LocalProcessFileLock {
+    fn drop(&mut self) {
+        if self.path.exists() {
+            if let Err(_err) = std::fs::remove_file(&self.path) {
+                // Best-effort cleanup during drop.
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct SessionLeaseManager {
+    leases: BTreeMap<SessionOwnerContract, DistributedLease>,
+    next_token: u64,
+}
+
+impl SessionLeaseManager {
+    pub fn new() -> Self {
+        Self {
+            leases: BTreeMap::new(),
+            next_token: 1,
+        }
+    }
+
+    pub fn acquire(
+        &mut self,
+        contract: SessionOwnerContract,
+        owner_id: impl Into<String>,
+        ttl_ms: i64,
+        now_ms: i64,
+    ) -> Result<DistributedLease, LeaseError> {
+        let owner_id = owner_id.into();
+        if let Some(existing) = self.leases.get(&contract) {
+            if existing.expires_at_ms > now_ms && existing.owner_id != owner_id {
+                return Err(LeaseError::SessionBusy {
+                    owner_id: existing.owner_id.clone(),
+                });
+            }
+        }
+        let token = FencingToken(self.next_token);
+        self.next_token = self.next_token.saturating_add(1);
+        let lease = DistributedLease {
+            contract: contract.clone(),
+            owner_id,
+            fencing_token: token,
+            expires_at_ms: now_ms.saturating_add(ttl_ms.max(1)),
+        };
+        self.leases.insert(contract, lease.clone());
+        Ok(lease)
+    }
+
+    pub fn validate_write(
+        &self,
+        contract: &SessionOwnerContract,
+        token: FencingToken,
+        now_ms: i64,
+    ) -> Result<(), LeaseError> {
+        let Some(active) = self.leases.get(contract) else {
+            return Err(LeaseError::LeaseExpired);
+        };
+        if active.expires_at_ms <= now_ms {
+            return Err(LeaseError::LeaseExpired);
+        }
+        if token.0 < active.fencing_token.0 {
+            return Err(LeaseError::StaleFencingToken {
+                expected_min: active.fencing_token.0,
+                actual: token.0,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn transfer(
+        &mut self,
+        contract: &SessionOwnerContract,
+        plan: &LeaseHandoffPlan,
+        new_owner_id: impl Into<String>,
+        ttl_ms: i64,
+        now_ms: i64,
+    ) -> Result<DistributedLease, LeaseError> {
+        if !plan.is_complete() {
+            return Err(LeaseError::Io("handoff plan incomplete".to_owned()));
+        }
+        let token = FencingToken(self.next_token);
+        self.next_token = self.next_token.saturating_add(1);
+        let lease = DistributedLease {
+            contract: contract.clone(),
+            owner_id: new_owner_id.into(),
+            fencing_token: token,
+            expires_at_ms: now_ms.saturating_add(ttl_ms.max(1)),
+        };
+        self.leases.insert(contract.clone(), lease.clone());
+        Ok(lease)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -998,5 +1209,47 @@ mod tests {
 
         restored.clear(&key);
         assert!(restored.get(&key, 2_000).unwrap().is_none());
+    }
+
+    #[test]
+    fn lease_01_05_file_lock_fencing_token_handoff_and_expiry() {
+        let lock_path = std::env::temp_dir().join(format!("max_rust_lease_{}.lock", std::process::id()));
+        {
+            let lock1 = LocalProcessFileLock::acquire(&lock_path, "proc-a").unwrap();
+            assert_eq!(lock1.owner_id(), "proc-a");
+            assert!(matches!(
+                LocalProcessFileLock::acquire(&lock_path, "proc-b"),
+                Err(LeaseError::SessionBusy { ref owner_id }) if owner_id == "proc-a"
+            ));
+        }
+        // Re-acquiring after drop succeeds.
+        let lock2 = LocalProcessFileLock::acquire(&lock_path, "proc-b").unwrap();
+        assert_eq!(lock2.owner_id(), "proc-b");
+        drop(lock2);
+
+        let mut mgr = SessionLeaseManager::new();
+        let contract = SessionOwnerContract {
+            account_id: 1,
+            store_id: "main".into(),
+        };
+        let l1 = mgr.acquire(contract.clone(), "node-1", 5_000, 1_000).unwrap();
+        assert!(matches!(
+            mgr.acquire(contract.clone(), "node-2", 5_000, 2_000),
+            Err(LeaseError::SessionBusy { .. })
+        ));
+
+        let mut plan = LeaseHandoffPlan::standard();
+        assert_eq!(plan.advance(), Some(LeaseHandoffStep::StopIntake));
+        assert!(mgr.transfer(&contract, &plan, "node-2", 5_000, 2_000).is_err());
+        while plan.advance().is_some() {}
+        let l2 = mgr.transfer(&contract, &plan, "node-2", 5_000, 2_000).unwrap();
+        assert!(l2.fencing_token > l1.fencing_token);
+
+        // Late write from old owner is rejected as StaleFencingToken.
+        assert!(matches!(
+            mgr.validate_write(&contract, l1.fencing_token, 2_500),
+            Err(LeaseError::StaleFencingToken { .. })
+        ));
+        assert!(mgr.validate_write(&contract, l2.fencing_token, 2_500).is_ok());
     }
 }
