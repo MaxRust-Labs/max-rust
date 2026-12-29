@@ -1002,6 +1002,197 @@ impl Router {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 0.82.0 · DispatchContext, MiddlewareChain & PerKeyConcurrencyLimiter (CTX-01..05)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum ChainAckDisposition {
+    Ack,
+    Retry,
+    Reject,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct DispatchMetrics {
+    pub total: u64,
+    pub acked: u64,
+    pub retried: u64,
+    pub rejected: u64,
+    pub short_circuited: u64,
+}
+
+pub struct DispatchContext {
+    pub account_id: i64,
+    pub key: String,
+    pub event_kind: String,
+    pub cancelled: bool,
+    pub state: std::collections::BTreeMap<String, String>,
+    acknowledged: bool,
+    pub disposition: Option<ChainAckDisposition>,
+}
+
+impl std::fmt::Debug for DispatchContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DispatchContext")
+            .field("account_id", &self.account_id)
+            .field("key", &self.key)
+            .field("event_kind", &self.event_kind)
+            .field("cancelled", &self.cancelled)
+            .field("state_keys", &self.state.keys().collect::<Vec<_>>())
+            .field("acknowledged", &self.acknowledged)
+            .field("disposition", &self.disposition)
+            .finish()
+    }
+}
+
+impl DispatchContext {
+    pub fn new(account_id: i64, key: impl Into<String>, event_kind: impl Into<String>) -> Self {
+        Self {
+            account_id,
+            key: key.into(),
+            event_kind: event_kind.into(),
+            cancelled: false,
+            state: std::collections::BTreeMap::new(),
+            acknowledged: false,
+            disposition: None,
+        }
+    }
+
+    pub fn set_disposition(&mut self, disposition: ChainAckDisposition) -> bool {
+        if self.acknowledged {
+            return false;
+        }
+        self.acknowledged = true;
+        self.disposition = Some(disposition);
+        true
+    }
+
+    pub fn is_acknowledged(&self) -> bool {
+        self.acknowledged
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MiddlewareStep {
+    Continue,
+    ShortCircuit(ChainAckDisposition),
+}
+
+type MiddlewareFn = std::sync::Arc<dyn Fn(&mut DispatchContext) -> MiddlewareStep + Send + Sync>;
+
+#[derive(Default)]
+pub struct MiddlewareChain {
+    before: Vec<MiddlewareFn>,
+    after: Vec<MiddlewareFn>,
+    pub metrics: DispatchMetrics,
+}
+
+impl std::fmt::Debug for MiddlewareChain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MiddlewareChain")
+            .field("before", &self.before.len())
+            .field("after", &self.after.len())
+            .field("metrics", &self.metrics)
+            .finish()
+    }
+}
+
+impl MiddlewareChain {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_before<F>(&mut self, f: F)
+    where
+        F: Fn(&mut DispatchContext) -> MiddlewareStep + Send + Sync + 'static,
+    {
+        self.before.push(std::sync::Arc::new(f));
+    }
+
+    pub fn add_after<F>(&mut self, f: F)
+    where
+        F: Fn(&mut DispatchContext) -> MiddlewareStep + Send + Sync + 'static,
+    {
+        self.after.push(std::sync::Arc::new(f));
+    }
+
+    pub fn execute<F>(&mut self, ctx: &mut DispatchContext, handler: F) -> ChainAckDisposition
+    where
+        F: FnOnce(&mut DispatchContext) -> ChainAckDisposition,
+    {
+        self.metrics.total = self.metrics.total.saturating_add(1);
+        for mw in &self.before {
+            if let MiddlewareStep::ShortCircuit(d) = mw(ctx) {
+                self.metrics.short_circuited = self.metrics.short_circuited.saturating_add(1);
+                ctx.set_disposition(d);
+                self.record_disposition(d);
+                return d;
+            }
+        }
+        let d = handler(ctx);
+        ctx.set_disposition(d);
+        for mw in self.after.iter().rev() {
+            if let MiddlewareStep::ShortCircuit(_) = mw(ctx) {
+                break;
+            }
+        }
+        let final_d = ctx.disposition.unwrap_or(d);
+        self.record_disposition(final_d);
+        final_d
+    }
+
+    fn record_disposition(&mut self, d: ChainAckDisposition) {
+        match d {
+            ChainAckDisposition::Ack => self.metrics.acked = self.metrics.acked.saturating_add(1),
+            ChainAckDisposition::Retry => {
+                self.metrics.retried = self.metrics.retried.saturating_add(1)
+            }
+            ChainAckDisposition::Reject => {
+                self.metrics.rejected = self.metrics.rejected.saturating_add(1)
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct PerKeyConcurrencyLimiter {
+    max_per_key: usize,
+    active: std::collections::BTreeMap<String, usize>,
+}
+
+impl PerKeyConcurrencyLimiter {
+    pub fn new(max_per_key: usize) -> Self {
+        Self {
+            max_per_key: max_per_key.max(1),
+            active: std::collections::BTreeMap::new(),
+        }
+    }
+
+    pub fn try_acquire(&mut self, key: &str) -> bool {
+        let count = self.active.entry(key.to_owned()).or_insert(0);
+        if *count >= self.max_per_key {
+            return false;
+        }
+        *count += 1;
+        true
+    }
+
+    pub fn release(&mut self, key: &str) {
+        if let Some(count) = self.active.get_mut(key) {
+            if *count <= 1 {
+                self.active.remove(key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    pub fn active_for(&self, key: &str) -> usize {
+        self.active.get(key).copied().unwrap_or(0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1239,5 +1430,38 @@ mod tests {
         let report = router.drain_in_flight();
         assert!(report.accepted_stopped);
         assert_eq!(report.remaining_in_flight, 0);
+    }
+
+    #[test]
+    fn ctx_01_05_middleware_short_circuit_double_ack_and_per_key_limiter() {
+        let mut chain = MiddlewareChain::new();
+        chain.add_before(|ctx| {
+            if ctx.event_kind == "Unauthorized" {
+                MiddlewareStep::ShortCircuit(ChainAckDisposition::Reject)
+            } else {
+                ctx.state.insert("trace".into(), "ok".into());
+                MiddlewareStep::Continue
+            }
+        });
+
+        let mut c1 = DispatchContext::new(1, "chat:10", "NewMessage");
+        let d1 = chain.execute(&mut c1, |ctx| {
+            assert_eq!(ctx.state.get("trace").map(String::as_str), Some("ok"));
+            ChainAckDisposition::Ack
+        });
+        assert_eq!(d1, ChainAckDisposition::Ack);
+        assert!(!c1.set_disposition(ChainAckDisposition::Retry));
+
+        let mut c2 = DispatchContext::new(1, "chat:10", "Unauthorized");
+        let d2 = chain.execute(&mut c2, |_| ChainAckDisposition::Ack);
+        assert_eq!(d2, ChainAckDisposition::Reject);
+        assert_eq!(chain.metrics.short_circuited, 1);
+
+        let mut limiter = PerKeyConcurrencyLimiter::new(1);
+        assert!(limiter.try_acquire("chat:1"));
+        assert!(!limiter.try_acquire("chat:1"));
+        assert!(limiter.try_acquire("chat:2"));
+        limiter.release("chat:1");
+        assert!(limiter.try_acquire("chat:1"));
     }
 }
