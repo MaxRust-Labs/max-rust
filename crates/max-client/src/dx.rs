@@ -686,6 +686,155 @@ impl ObservableChatList {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 0.78.0 · ClientLifecycleCoordinator (BG-01..05)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub enum WorkPriority {
+    ActiveDialog,
+    BackgroundSync,
+    ConstrainedNetwork,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum LifecycleState {
+    Active,
+    Suspended,
+    Resuming,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SuspendReport {
+    pub started_at_ms: i64,
+    pub deadline_ms: i64,
+    pub deadline_exceeded: bool,
+    pub pending_tasks: Vec<String>,
+    pub active_call_preserved: bool,
+    pub prefetches_paused: usize,
+    pub checkpoints_saved: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ResumeOutcome {
+    pub reason: String,
+    pub coalesced_signals: usize,
+    pub sync_cycle_started: bool,
+    pub priority: WorkPriority,
+}
+
+#[derive(Debug)]
+pub struct ClientLifecycleCoordinator {
+    state: LifecycleState,
+    active_call: bool,
+    constrained_network: bool,
+    pending_tasks: Vec<String>,
+    prefetches_active: usize,
+    checkpoints_saved: usize,
+    pending_resume_signals: usize,
+    sync_cycles: u64,
+}
+
+impl Default for ClientLifecycleCoordinator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ClientLifecycleCoordinator {
+    pub fn new() -> Self {
+        Self {
+            state: LifecycleState::Active,
+            active_call: false,
+            constrained_network: false,
+            pending_tasks: Vec::new(),
+            prefetches_active: 0,
+            checkpoints_saved: 0,
+            pending_resume_signals: 0,
+            sync_cycles: 0,
+        }
+    }
+
+    pub fn state(&self) -> LifecycleState {
+        self.state
+    }
+
+    pub fn sync_cycles(&self) -> u64 {
+        self.sync_cycles
+    }
+
+    pub fn set_active_call(&mut self, active: bool) {
+        self.active_call = active;
+    }
+
+    pub fn set_constrained_network(&mut self, constrained: bool) {
+        self.constrained_network = constrained;
+    }
+
+    pub fn register_task(&mut self, task: impl Into<String>) {
+        self.pending_tasks.push(task.into());
+    }
+
+    pub fn set_prefetches_active(&mut self, count: usize) {
+        self.prefetches_active = count;
+    }
+
+    pub fn current_priority(&self) -> WorkPriority {
+        if self.constrained_network {
+            WorkPriority::ConstrainedNetwork
+        } else if self.active_call || self.state == LifecycleState::Active {
+            WorkPriority::ActiveDialog
+        } else {
+            WorkPriority::BackgroundSync
+        }
+    }
+
+    pub fn suspend(&mut self, deadline_ms: i64, now_ms: i64) -> SuspendReport {
+        self.state = LifecycleState::Suspended;
+        let prefetches_paused = self.prefetches_active;
+        self.prefetches_active = 0;
+        let deadline_exceeded = now_ms > deadline_ms;
+        if !deadline_exceeded {
+            self.checkpoints_saved = self.checkpoints_saved.saturating_add(1);
+        }
+        SuspendReport {
+            started_at_ms: now_ms,
+            deadline_ms,
+            deadline_exceeded,
+            pending_tasks: self.pending_tasks.clone(),
+            active_call_preserved: self.active_call,
+            prefetches_paused,
+            checkpoints_saved: self.checkpoints_saved,
+        }
+    }
+
+    pub fn enqueue_resume_signal(&mut self) {
+        self.pending_resume_signals = self.pending_resume_signals.saturating_add(1);
+    }
+
+    pub fn resume(
+        &mut self,
+        reason: impl Into<String>,
+        _now_ms: i64,
+        _sync: &mut SyncService,
+    ) -> ResumeOutcome {
+        let reason = reason.into();
+        let coalesced_signals = self.pending_resume_signals.max(1);
+        self.pending_resume_signals = 0;
+        let sync_cycle_started = self.state != LifecycleState::Active;
+        if sync_cycle_started {
+            self.sync_cycles = self.sync_cycles.saturating_add(1);
+        }
+        self.state = LifecycleState::Active;
+        ResumeOutcome {
+            reason,
+            coalesced_signals,
+            sync_cycle_started,
+            priority: self.current_priority(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -854,5 +1003,29 @@ mod tests {
         let f1 = list.snapshot(ChatListFilter::Folder(1));
         assert_eq!(f1.len(), 2);
         assert_eq!(list.revision(), 3);
+    }
+
+    #[test]
+    fn bg_01_05_suspend_deadline_active_call_and_coalesced_resume() {
+        let mut coord = ClientLifecycleCoordinator::new();
+        let mut sync = SyncService::default();
+        coord.set_active_call(true);
+        coord.set_prefetches_active(4);
+        coord.register_task("media-upload-1");
+
+        let report = coord.suspend(1_000, 1_500);
+        assert!(report.deadline_exceeded);
+        assert!(report.active_call_preserved);
+        assert_eq!(report.prefetches_paused, 4);
+        assert_eq!(report.pending_tasks, vec!["media-upload-1"]);
+
+        for _ in 0..10 {
+            coord.enqueue_resume_signal();
+        }
+        let outcome = coord.resume("network_changed", 2_000, &mut sync);
+        assert_eq!(outcome.coalesced_signals, 10);
+        assert!(outcome.sync_cycle_started);
+        assert_eq!(coord.sync_cycles(), 1);
+        assert_eq!(coord.state(), LifecycleState::Active);
     }
 }
