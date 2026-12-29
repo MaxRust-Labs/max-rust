@@ -54,11 +54,11 @@ Applications · [MaxCLI](https://github.com/MaxRust-Labs/max-cli) · [MaxGram / 
 
 ### Use the SDK
 
-[MaxRust 0.75.0](CHANGELOG.md) adds [0.71.0 `TimelineModel` (`TL-01–05`), 0.72.0 `HistoryFocusController` (`FOCUS-01–05`), 0.73.0 `ObservableChatList` (`LIST-01–05`), 0.74.0 `EntityWatcherRegistry` (`WATCH-01–05`), and 0.75.0 `EventJournal` (`INBOX-01–05`)](docs/roadmap/0.75.0.md). The example pins the SDK revision so it also works before the release tag is published.
+[MaxRust 0.85.0](CHANGELOG.md) adds [0.76.0 `JournalConsumer` (`ACK-01–05`), 0.77.0 `NotificationDecisionEngine` (`NOTIFY-01–05`), 0.78.0 `ClientLifecycleCoordinator` (`BG-01–05`), 0.79.0 `OfflineReconciler` (`OFFLINE-01–05`), 0.80.0 `Router` (`ROUTE-01–05`), 0.81.0 `FilterExpr` (`FILTER-01–05`), 0.82.0 `MiddlewareChain` (`CTX-01–05`), 0.83.0 `MemoryFsmStore` (`FSM-01–05`), 0.84.0 `JobScheduler` (`JOB-01–05`), and 0.85.0 account-scoped handles (`HANDLE-01–05`)](docs/roadmap/0.85.0.md). The example pins the SDK revision so it also works before the release tag is published.
 
 ```toml
 [dependencies]
-max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.75.0", rev = "fa26292" }
+max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.85.0", rev = "2a63bca" }
 tokio = { version = "1", features = ["full"] }
 ```
 

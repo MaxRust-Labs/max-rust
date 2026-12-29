@@ -663,6 +663,149 @@ impl LocalChatOrgStore {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 0.83.0 · FsmKey, FsmStateRecord, FsmStore & MemoryFsmStore (FSM-01..05)
+// ---------------------------------------------------------------------------
+
+pub const CURRENT_FSM_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct FsmKey {
+    pub account_id: i64,
+    pub chat_id: i64,
+    pub thread_id: Option<i64>,
+    pub user_id: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsmStateRecord {
+    pub schema_version: u32,
+    pub revision: u64,
+    pub state_name: String,
+    pub data_json: String,
+    pub expires_at_ms: Option<i64>,
+    pub last_event_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FsmTransitionError {
+    RevisionConflict { expected: u64, actual: u64 },
+    UnsupportedSchemaVersion { version: u32 },
+    Expired,
+    DuplicateEvent { event_id: String },
+}
+
+pub trait FsmStore {
+    fn get(&self, key: &FsmKey, now_ms: i64) -> Result<Option<FsmStateRecord>, FsmTransitionError>;
+    fn compare_and_swap(
+        &mut self,
+        key: &FsmKey,
+        expected_revision: u64,
+        next: FsmStateRecord,
+        now_ms: i64,
+    ) -> Result<FsmStateRecord, FsmTransitionError>;
+    fn clear(&mut self, key: &FsmKey);
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MemoryFsmStore {
+    records: BTreeMap<FsmKey, FsmStateRecord>,
+}
+
+impl MemoryFsmStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn export_snapshot(&self) -> BTreeMap<FsmKey, FsmStateRecord> {
+        self.records.clone()
+    }
+
+    pub fn from_snapshot(records: BTreeMap<FsmKey, FsmStateRecord>) -> Self {
+        Self { records }
+    }
+}
+
+impl FsmStore for MemoryFsmStore {
+    fn get(&self, key: &FsmKey, now_ms: i64) -> Result<Option<FsmStateRecord>, FsmTransitionError> {
+        let Some(rec) = self.records.get(key) else {
+            return Ok(None);
+        };
+        if rec.schema_version != CURRENT_FSM_SCHEMA_VERSION {
+            return Err(FsmTransitionError::UnsupportedSchemaVersion {
+                version: rec.schema_version,
+            });
+        }
+        if let Some(exp) = rec.expires_at_ms {
+            if now_ms >= exp {
+                return Err(FsmTransitionError::Expired);
+            }
+        }
+        Ok(Some(rec.clone()))
+    }
+
+    fn compare_and_swap(
+        &mut self,
+        key: &FsmKey,
+        expected_revision: u64,
+        mut next: FsmStateRecord,
+        now_ms: i64,
+    ) -> Result<FsmStateRecord, FsmTransitionError> {
+        if next.schema_version != CURRENT_FSM_SCHEMA_VERSION {
+            return Err(FsmTransitionError::UnsupportedSchemaVersion {
+                version: next.schema_version,
+            });
+        }
+        let actual_revision = match self.records.get(key) {
+            Some(existing) => {
+                if let Some(exp) = existing.expires_at_ms {
+                    if now_ms >= exp {
+                        0
+                    } else {
+                        if let (Some(prev_ev), Some(next_ev)) = (
+                            existing.last_event_id.as_deref(),
+                            next.last_event_id.as_deref(),
+                        ) {
+                            if prev_ev == next_ev {
+                                return Err(FsmTransitionError::DuplicateEvent {
+                                    event_id: next_ev.to_owned(),
+                                });
+                            }
+                        }
+                        existing.revision
+                    }
+                } else {
+                    if let (Some(prev_ev), Some(next_ev)) = (
+                        existing.last_event_id.as_deref(),
+                        next.last_event_id.as_deref(),
+                    ) {
+                        if prev_ev == next_ev {
+                            return Err(FsmTransitionError::DuplicateEvent {
+                                event_id: next_ev.to_owned(),
+                            });
+                        }
+                    }
+                    existing.revision
+                }
+            }
+            None => 0,
+        };
+        if actual_revision != expected_revision {
+            return Err(FsmTransitionError::RevisionConflict {
+                expected: expected_revision,
+                actual: actual_revision,
+            });
+        }
+        next.revision = actual_revision.saturating_add(1);
+        self.records.insert(key.clone(), next.clone());
+        Ok(next)
+    }
+
+    fn clear(&mut self, key: &FsmKey) {
+        self.records.remove(key);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -787,5 +930,73 @@ mod tests {
         let restored = LocalChatOrgStore::from_snapshot(snap);
         assert!(restored.is_archived(1, 10));
         assert_eq!(restored.local_pins(1), &[10, 20]);
+    }
+
+    #[test]
+    fn fsm_01_05_cas_conflict_restart_schema_version_and_dedup() {
+        let mut store = MemoryFsmStore::new();
+        let key = FsmKey {
+            account_id: 1,
+            chat_id: 10,
+            thread_id: None,
+            user_id: 42,
+        };
+        let r1 = FsmStateRecord {
+            schema_version: CURRENT_FSM_SCHEMA_VERSION,
+            revision: 0,
+            state_name: "await_name".into(),
+            data_json: "{}".into(),
+            expires_at_ms: Some(10_000),
+            last_event_id: Some("ev-1".into()),
+        };
+        let saved = store.compare_and_swap(&key, 0, r1.clone(), 1_000).unwrap();
+        assert_eq!(saved.revision, 1);
+
+        // Concurrent write with stale expected_revision fails.
+        assert!(matches!(
+            store.compare_and_swap(
+                &key,
+                0,
+                FsmStateRecord {
+                    last_event_id: Some("ev-2".into()),
+                    ..r1.clone()
+                },
+                1_100
+            ),
+            Err(FsmTransitionError::RevisionConflict {
+                expected: 0,
+                actual: 1
+            })
+        ));
+
+        // Duplicate event id is rejected.
+        assert!(matches!(
+            store.compare_and_swap(&key, 1, r1, 1_200),
+            Err(FsmTransitionError::DuplicateEvent { .. })
+        ));
+
+        // Snapshot restart preserves record.
+        let mut restored = MemoryFsmStore::from_snapshot(store.export_snapshot());
+        assert_eq!(
+            restored.get(&key, 2_000).unwrap().unwrap().state_name,
+            "await_name"
+        );
+
+        // Unsupported schema version fails explicitly.
+        let bad = FsmStateRecord {
+            schema_version: 99,
+            revision: 1,
+            state_name: "x".into(),
+            data_json: "{}".into(),
+            expires_at_ms: None,
+            last_event_id: Some("ev-3".into()),
+        };
+        assert!(matches!(
+            restored.compare_and_swap(&key, 1, bad, 2_000),
+            Err(FsmTransitionError::UnsupportedSchemaVersion { version: 99 })
+        ));
+
+        restored.clear(&key);
+        assert!(restored.get(&key, 2_000).unwrap().is_none());
     }
 }

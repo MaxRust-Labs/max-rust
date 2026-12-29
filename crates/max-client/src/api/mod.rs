@@ -461,6 +461,108 @@ pub(crate) fn select_settled_missing_ids(
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// 0.85.0 · Account-scoped lightweight handles (HANDLE-01..05)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub enum HandleError {
+    AccountMismatch { expected: i64, actual: i64 },
+    StaleSessionEpoch { expected: u64, actual: u64 },
+    Disconnected,
+    TargetNotFound,
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, serde::Deserialize,
+)]
+pub struct AccountScopedRef {
+    pub account_id: i64,
+    pub session_epoch: u64,
+}
+
+impl AccountScopedRef {
+    pub fn ensure_matches(
+        &self,
+        active_account_id: i64,
+        active_epoch: u64,
+    ) -> Result<(), HandleError> {
+        if self.account_id != active_account_id {
+            return Err(HandleError::AccountMismatch {
+                expected: self.account_id,
+                actual: active_account_id,
+            });
+        }
+        if self.session_epoch != active_epoch {
+            return Err(HandleError::StaleSessionEpoch {
+                expected: self.session_epoch,
+                actual: active_epoch,
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, serde::Deserialize)]
+pub struct MessageHandle {
+    pub scope: AccountScopedRef,
+    pub chat_id: i64,
+    pub message_id: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, serde::Deserialize)]
+pub struct UserHandle {
+    pub scope: AccountScopedRef,
+    pub user_id: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, serde::Deserialize)]
+pub struct ChatHandle {
+    pub scope: AccountScopedRef,
+    pub chat_id: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, serde::Deserialize)]
+pub struct ChannelHandle {
+    pub scope: AccountScopedRef,
+    pub channel_id: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, serde::Deserialize)]
+pub struct CommentHandle {
+    pub scope: AccountScopedRef,
+    pub chat_id: i64,
+    pub root_message_id: i64,
+    pub comment_id: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, serde::Deserialize)]
+pub struct StoryHandle {
+    pub scope: AccountScopedRef,
+    pub owner_id: i64,
+    pub story_id: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, serde::Deserialize)]
+pub struct MediaHandle {
+    pub scope: AccountScopedRef,
+    pub chat_id: i64,
+    pub message_id: i64,
+    pub file_id: i64,
+}
+
+impl MessageHandle {
+    pub fn validate(&self, active_account_id: i64, active_epoch: u64) -> Result<(), HandleError> {
+        self.scope.ensure_matches(active_account_id, active_epoch)
+    }
+}
+
+impl ChatHandle {
+    pub fn validate(&self, active_account_id: i64, active_epoch: u64) -> Result<(), HandleError> {
+        self.scope.ensure_matches(active_account_id, active_epoch)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -517,6 +619,35 @@ mod tests {
         assert_eq!(
             select_settled_missing_ids(&local_short, &remote_short, 50, settled_before),
             vec![2]
+        );
+    }
+
+    #[test]
+    fn handle_01_05_account_scope_epoch_validation_and_clone() {
+        let scope = AccountScopedRef {
+            account_id: 1,
+            session_epoch: 5,
+        };
+        let mh = MessageHandle {
+            scope,
+            chat_id: 100,
+            message_id: 999,
+        };
+        let cloned = mh;
+        assert!(cloned.validate(1, 5).is_ok());
+        assert_eq!(
+            cloned.validate(2, 5),
+            Err(HandleError::AccountMismatch {
+                expected: 1,
+                actual: 2
+            })
+        );
+        assert_eq!(
+            cloned.validate(1, 6),
+            Err(HandleError::StaleSessionEpoch {
+                expected: 5,
+                actual: 6
+            })
         );
     }
 }

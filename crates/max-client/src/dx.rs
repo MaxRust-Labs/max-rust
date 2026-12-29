@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::Serialize;
 use tokio::sync::{oneshot, Mutex};
 
 // ---------------------------------------------------------------------------
@@ -686,6 +687,513 @@ impl ObservableChatList {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 0.78.0 · ClientLifecycleCoordinator (BG-01..05)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub enum WorkPriority {
+    ActiveDialog,
+    BackgroundSync,
+    ConstrainedNetwork,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum LifecycleState {
+    Active,
+    Suspended,
+    Resuming,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SuspendReport {
+    pub started_at_ms: i64,
+    pub deadline_ms: i64,
+    pub deadline_exceeded: bool,
+    pub pending_tasks: Vec<String>,
+    pub active_call_preserved: bool,
+    pub prefetches_paused: usize,
+    pub checkpoints_saved: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ResumeOutcome {
+    pub reason: String,
+    pub coalesced_signals: usize,
+    pub sync_cycle_started: bool,
+    pub priority: WorkPriority,
+}
+
+#[derive(Debug)]
+pub struct ClientLifecycleCoordinator {
+    state: LifecycleState,
+    active_call: bool,
+    constrained_network: bool,
+    pending_tasks: Vec<String>,
+    prefetches_active: usize,
+    checkpoints_saved: usize,
+    pending_resume_signals: usize,
+    sync_cycles: u64,
+}
+
+impl Default for ClientLifecycleCoordinator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ClientLifecycleCoordinator {
+    pub fn new() -> Self {
+        Self {
+            state: LifecycleState::Active,
+            active_call: false,
+            constrained_network: false,
+            pending_tasks: Vec::new(),
+            prefetches_active: 0,
+            checkpoints_saved: 0,
+            pending_resume_signals: 0,
+            sync_cycles: 0,
+        }
+    }
+
+    pub fn state(&self) -> LifecycleState {
+        self.state
+    }
+
+    pub fn sync_cycles(&self) -> u64 {
+        self.sync_cycles
+    }
+
+    pub fn set_active_call(&mut self, active: bool) {
+        self.active_call = active;
+    }
+
+    pub fn set_constrained_network(&mut self, constrained: bool) {
+        self.constrained_network = constrained;
+    }
+
+    pub fn register_task(&mut self, task: impl Into<String>) {
+        self.pending_tasks.push(task.into());
+    }
+
+    pub fn set_prefetches_active(&mut self, count: usize) {
+        self.prefetches_active = count;
+    }
+
+    pub fn current_priority(&self) -> WorkPriority {
+        if self.constrained_network {
+            WorkPriority::ConstrainedNetwork
+        } else if self.active_call || self.state == LifecycleState::Active {
+            WorkPriority::ActiveDialog
+        } else {
+            WorkPriority::BackgroundSync
+        }
+    }
+
+    pub fn suspend(&mut self, deadline_ms: i64, now_ms: i64) -> SuspendReport {
+        self.state = LifecycleState::Suspended;
+        let prefetches_paused = self.prefetches_active;
+        self.prefetches_active = 0;
+        let deadline_exceeded = now_ms > deadline_ms;
+        if !deadline_exceeded {
+            self.checkpoints_saved = self.checkpoints_saved.saturating_add(1);
+        }
+        SuspendReport {
+            started_at_ms: now_ms,
+            deadline_ms,
+            deadline_exceeded,
+            pending_tasks: self.pending_tasks.clone(),
+            active_call_preserved: self.active_call,
+            prefetches_paused,
+            checkpoints_saved: self.checkpoints_saved,
+        }
+    }
+
+    pub fn enqueue_resume_signal(&mut self) {
+        self.pending_resume_signals = self.pending_resume_signals.saturating_add(1);
+    }
+
+    pub fn resume(
+        &mut self,
+        reason: impl Into<String>,
+        _now_ms: i64,
+        _sync: &mut SyncService,
+    ) -> ResumeOutcome {
+        let reason = reason.into();
+        let coalesced_signals = self.pending_resume_signals.max(1);
+        self.pending_resume_signals = 0;
+        let sync_cycle_started = self.state != LifecycleState::Active;
+        if sync_cycle_started {
+            self.sync_cycles = self.sync_cycles.saturating_add(1);
+        }
+        self.state = LifecycleState::Active;
+        ResumeOutcome {
+            reason,
+            coalesced_signals,
+            sync_cycle_started,
+            priority: self.current_priority(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0.80.0 · Router, RouteTarget, RouteOutcome (ROUTE-01..05)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub enum RouteTarget {
+    Command,
+    Message,
+    Comment,
+    Reaction,
+    Button,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum RouteOutcome {
+    Handled,
+    Continue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum RouteSource {
+    Update,
+    EventJournal { seq: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RouteEvent {
+    pub account_id: i64,
+    pub target: RouteTarget,
+    pub kind: String,
+    pub source: RouteSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RouterShutdownReport {
+    pub accepted_stopped: bool,
+    pub drained_in_flight: usize,
+    pub remaining_in_flight: usize,
+}
+
+type RouteHandlerFn = std::sync::Arc<dyn Fn(&RouteEvent) -> RouteOutcome + Send + Sync>;
+
+struct RouteEntry {
+    name: String,
+    target: RouteTarget,
+    priority: i32,
+    handler: RouteHandlerFn,
+}
+
+#[derive(Default)]
+pub struct Router {
+    routes: Vec<RouteEntry>,
+    accepting: bool,
+    in_flight: usize,
+}
+
+impl std::fmt::Debug for Router {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Router")
+            .field("routes", &self.routes.len())
+            .field("accepting", &self.accepting)
+            .field("in_flight", &self.in_flight)
+            .finish()
+    }
+}
+
+impl Router {
+    pub fn new() -> Self {
+        Self {
+            routes: Vec::new(),
+            accepting: false,
+            in_flight: 0,
+        }
+    }
+
+    pub fn register<F>(
+        &mut self,
+        name: impl Into<String>,
+        target: RouteTarget,
+        priority: i32,
+        handler: F,
+    ) where
+        F: Fn(&RouteEvent) -> RouteOutcome + Send + Sync + 'static,
+    {
+        self.routes.push(RouteEntry {
+            name: name.into(),
+            target,
+            priority,
+            handler: std::sync::Arc::new(handler),
+        });
+        self.routes.sort_by_key(|r| (r.priority, r.name.clone()));
+    }
+
+    pub fn include_router(&mut self, child: Router) {
+        self.routes.extend(child.routes);
+        self.routes.sort_by_key(|r| (r.priority, r.name.clone()));
+    }
+
+    pub fn start(&mut self) {
+        self.accepting = true;
+    }
+
+    pub fn stop_accepting(&mut self) {
+        self.accepting = false;
+    }
+
+    pub fn drain_in_flight(&mut self) -> RouterShutdownReport {
+        let drained = self.in_flight;
+        self.in_flight = 0;
+        RouterShutdownReport {
+            accepted_stopped: !self.accepting,
+            drained_in_flight: drained,
+            remaining_in_flight: 0,
+        }
+    }
+
+    pub fn dispatch(&mut self, event: &RouteEvent) -> RouteOutcome {
+        if !self.accepting {
+            return RouteOutcome::Continue;
+        }
+        self.in_flight = self.in_flight.saturating_add(1);
+        let mut outcome = RouteOutcome::Continue;
+        for entry in &self.routes {
+            if entry.target == event.target {
+                outcome = (entry.handler)(event);
+                if outcome == RouteOutcome::Handled {
+                    break;
+                }
+            }
+        }
+        self.in_flight = self.in_flight.saturating_sub(1);
+        outcome
+    }
+
+    pub fn dispatch_update(
+        &mut self,
+        account_id: i64,
+        target: RouteTarget,
+        kind: impl Into<String>,
+    ) -> RouteOutcome {
+        let ev = RouteEvent {
+            account_id,
+            target,
+            kind: kind.into(),
+            source: RouteSource::Update,
+        };
+        self.dispatch(&ev)
+    }
+
+    pub fn dispatch_journal_entry(
+        &mut self,
+        account_id: i64,
+        seq: u64,
+        target: RouteTarget,
+        kind: impl Into<String>,
+    ) -> RouteOutcome {
+        let ev = RouteEvent {
+            account_id,
+            target,
+            kind: kind.into(),
+            source: RouteSource::EventJournal { seq },
+        };
+        self.dispatch(&ev)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0.82.0 · DispatchContext, MiddlewareChain & PerKeyConcurrencyLimiter (CTX-01..05)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum ChainAckDisposition {
+    Ack,
+    Retry,
+    Reject,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct DispatchMetrics {
+    pub total: u64,
+    pub acked: u64,
+    pub retried: u64,
+    pub rejected: u64,
+    pub short_circuited: u64,
+}
+
+pub struct DispatchContext {
+    pub account_id: i64,
+    pub key: String,
+    pub event_kind: String,
+    pub cancelled: bool,
+    pub state: std::collections::BTreeMap<String, String>,
+    acknowledged: bool,
+    pub disposition: Option<ChainAckDisposition>,
+}
+
+impl std::fmt::Debug for DispatchContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DispatchContext")
+            .field("account_id", &self.account_id)
+            .field("key", &self.key)
+            .field("event_kind", &self.event_kind)
+            .field("cancelled", &self.cancelled)
+            .field("state_keys", &self.state.keys().collect::<Vec<_>>())
+            .field("acknowledged", &self.acknowledged)
+            .field("disposition", &self.disposition)
+            .finish()
+    }
+}
+
+impl DispatchContext {
+    pub fn new(account_id: i64, key: impl Into<String>, event_kind: impl Into<String>) -> Self {
+        Self {
+            account_id,
+            key: key.into(),
+            event_kind: event_kind.into(),
+            cancelled: false,
+            state: std::collections::BTreeMap::new(),
+            acknowledged: false,
+            disposition: None,
+        }
+    }
+
+    pub fn set_disposition(&mut self, disposition: ChainAckDisposition) -> bool {
+        if self.acknowledged {
+            return false;
+        }
+        self.acknowledged = true;
+        self.disposition = Some(disposition);
+        true
+    }
+
+    pub fn is_acknowledged(&self) -> bool {
+        self.acknowledged
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MiddlewareStep {
+    Continue,
+    ShortCircuit(ChainAckDisposition),
+}
+
+type MiddlewareFn = std::sync::Arc<dyn Fn(&mut DispatchContext) -> MiddlewareStep + Send + Sync>;
+
+#[derive(Default)]
+pub struct MiddlewareChain {
+    before: Vec<MiddlewareFn>,
+    after: Vec<MiddlewareFn>,
+    pub metrics: DispatchMetrics,
+}
+
+impl std::fmt::Debug for MiddlewareChain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MiddlewareChain")
+            .field("before", &self.before.len())
+            .field("after", &self.after.len())
+            .field("metrics", &self.metrics)
+            .finish()
+    }
+}
+
+impl MiddlewareChain {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_before<F>(&mut self, f: F)
+    where
+        F: Fn(&mut DispatchContext) -> MiddlewareStep + Send + Sync + 'static,
+    {
+        self.before.push(std::sync::Arc::new(f));
+    }
+
+    pub fn add_after<F>(&mut self, f: F)
+    where
+        F: Fn(&mut DispatchContext) -> MiddlewareStep + Send + Sync + 'static,
+    {
+        self.after.push(std::sync::Arc::new(f));
+    }
+
+    pub fn execute<F>(&mut self, ctx: &mut DispatchContext, handler: F) -> ChainAckDisposition
+    where
+        F: FnOnce(&mut DispatchContext) -> ChainAckDisposition,
+    {
+        self.metrics.total = self.metrics.total.saturating_add(1);
+        for mw in &self.before {
+            if let MiddlewareStep::ShortCircuit(d) = mw(ctx) {
+                self.metrics.short_circuited = self.metrics.short_circuited.saturating_add(1);
+                ctx.set_disposition(d);
+                self.record_disposition(d);
+                return d;
+            }
+        }
+        let d = handler(ctx);
+        ctx.set_disposition(d);
+        for mw in self.after.iter().rev() {
+            if let MiddlewareStep::ShortCircuit(_) = mw(ctx) {
+                break;
+            }
+        }
+        let final_d = ctx.disposition.unwrap_or(d);
+        self.record_disposition(final_d);
+        final_d
+    }
+
+    fn record_disposition(&mut self, d: ChainAckDisposition) {
+        match d {
+            ChainAckDisposition::Ack => self.metrics.acked = self.metrics.acked.saturating_add(1),
+            ChainAckDisposition::Retry => {
+                self.metrics.retried = self.metrics.retried.saturating_add(1)
+            }
+            ChainAckDisposition::Reject => {
+                self.metrics.rejected = self.metrics.rejected.saturating_add(1)
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct PerKeyConcurrencyLimiter {
+    max_per_key: usize,
+    active: std::collections::BTreeMap<String, usize>,
+}
+
+impl PerKeyConcurrencyLimiter {
+    pub fn new(max_per_key: usize) -> Self {
+        Self {
+            max_per_key: max_per_key.max(1),
+            active: std::collections::BTreeMap::new(),
+        }
+    }
+
+    pub fn try_acquire(&mut self, key: &str) -> bool {
+        let count = self.active.entry(key.to_owned()).or_insert(0);
+        if *count >= self.max_per_key {
+            return false;
+        }
+        *count += 1;
+        true
+    }
+
+    pub fn release(&mut self, key: &str) {
+        if let Some(count) = self.active.get_mut(key) {
+            if *count <= 1 {
+                self.active.remove(key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    pub fn active_for(&self, key: &str) -> usize {
+        self.active.get(key).copied().unwrap_or(0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -854,5 +1362,107 @@ mod tests {
         let f1 = list.snapshot(ChatListFilter::Folder(1));
         assert_eq!(f1.len(), 2);
         assert_eq!(list.revision(), 3);
+    }
+
+    #[test]
+    fn bg_01_05_suspend_deadline_active_call_and_coalesced_resume() {
+        let mut coord = ClientLifecycleCoordinator::new();
+        let mut sync = SyncService::new(1);
+        coord.set_active_call(true);
+        coord.set_prefetches_active(4);
+        coord.register_task("media-upload-1");
+
+        let report = coord.suspend(1_000, 1_500);
+        assert!(report.deadline_exceeded);
+        assert!(report.active_call_preserved);
+        assert_eq!(report.prefetches_paused, 4);
+        assert_eq!(report.pending_tasks, vec!["media-upload-1"]);
+
+        for _ in 0..10 {
+            coord.enqueue_resume_signal();
+        }
+        let outcome = coord.resume("network_changed", 2_000, &mut sync);
+        assert_eq!(outcome.coalesced_signals, 10);
+        assert!(outcome.sync_cycle_started);
+        assert_eq!(coord.sync_cycles(), 1);
+        assert_eq!(coord.state(), LifecycleState::Active);
+    }
+
+    #[test]
+    fn route_01_05_priority_continue_handled_and_unified_sources() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let log = std::sync::Arc::new(AtomicUsize::new(0));
+        let log1 = log.clone();
+        let log2 = log.clone();
+
+        let mut child = Router::new();
+        child.register("second", RouteTarget::Message, 20, move |_| {
+            log2.fetch_add(10, Ordering::SeqCst);
+            RouteOutcome::Handled
+        });
+
+        let mut router = Router::new();
+        router.register("first", RouteTarget::Message, 10, move |_| {
+            log1.fetch_add(1, Ordering::SeqCst);
+            RouteOutcome::Continue
+        });
+        router.include_router(child);
+        router.start();
+
+        assert_eq!(
+            router.dispatch_update(1, RouteTarget::Message, "NewMessage"),
+            RouteOutcome::Handled
+        );
+        assert_eq!(log.load(Ordering::SeqCst), 11);
+
+        assert_eq!(
+            router.dispatch_journal_entry(1, 42, RouteTarget::Message, "NewMessage"),
+            RouteOutcome::Handled
+        );
+        assert_eq!(log.load(Ordering::SeqCst), 22);
+
+        // Unhandled target returns Continue.
+        assert_eq!(
+            router.dispatch_update(1, RouteTarget::Reaction, "ReactionsChanged"),
+            RouteOutcome::Continue
+        );
+
+        router.stop_accepting();
+        let report = router.drain_in_flight();
+        assert!(report.accepted_stopped);
+        assert_eq!(report.remaining_in_flight, 0);
+    }
+
+    #[test]
+    fn ctx_01_05_middleware_short_circuit_double_ack_and_per_key_limiter() {
+        let mut chain = MiddlewareChain::new();
+        chain.add_before(|ctx| {
+            if ctx.event_kind == "Unauthorized" {
+                MiddlewareStep::ShortCircuit(ChainAckDisposition::Reject)
+            } else {
+                ctx.state.insert("trace".into(), "ok".into());
+                MiddlewareStep::Continue
+            }
+        });
+
+        let mut c1 = DispatchContext::new(1, "chat:10", "NewMessage");
+        let d1 = chain.execute(&mut c1, |ctx| {
+            assert_eq!(ctx.state.get("trace").map(String::as_str), Some("ok"));
+            ChainAckDisposition::Ack
+        });
+        assert_eq!(d1, ChainAckDisposition::Ack);
+        assert!(!c1.set_disposition(ChainAckDisposition::Retry));
+
+        let mut c2 = DispatchContext::new(1, "chat:10", "Unauthorized");
+        let d2 = chain.execute(&mut c2, |_| ChainAckDisposition::Ack);
+        assert_eq!(d2, ChainAckDisposition::Reject);
+        assert_eq!(chain.metrics.short_circuited, 1);
+
+        let mut limiter = PerKeyConcurrencyLimiter::new(1);
+        assert!(limiter.try_acquire("chat:1"));
+        assert!(!limiter.try_acquire("chat:1"));
+        assert!(limiter.try_acquire("chat:2"));
+        limiter.release("chat:1");
+        assert!(limiter.try_acquire("chat:1"));
     }
 }

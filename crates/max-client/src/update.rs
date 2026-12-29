@@ -279,6 +279,355 @@ impl EventJournal {
             .or_insert(0);
         *entry = (*entry).max(seq);
     }
+
+    pub fn cursor(&self, account_id: i64, cursor_name: &str) -> u64 {
+        self.cursors
+            .get(&(account_id, cursor_name.to_owned()))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn entry_by_seq(&self, account_id: i64, seq: u64) -> Option<EventJournalEntry> {
+        self.entries
+            .iter()
+            .find(|e| e.account_id == account_id && e.seq == seq)
+            .cloned()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0.76.0 · JournalConsumer, EventLease, Dead-Letter & contiguous ACK (ACK-01..05)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct EventLease {
+    pub seq: u64,
+    pub lease_id: String,
+    pub consumer_name: String,
+    pub account_id: i64,
+    pub lease_expires_ms: i64,
+    pub attempt: u32,
+    pub idempotency_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub enum DeliveryDecision {
+    Acked {
+        seq: u64,
+        committed_cursor: u64,
+    },
+    Retried {
+        seq: u64,
+        attempt: u32,
+        reason: String,
+    },
+    DeadLettered {
+        seq: u64,
+        attempts: u32,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct DeadLetterEntry {
+    pub seq: u64,
+    pub consumer_name: String,
+    pub account_id: i64,
+    pub attempts: u32,
+    pub reason: String,
+    pub idempotency_key: String,
+    pub failed_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AckError {
+    StaleLease { lease_id: String },
+    UnknownLease { lease_id: String },
+    DeadLetterNotFound { seq: u64 },
+}
+
+#[derive(Debug, Clone, Default, Serialize, serde::Deserialize)]
+pub struct JournalConsumerSnapshot {
+    pub consumer_name: String,
+    pub account_id: i64,
+    pub lease_ttl_ms: i64,
+    pub max_attempts: u32,
+    pub committed_cursor: u64,
+    pub next_lease_gen: u64,
+    pub in_flight: std::collections::BTreeMap<u64, EventLease>,
+    pub attempts: std::collections::BTreeMap<u64, u32>,
+    pub acked_out_of_order: std::collections::BTreeSet<u64>,
+    pub pending_retry: std::collections::BTreeSet<u64>,
+    pub dead_letters: std::collections::VecDeque<DeadLetterEntry>,
+}
+
+/// Lease-based consumer over [`EventJournal`] with contiguous cursor advancement,
+/// bounded retries, idempotency keys, and dead-letter queue (`ACK-01..05`).
+#[derive(Debug)]
+pub struct JournalConsumer {
+    consumer_name: String,
+    account_id: i64,
+    lease_ttl_ms: i64,
+    max_attempts: u32,
+    committed_cursor: u64,
+    next_lease_gen: u64,
+    in_flight: std::collections::BTreeMap<u64, EventLease>,
+    attempts: std::collections::BTreeMap<u64, u32>,
+    acked_out_of_order: std::collections::BTreeSet<u64>,
+    pending_retry: std::collections::BTreeSet<u64>,
+    dead_letters: std::collections::VecDeque<DeadLetterEntry>,
+}
+
+impl JournalConsumer {
+    pub fn new(
+        consumer_name: impl Into<String>,
+        account_id: i64,
+        lease_ttl_ms: i64,
+        max_attempts: u32,
+    ) -> Self {
+        Self {
+            consumer_name: consumer_name.into(),
+            account_id,
+            lease_ttl_ms: lease_ttl_ms.max(1),
+            max_attempts: max_attempts.max(1),
+            committed_cursor: 0,
+            next_lease_gen: 1,
+            in_flight: std::collections::BTreeMap::new(),
+            attempts: std::collections::BTreeMap::new(),
+            acked_out_of_order: std::collections::BTreeSet::new(),
+            pending_retry: std::collections::BTreeSet::new(),
+            dead_letters: std::collections::VecDeque::new(),
+        }
+    }
+
+    pub fn consumer_name(&self) -> &str {
+        &self.consumer_name
+    }
+
+    pub fn account_id(&self) -> i64 {
+        self.account_id
+    }
+
+    pub fn committed_cursor(&self) -> u64 {
+        self.committed_cursor
+    }
+
+    pub fn dead_letters(&self) -> &std::collections::VecDeque<DeadLetterEntry> {
+        &self.dead_letters
+    }
+
+    pub fn idempotency_key(&self, seq: u64) -> String {
+        format!("{}:{}:{}", self.account_id, self.consumer_name, seq)
+    }
+
+    pub fn export_snapshot(&self) -> JournalConsumerSnapshot {
+        JournalConsumerSnapshot {
+            consumer_name: self.consumer_name.clone(),
+            account_id: self.account_id,
+            lease_ttl_ms: self.lease_ttl_ms,
+            max_attempts: self.max_attempts,
+            committed_cursor: self.committed_cursor,
+            next_lease_gen: self.next_lease_gen,
+            in_flight: self.in_flight.clone(),
+            attempts: self.attempts.clone(),
+            acked_out_of_order: self.acked_out_of_order.clone(),
+            pending_retry: self.pending_retry.clone(),
+            dead_letters: self.dead_letters.clone(),
+        }
+    }
+
+    pub fn from_snapshot(snap: JournalConsumerSnapshot) -> Self {
+        Self {
+            consumer_name: snap.consumer_name,
+            account_id: snap.account_id,
+            lease_ttl_ms: snap.lease_ttl_ms.max(1),
+            max_attempts: snap.max_attempts.max(1),
+            committed_cursor: snap.committed_cursor,
+            next_lease_gen: snap.next_lease_gen.max(1),
+            in_flight: snap.in_flight,
+            attempts: snap.attempts,
+            acked_out_of_order: snap.acked_out_of_order,
+            pending_retry: snap.pending_retry,
+            dead_letters: snap.dead_letters,
+        }
+    }
+
+    fn issue_lease(&mut self, seq: u64, now_ms: i64) -> EventLease {
+        let gen = self.next_lease_gen;
+        self.next_lease_gen = self.next_lease_gen.saturating_add(1);
+        let attempt = {
+            let entry = self.attempts.entry(seq).or_insert(0);
+            *entry = entry.saturating_add(1);
+            *entry
+        };
+        let lease = EventLease {
+            seq,
+            lease_id: format!("{}:{}:g{}", self.consumer_name, seq, gen),
+            consumer_name: self.consumer_name.clone(),
+            account_id: self.account_id,
+            lease_expires_ms: now_ms.saturating_add(self.lease_ttl_ms),
+            attempt,
+            idempotency_key: self.idempotency_key(seq),
+        };
+        self.in_flight.insert(seq, lease.clone());
+        lease
+    }
+
+    pub fn reclaim_expired(&mut self, now_ms: i64) -> Vec<u64> {
+        let expired: Vec<u64> = self
+            .in_flight
+            .iter()
+            .filter(|(_, lease)| lease.lease_expires_ms <= now_ms)
+            .map(|(seq, _)| *seq)
+            .collect();
+        for seq in &expired {
+            self.in_flight.remove(seq);
+            self.pending_retry.insert(*seq);
+        }
+        expired
+    }
+
+    pub fn poll_next(&mut self, journal: &EventJournal, now_ms: i64) -> Option<EventLease> {
+        if !journal.is_enabled() {
+            return None;
+        }
+        self.reclaim_expired(now_ms);
+
+        if let Some(seq) = self.pending_retry.iter().next().copied() {
+            self.pending_retry.remove(&seq);
+            if journal.entry_by_seq(self.account_id, seq).is_some() {
+                return Some(self.issue_lease(seq, now_ms));
+            }
+        }
+
+        let entries = match journal.read_from_cursor(self.account_id, &self.consumer_name) {
+            JournalReadOutcome::Disabled => return None,
+            JournalReadOutcome::Entries { entries, .. }
+            | JournalReadOutcome::Gap { entries, .. } => entries,
+        };
+
+        for entry in entries {
+            let seq = entry.seq;
+            if seq <= self.committed_cursor
+                || self.in_flight.contains_key(&seq)
+                || self.acked_out_of_order.contains(&seq)
+                || self.dead_letters.iter().any(|d| d.seq == seq)
+            {
+                continue;
+            }
+            return Some(self.issue_lease(seq, now_ms));
+        }
+        None
+    }
+
+    pub fn ack(
+        &mut self,
+        lease_id: &str,
+        journal: &mut EventJournal,
+        _now_ms: i64,
+    ) -> Result<DeliveryDecision, AckError> {
+        let seq = self
+            .in_flight
+            .iter()
+            .find(|(_, l)| l.lease_id == lease_id)
+            .map(|(seq, _)| *seq)
+            .ok_or_else(|| {
+                if self.acked_out_of_order.is_empty() && self.in_flight.is_empty() {
+                    AckError::UnknownLease {
+                        lease_id: lease_id.to_owned(),
+                    }
+                } else {
+                    AckError::StaleLease {
+                        lease_id: lease_id.to_owned(),
+                    }
+                }
+            })?;
+
+        self.in_flight.remove(&seq);
+        self.attempts.remove(&seq);
+        self.acked_out_of_order.insert(seq);
+
+        while self
+            .acked_out_of_order
+            .contains(&self.committed_cursor.saturating_add(1))
+        {
+            let next = self.committed_cursor.saturating_add(1);
+            self.acked_out_of_order.remove(&next);
+            self.committed_cursor = next;
+        }
+        journal.commit_cursor(
+            self.account_id,
+            self.consumer_name.clone(),
+            self.committed_cursor,
+        );
+
+        Ok(DeliveryDecision::Acked {
+            seq,
+            committed_cursor: self.committed_cursor,
+        })
+    }
+
+    pub fn nack(
+        &mut self,
+        lease_id: &str,
+        reason: impl Into<String>,
+        now_ms: i64,
+    ) -> Result<DeliveryDecision, AckError> {
+        let reason = reason.into();
+        let seq = self
+            .in_flight
+            .iter()
+            .find(|(_, l)| l.lease_id == lease_id)
+            .map(|(seq, _)| *seq)
+            .ok_or_else(|| AckError::StaleLease {
+                lease_id: lease_id.to_owned(),
+            })?;
+
+        let lease = match self.in_flight.remove(&seq) {
+            Some(l) => l,
+            None => {
+                return Err(AckError::StaleLease {
+                    lease_id: lease_id.to_owned(),
+                });
+            }
+        };
+
+        if lease.attempt >= self.max_attempts {
+            self.dead_letters.push_back(DeadLetterEntry {
+                seq,
+                consumer_name: self.consumer_name.clone(),
+                account_id: self.account_id,
+                attempts: lease.attempt,
+                reason: reason.clone(),
+                idempotency_key: lease.idempotency_key,
+                failed_at_ms: now_ms,
+            });
+            return Ok(DeliveryDecision::DeadLettered {
+                seq,
+                attempts: lease.attempt,
+                reason,
+            });
+        }
+
+        self.pending_retry.insert(seq);
+        Ok(DeliveryDecision::Retried {
+            seq,
+            attempt: lease.attempt,
+            reason,
+        })
+    }
+
+    pub fn retry_dead_letter(&mut self, seq: u64) -> Result<(), AckError> {
+        let pos = self
+            .dead_letters
+            .iter()
+            .position(|d| d.seq == seq)
+            .ok_or(AckError::DeadLetterNotFound { seq })?;
+        self.dead_letters.remove(pos);
+        self.attempts.remove(&seq);
+        self.pending_retry.insert(seq);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -315,5 +664,72 @@ mod tests {
             }
             other => panic!("expected Gap, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn ack_01_05_contiguous_cursor_lease_reclaim_dlq_and_isolation() {
+        let mut j = EventJournal::new(true, 16, 60_000);
+        let s1 = j.append(7, 1, "ws", "NewMessage", 100).unwrap();
+        let s2 = j.append(7, 1, "ws", "NewMessage", 200).unwrap();
+        let s3 = j.append(7, 1, "ws", "NewMessage", 300).unwrap();
+        assert_eq!((s1, s2, s3), (1, 2, 3));
+
+        let mut c1 = JournalConsumer::new("worker-a", 7, 1_000, 2);
+        let mut c2 = JournalConsumer::new("worker-b", 7, 1_000, 2);
+
+        let l1 = c1.poll_next(&j, 1_000).unwrap();
+        let l2 = c1.poll_next(&j, 1_000).unwrap();
+        assert_eq!(l1.idempotency_key, "7:worker-a:1");
+        assert_eq!(l2.seq, 2);
+
+        // Out-of-order ACK for seq=2 must NOT advance committed cursor past seq=1.
+        let d2 = c1.ack(&l2.lease_id, &mut j, 1_100).unwrap();
+        assert_eq!(
+            d2,
+            DeliveryDecision::Acked {
+                seq: 2,
+                committed_cursor: 0
+            }
+        );
+        assert_eq!(j.cursor(7, "worker-a"), 0);
+
+        // Lease expiration reclaims seq=1; old lease_id is rejected as StaleLease.
+        let reclaimed = c1.reclaim_expired(2_500);
+        assert_eq!(reclaimed, vec![1]);
+        assert!(matches!(
+            c1.ack(&l1.lease_id, &mut j, 2_600),
+            Err(AckError::StaleLease { .. })
+        ));
+
+        // Second attempt fails -> dead-letter queue.
+        let l1_retry = c1.poll_next(&j, 2_600).unwrap();
+        assert_eq!(l1_retry.seq, 1);
+        assert_eq!(l1_retry.attempt, 2);
+        let nack = c1.nack(&l1_retry.lease_id, "boom", 2_700).unwrap();
+        assert!(matches!(
+            nack,
+            DeliveryDecision::DeadLettered { seq: 1, .. }
+        ));
+        assert_eq!(c1.dead_letters().len(), 1);
+
+        // Restore via snapshot and retry dead letter preserving original seq.
+        let snap = c1.export_snapshot();
+        let mut c1_restored = JournalConsumer::from_snapshot(snap);
+        c1_restored.retry_dead_letter(1).unwrap();
+        let l1_final = c1_restored.poll_next(&j, 3_000).unwrap();
+        assert_eq!(l1_final.seq, 1);
+        let d1 = c1_restored.ack(&l1_final.lease_id, &mut j, 3_100).unwrap();
+        assert_eq!(
+            d1,
+            DeliveryDecision::Acked {
+                seq: 1,
+                committed_cursor: 2
+            }
+        );
+        assert_eq!(j.cursor(7, "worker-a"), 2);
+
+        // Second consumer cursor is completely independent.
+        let other = c2.poll_next(&j, 3_100).unwrap();
+        assert_eq!(other.seq, 1);
     }
 }
