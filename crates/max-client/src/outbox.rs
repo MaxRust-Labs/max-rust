@@ -1183,6 +1183,244 @@ impl JobScheduler {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 0.94.0 · MessageBridgeEngine & loop prevention (BRIDGE-01..05)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct BridgeScope {
+    pub account_id: i64,
+    pub channel_id: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeIdPair {
+    pub scope: BridgeScope,
+    pub local_id: i64,
+    pub external_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BridgeOriginTag {
+    pub adapter_id: String,
+    pub origin_event_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingParentEntry {
+    pub scope: BridgeScope,
+    pub local_id: i64,
+    pub external_id: String,
+    pub waiting_for_external_parent: String,
+    pub enqueued_at_ms: i64,
+    pub expires_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BridgeOutcome {
+    Bridged { resolved_parent_local: Option<i64> },
+    SkippedLoop,
+    Duplicate,
+    DeferredAwaitingParent,
+    ParentMissing { parent_external_id: String },
+    ContentSharingDenied,
+    UnsupportedAttachment { kind: String },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MessageBridgeSnapshot {
+    pub local_to_external: BTreeMap<(BridgeScope, i64), String>,
+    pub external_to_local: BTreeMap<(BridgeScope, String), i64>,
+    pub seen_origins: Vec<BridgeOriginTag>,
+    pub pending_parents: Vec<PendingParentEntry>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MessageBridgeEngine {
+    adapter_id: String,
+    max_pending_parents: usize,
+    parent_ttl_ms: i64,
+    local_to_external: BTreeMap<(BridgeScope, i64), String>,
+    external_to_local: BTreeMap<(BridgeScope, String), i64>,
+    seen_origins: std::collections::BTreeSet<BridgeOriginTag>,
+    pending_parents: Vec<PendingParentEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BridgeIncomingMessage<'a> {
+    pub scope: BridgeScope,
+    pub local_id: i64,
+    pub external_id: String,
+    pub origin: BridgeOriginTag,
+    pub reply_to_external: Option<&'a str>,
+    pub allow_content_sharing: bool,
+    pub attachment_kind: Option<&'a str>,
+    pub now_ms: i64,
+}
+
+impl MessageBridgeEngine {
+    pub fn new(adapter_id: impl Into<String>, max_pending_parents: usize, parent_ttl_ms: i64) -> Self {
+        Self {
+            adapter_id: adapter_id.into(),
+            max_pending_parents: max_pending_parents.max(1),
+            parent_ttl_ms: parent_ttl_ms.max(1),
+            local_to_external: BTreeMap::new(),
+            external_to_local: BTreeMap::new(),
+            seen_origins: std::collections::BTreeSet::new(),
+            pending_parents: Vec::new(),
+        }
+    }
+
+    pub fn export_snapshot(&self) -> MessageBridgeSnapshot {
+        MessageBridgeSnapshot {
+            local_to_external: self.local_to_external.clone(),
+            external_to_local: self.external_to_local.clone(),
+            seen_origins: self.seen_origins.iter().cloned().collect(),
+            pending_parents: self.pending_parents.clone(),
+        }
+    }
+
+    pub fn from_snapshot(
+        adapter_id: impl Into<String>,
+        max_pending_parents: usize,
+        parent_ttl_ms: i64,
+        snap: MessageBridgeSnapshot,
+    ) -> Self {
+        Self {
+            adapter_id: adapter_id.into(),
+            max_pending_parents: max_pending_parents.max(1),
+            parent_ttl_ms: parent_ttl_ms.max(1),
+            local_to_external: snap.local_to_external,
+            external_to_local: snap.external_to_local,
+            seen_origins: snap.seen_origins.into_iter().collect(),
+            pending_parents: snap.pending_parents,
+        }
+    }
+
+    pub fn lookup_local(&self, scope: &BridgeScope, external_id: &str) -> Option<i64> {
+        self.external_to_local
+            .get(&(scope.clone(), external_id.to_owned()))
+            .copied()
+    }
+
+    pub fn lookup_external(&self, scope: &BridgeScope, local_id: i64) -> Option<&str> {
+        self.local_to_external
+            .get(&(scope.clone(), local_id))
+            .map(String::as_str)
+    }
+
+    pub fn record_mapping(&mut self, pair: BridgeIdPair) {
+        self.local_to_external
+            .insert((pair.scope.clone(), pair.local_id), pair.external_id.clone());
+        self.external_to_local
+            .insert((pair.scope, pair.external_id), pair.local_id);
+    }
+
+    pub fn ingest_external(&mut self, msg: BridgeIncomingMessage<'_>) -> BridgeOutcome {
+        let BridgeIncomingMessage {
+            scope,
+            local_id,
+            external_id,
+            origin,
+            reply_to_external,
+            allow_content_sharing,
+            attachment_kind,
+            now_ms,
+        } = msg;
+        if origin.adapter_id == self.adapter_id {
+            return BridgeOutcome::SkippedLoop;
+        }
+        if !allow_content_sharing {
+            return BridgeOutcome::ContentSharingDenied;
+        }
+        if let Some(kind) = attachment_kind {
+            if !matches!(kind, "photo" | "video" | "file" | "voice") {
+                return BridgeOutcome::UnsupportedAttachment {
+                    kind: kind.to_owned(),
+                };
+            }
+        }
+        if self.external_to_local.contains_key(&(scope.clone(), external_id.clone()))
+            || !self.seen_origins.insert(origin)
+        {
+            return BridgeOutcome::Duplicate;
+        }
+
+        self.prune_expired_parents(now_ms);
+        let mut resolved_parent = None;
+        if let Some(parent_ext) = reply_to_external {
+            match self.lookup_local(&scope, parent_ext) {
+                Some(pid) => resolved_parent = Some(pid),
+                None => {
+                    if self.pending_parents.len() >= self.max_pending_parents {
+                        return BridgeOutcome::ParentMissing {
+                            parent_external_id: parent_ext.to_owned(),
+                        };
+                    }
+                    self.pending_parents.push(PendingParentEntry {
+                        scope,
+                        local_id,
+                        external_id,
+                        waiting_for_external_parent: parent_ext.to_owned(),
+                        enqueued_at_ms: now_ms,
+                        expires_at_ms: now_ms.saturating_add(self.parent_ttl_ms),
+                    });
+                    return BridgeOutcome::DeferredAwaitingParent;
+                }
+            }
+        }
+
+        self.record_mapping(BridgeIdPair {
+            scope,
+            local_id,
+            external_id,
+        });
+        BridgeOutcome::Bridged {
+            resolved_parent_local: resolved_parent,
+        }
+    }
+
+    pub fn flush_resolved_parents(&mut self, now_ms: i64) -> Vec<BridgeIdPair> {
+        let mut resolved = Vec::new();
+        let mut remaining = Vec::new();
+        for entry in self.pending_parents.drain(..) {
+            if entry.expires_at_ms <= now_ms {
+                continue;
+            }
+            if self
+                .lookup_local(&entry.scope, &entry.waiting_for_external_parent)
+                .is_some()
+            {
+                let pair = BridgeIdPair {
+                    scope: entry.scope,
+                    local_id: entry.local_id,
+                    external_id: entry.external_id,
+                };
+                self.record_mapping(pair.clone());
+                resolved.push(pair);
+            } else {
+                remaining.push(entry);
+            }
+        }
+        self.pending_parents = remaining;
+        resolved
+    }
+
+    pub fn prune_expired_parents(&mut self, now_ms: i64) -> Vec<PendingParentEntry> {
+        let mut expired = Vec::new();
+        let mut kept = Vec::new();
+        for entry in self.pending_parents.drain(..) {
+            if entry.expires_at_ms <= now_ms {
+                expired.push(entry);
+            } else {
+                kept.push(entry);
+            }
+        }
+        self.pending_parents = kept;
+        expired
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1575,5 +1813,108 @@ mod tests {
         sched.mark_step_completed("digest", "fetch");
         assert!(sched.is_step_completed("digest", "fetch"));
         assert!(sched.complete_run("digest", &runs[0].run_id));
+    }
+
+    #[test]
+    fn bridge_01_05_loop_prevention_pending_parents_ttl_sharing_and_restart() {
+        let scope = BridgeScope {
+            account_id: 1,
+            channel_id: 100,
+        };
+        let mut b = MessageBridgeEngine::new("max-adapter", 2, 5_000);
+
+        // Echo from same adapter is skipped (loop prevention).
+        assert_eq!(
+            b.ingest_external(BridgeIncomingMessage {
+                scope: scope.clone(),
+                local_id: 1,
+                external_id: "ext-1".into(),
+                origin: BridgeOriginTag {
+                    adapter_id: "max-adapter".into(),
+                    origin_event_id: "o1".into(),
+                },
+                reply_to_external: None,
+                allow_content_sharing: true,
+                attachment_kind: None,
+                now_ms: 1_000,
+            }),
+            BridgeOutcome::SkippedLoop
+        );
+
+        // Content sharing denied & unsupported attachment.
+        assert_eq!(
+            b.ingest_external(BridgeIncomingMessage {
+                scope: scope.clone(),
+                local_id: 2,
+                external_id: "ext-2".into(),
+                origin: BridgeOriginTag {
+                    adapter_id: "tg-adapter".into(),
+                    origin_event_id: "o2".into(),
+                },
+                reply_to_external: None,
+                allow_content_sharing: false,
+                attachment_kind: None,
+                now_ms: 1_000,
+            }),
+            BridgeOutcome::ContentSharingDenied
+        );
+        assert!(matches!(
+            b.ingest_external(BridgeIncomingMessage {
+                scope: scope.clone(),
+                local_id: 3,
+                external_id: "ext-3".into(),
+                origin: BridgeOriginTag {
+                    adapter_id: "tg-adapter".into(),
+                    origin_event_id: "o3".into(),
+                },
+                reply_to_external: None,
+                allow_content_sharing: true,
+                attachment_kind: Some("sticker_3d"),
+                now_ms: 1_000,
+            }),
+            BridgeOutcome::UnsupportedAttachment { .. }
+        ));
+
+        // Out-of-order reply waits for parent, survives snapshot restart, then resolves.
+        assert_eq!(
+            b.ingest_external(BridgeIncomingMessage {
+                scope: scope.clone(),
+                local_id: 11,
+                external_id: "ext-child".into(),
+                origin: BridgeOriginTag {
+                    adapter_id: "tg-adapter".into(),
+                    origin_event_id: "o4".into(),
+                },
+                reply_to_external: Some("ext-parent"),
+                allow_content_sharing: true,
+                attachment_kind: None,
+                now_ms: 1_000,
+            }),
+            BridgeOutcome::DeferredAwaitingParent
+        );
+        let mut restored =
+            MessageBridgeEngine::from_snapshot("max-adapter", 2, 5_000, b.export_snapshot());
+        assert_eq!(
+            restored.ingest_external(BridgeIncomingMessage {
+                scope: scope.clone(),
+                local_id: 10,
+                external_id: "ext-parent".into(),
+                origin: BridgeOriginTag {
+                    adapter_id: "tg-adapter".into(),
+                    origin_event_id: "o5".into(),
+                },
+                reply_to_external: None,
+                allow_content_sharing: true,
+                attachment_kind: Some("photo"),
+                now_ms: 1_500,
+            }),
+            BridgeOutcome::Bridged {
+                resolved_parent_local: None
+            }
+        );
+        let flushed = restored.flush_resolved_parents(2_000);
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(restored.lookup_local(&scope, "ext-child"), Some(11));
+        assert_eq!(restored.lookup_external(&scope, 10), Some("ext-parent"));
     }
 }
