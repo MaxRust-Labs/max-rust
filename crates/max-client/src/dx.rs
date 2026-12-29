@@ -835,6 +835,173 @@ impl ClientLifecycleCoordinator {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 0.80.0 · Router, RouteTarget, RouteOutcome (ROUTE-01..05)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub enum RouteTarget {
+    Command,
+    Message,
+    Comment,
+    Reaction,
+    Button,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum RouteOutcome {
+    Handled,
+    Continue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum RouteSource {
+    Update,
+    EventJournal { seq: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RouteEvent {
+    pub account_id: i64,
+    pub target: RouteTarget,
+    pub kind: String,
+    pub source: RouteSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RouterShutdownReport {
+    pub accepted_stopped: bool,
+    pub drained_in_flight: usize,
+    pub remaining_in_flight: usize,
+}
+
+type RouteHandlerFn = std::sync::Arc<dyn Fn(&RouteEvent) -> RouteOutcome + Send + Sync>;
+
+struct RouteEntry {
+    name: String,
+    target: RouteTarget,
+    priority: i32,
+    handler: RouteHandlerFn,
+}
+
+#[derive(Default)]
+pub struct Router {
+    routes: Vec<RouteEntry>,
+    accepting: bool,
+    in_flight: usize,
+}
+
+impl std::fmt::Debug for Router {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Router")
+            .field("routes", &self.routes.len())
+            .field("accepting", &self.accepting)
+            .field("in_flight", &self.in_flight)
+            .finish()
+    }
+}
+
+impl Router {
+    pub fn new() -> Self {
+        Self {
+            routes: Vec::new(),
+            accepting: false,
+            in_flight: 0,
+        }
+    }
+
+    pub fn register<F>(
+        &mut self,
+        name: impl Into<String>,
+        target: RouteTarget,
+        priority: i32,
+        handler: F,
+    ) where
+        F: Fn(&RouteEvent) -> RouteOutcome + Send + Sync + 'static,
+    {
+        self.routes.push(RouteEntry {
+            name: name.into(),
+            target,
+            priority,
+            handler: std::sync::Arc::new(handler),
+        });
+        self.routes.sort_by_key(|r| (r.priority, r.name.clone()));
+    }
+
+    pub fn include_router(&mut self, child: Router) {
+        self.routes.extend(child.routes);
+        self.routes.sort_by_key(|r| (r.priority, r.name.clone()));
+    }
+
+    pub fn start(&mut self) {
+        self.accepting = true;
+    }
+
+    pub fn stop_accepting(&mut self) {
+        self.accepting = false;
+    }
+
+    pub fn drain_in_flight(&mut self) -> RouterShutdownReport {
+        let drained = self.in_flight;
+        self.in_flight = 0;
+        RouterShutdownReport {
+            accepted_stopped: !self.accepting,
+            drained_in_flight: drained,
+            remaining_in_flight: 0,
+        }
+    }
+
+    pub fn dispatch(&mut self, event: &RouteEvent) -> RouteOutcome {
+        if !self.accepting {
+            return RouteOutcome::Continue;
+        }
+        self.in_flight = self.in_flight.saturating_add(1);
+        let mut outcome = RouteOutcome::Continue;
+        for entry in &self.routes {
+            if entry.target == event.target {
+                outcome = (entry.handler)(event);
+                if outcome == RouteOutcome::Handled {
+                    break;
+                }
+            }
+        }
+        self.in_flight = self.in_flight.saturating_sub(1);
+        outcome
+    }
+
+    pub fn dispatch_update(
+        &mut self,
+        account_id: i64,
+        target: RouteTarget,
+        kind: impl Into<String>,
+    ) -> RouteOutcome {
+        let ev = RouteEvent {
+            account_id,
+            target,
+            kind: kind.into(),
+            source: RouteSource::Update,
+        };
+        self.dispatch(&ev)
+    }
+
+    pub fn dispatch_journal_entry(
+        &mut self,
+        account_id: i64,
+        seq: u64,
+        target: RouteTarget,
+        kind: impl Into<String>,
+    ) -> RouteOutcome {
+        let ev = RouteEvent {
+            account_id,
+            target,
+            kind: kind.into(),
+            source: RouteSource::EventJournal { seq },
+        };
+        self.dispatch(&ev)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1027,5 +1194,50 @@ mod tests {
         assert!(outcome.sync_cycle_started);
         assert_eq!(coord.sync_cycles(), 1);
         assert_eq!(coord.state(), LifecycleState::Active);
+    }
+
+    #[test]
+    fn route_01_05_priority_continue_handled_and_unified_sources() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let log = std::sync::Arc::new(AtomicUsize::new(0));
+        let log1 = log.clone();
+        let log2 = log.clone();
+
+        let mut child = Router::new();
+        child.register("second", RouteTarget::Message, 20, move |_| {
+            log2.fetch_add(10, Ordering::SeqCst);
+            RouteOutcome::Handled
+        });
+
+        let mut router = Router::new();
+        router.register("first", RouteTarget::Message, 10, move |_| {
+            log1.fetch_add(1, Ordering::SeqCst);
+            RouteOutcome::Continue
+        });
+        router.include_router(child);
+        router.start();
+
+        assert_eq!(
+            router.dispatch_update(1, RouteTarget::Message, "NewMessage"),
+            RouteOutcome::Handled
+        );
+        assert_eq!(log.load(Ordering::SeqCst), 11);
+
+        assert_eq!(
+            router.dispatch_journal_entry(1, 42, RouteTarget::Message, "NewMessage"),
+            RouteOutcome::Handled
+        );
+        assert_eq!(log.load(Ordering::SeqCst), 22);
+
+        // Unhandled target returns Continue.
+        assert_eq!(
+            router.dispatch_update(1, RouteTarget::Reaction, "ReactionsChanged"),
+            RouteOutcome::Continue
+        );
+
+        router.stop_accepting();
+        let report = router.drain_in_flight();
+        assert!(report.accepted_stopped);
+        assert_eq!(report.remaining_in_flight, 0);
     }
 }
