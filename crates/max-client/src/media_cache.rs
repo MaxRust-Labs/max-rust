@@ -773,6 +773,188 @@ impl SharedContentLibrary {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 0.96.0 · PersonalDriveIndex over explicit target chat (DRIVE-01..05)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PersonalDriveConfig {
+    pub account_id: i64,
+    /// Must point to an existing chat explicitly chosen by the caller; never auto-created.
+    pub target_chat_id: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VirtualFolder {
+    pub folder_id: String,
+    pub name: String,
+    pub parent_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DriveFileVersion {
+    pub version: u32,
+    pub message_id: i64,
+    pub author_id: i64,
+    pub size_bytes: u64,
+    pub uploaded_at_ms: i64,
+    pub url_expired: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DriveFileEntry {
+    pub object_key: String,
+    pub file_name: String,
+    pub folder_id: Option<String>,
+    pub authors: Vec<i64>,
+    pub versions: Vec<DriveFileVersion>,
+    pub source_deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct DriveRebuildReport {
+    pub restored_files: usize,
+    pub unrecoverable_local_metadata: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DriveError {
+    AccessDenied,
+    InvalidTargetChat,
+    FolderNotFound { folder_id: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct PersonalDriveIndex {
+    config: PersonalDriveConfig,
+    folders: std::collections::BTreeMap<String, VirtualFolder>,
+    files: std::collections::BTreeMap<String, DriveFileEntry>,
+    message_to_key: std::collections::BTreeMap<i64, String>,
+}
+
+impl PersonalDriveIndex {
+    pub fn new(config: PersonalDriveConfig) -> Result<Self, DriveError> {
+        if config.target_chat_id == 0 {
+            return Err(DriveError::InvalidTargetChat);
+        }
+        Ok(Self {
+            config,
+            folders: std::collections::BTreeMap::new(),
+            files: std::collections::BTreeMap::new(),
+            message_to_key: std::collections::BTreeMap::new(),
+        })
+    }
+
+    pub fn config(&self) -> &PersonalDriveConfig {
+        &self.config
+    }
+
+    pub fn ensure_scope(&self, account_id: i64, chat_id: i64) -> Result<(), DriveError> {
+        if account_id != self.config.account_id || chat_id != self.config.target_chat_id {
+            return Err(DriveError::AccessDenied);
+        }
+        Ok(())
+    }
+
+    pub fn create_folder(&mut self, folder: VirtualFolder) {
+        self.folders.insert(folder.folder_id.clone(), folder);
+    }
+
+    pub fn upsert_file_ref(
+        &mut self,
+        account_id: i64,
+        chat_id: i64,
+        object_key: impl Into<String>,
+        file_name: impl Into<String>,
+        folder_id: Option<String>,
+        version: DriveFileVersion,
+    ) -> Result<(), DriveError> {
+        self.ensure_scope(account_id, chat_id)?;
+        if let Some(ref fid) = folder_id {
+            if !self.folders.contains_key(fid) {
+                return Err(DriveError::FolderNotFound {
+                    folder_id: fid.clone(),
+                });
+            }
+        }
+        let key = object_key.into();
+        self.message_to_key.insert(version.message_id, key.clone());
+        let entry = self.files.entry(key.clone()).or_insert_with(|| DriveFileEntry {
+            object_key: key,
+            file_name: file_name.into(),
+            folder_id,
+            authors: Vec::new(),
+            versions: Vec::new(),
+            source_deleted: false,
+        });
+        if !entry.authors.contains(&version.author_id) {
+            entry.authors.push(version.author_id);
+        }
+        if !entry.versions.iter().any(|v| v.message_id == version.message_id) {
+            entry.versions.push(version);
+            entry.versions.sort_by_key(|v| (v.version, v.uploaded_at_ms));
+        }
+        Ok(())
+    }
+
+    pub fn mark_message_deleted(&mut self, message_id: i64) -> bool {
+        let Some(key) = self.message_to_key.remove(&message_id) else {
+            return false;
+        };
+        if let Some(entry) = self.files.get_mut(&key) {
+            entry.source_deleted = true;
+            return true;
+        }
+        false
+    }
+
+    pub fn mark_url_expired(&mut self, object_key: &str, message_id: i64) -> bool {
+        if let Some(entry) = self.files.get_mut(object_key) {
+            for v in &mut entry.versions {
+                if v.message_id == message_id {
+                    v.url_expired = true;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn get(&self, object_key: &str) -> Option<&DriveFileEntry> {
+        self.files.get(object_key)
+    }
+
+    pub fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    /// Rebuilds the index from message history tuples: `(object_key, file_name, version, had_local_folder_meta)`.
+    pub fn rebuild_from_history(
+        &mut self,
+        account_id: i64,
+        chat_id: i64,
+        items: Vec<(String, String, DriveFileVersion, bool)>,
+    ) -> Result<DriveRebuildReport, DriveError> {
+        self.ensure_scope(account_id, chat_id)?;
+        let mut report = DriveRebuildReport::default();
+        for (key, name, version, had_folder_meta) in items {
+            let before = self.files.len();
+            self.upsert_file_ref(account_id, chat_id, key, name, None, version)?;
+            if self.files.len() > before {
+                report.restored_files += 1;
+            }
+            if had_folder_meta {
+                report.unrecoverable_local_metadata += 1;
+            }
+        }
+        Ok(report)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -995,5 +1177,76 @@ mod tests {
         assert!(links.iter().all(|i| !i.local_available));
         lib.remove_message(1, 10);
         assert_eq!(lib.filter(1, Some(SharedMediaCategory::Link)).len(), 1);
+    }
+
+    #[test]
+    fn drive_01_05_scope_dedup_expiry_delete_and_rebuild() {
+        assert_eq!(
+            PersonalDriveIndex::new(PersonalDriveConfig {
+                account_id: 1,
+                target_chat_id: 0,
+            })
+            .unwrap_err(),
+            DriveError::InvalidTargetChat
+        );
+
+        let mut drive = PersonalDriveIndex::new(PersonalDriveConfig {
+            account_id: 1,
+            target_chat_id: 77,
+        })
+        .unwrap();
+        drive.create_folder(VirtualFolder {
+            folder_id: "docs".into(),
+            name: "Docs".into(),
+            parent_id: None,
+        });
+
+        let v1 = DriveFileVersion {
+            version: 1,
+            message_id: 100,
+            author_id: 10,
+            size_bytes: 512,
+            uploaded_at_ms: 1_000,
+            url_expired: false,
+        };
+        let v2 = DriveFileVersion {
+            version: 2,
+            message_id: 101,
+            author_id: 20,
+            size_bytes: 1_024,
+            uploaded_at_ms: 2_000,
+            url_expired: false,
+        };
+
+        // Wrong account or chat is rejected.
+        assert_eq!(
+            drive.upsert_file_ref(2, 77, "obj-1", "a.pdf", Some("docs".into()), v1.clone()),
+            Err(DriveError::AccessDenied)
+        );
+        drive
+            .upsert_file_ref(1, 77, "obj-1", "a.pdf", Some("docs".into()), v1.clone())
+            .unwrap();
+        drive
+            .upsert_file_ref(1, 77, "obj-1", "a.pdf", Some("docs".into()), v2)
+            .unwrap();
+        let entry = drive.get("obj-1").unwrap();
+        assert_eq!(entry.authors, vec![10, 20]);
+        assert_eq!(entry.versions.len(), 2);
+
+        assert!(drive.mark_url_expired("obj-1", 100));
+        assert!(drive.get("obj-1").unwrap().versions[0].url_expired);
+        assert!(drive.mark_message_deleted(100));
+        assert!(drive.get("obj-1").unwrap().source_deleted);
+
+        let mut empty = PersonalDriveIndex::new(PersonalDriveConfig {
+            account_id: 1,
+            target_chat_id: 77,
+        })
+        .unwrap();
+        let rep = empty
+            .rebuild_from_history(1, 77, vec![("obj-1".into(), "a.pdf".into(), v1, true)])
+            .unwrap();
+        assert_eq!(rep.restored_files, 1);
+        assert_eq!(rep.unrecoverable_local_metadata, 1);
     }
 }
