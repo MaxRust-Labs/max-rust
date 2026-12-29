@@ -1017,6 +1017,226 @@ impl SessionLeaseManager {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 0.95.0 · ChatArchiveExporter & safe path validation (ARCHIVE-01..05)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ArchiveFormat {
+    Json,
+    Jsonl,
+    Markdown,
+    Html,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveExportScope {
+    pub account_id: i64,
+    pub chat_ids: Vec<i64>,
+    pub from_ms: Option<i64>,
+    pub to_ms: Option<i64>,
+    pub include_attachments: bool,
+    pub max_bytes_limit: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveMessageRecord {
+    pub account_id: i64,
+    pub chat_id: i64,
+    pub message_id: i64,
+    pub timestamp_ms: i64,
+    pub sender: String,
+    pub text: String,
+    pub attachment_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveManifest {
+    pub account_id: i64,
+    pub format: ArchiveFormat,
+    pub exported_messages: usize,
+    pub exported_attachments: Vec<String>,
+    pub skipped_reasons: Vec<String>,
+    pub total_bytes: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveCheckpoint {
+    pub last_message_id: Option<i64>,
+    pub exported_count: usize,
+    pub used_names: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveExportError {
+    Cancelled,
+    ByteLimitExceeded { limit: usize, attempted: usize },
+    UnsafePath { path: String },
+}
+
+/// Validates a relative archive entry path against traversal, absolute prefixes, backslashes, and drive letters.
+pub fn validate_archive_entry_path(rel: &str) -> Result<String, ArchiveExportError> {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.contains('\\')
+        || rel.contains('\0')
+        || (rel.len() >= 2 && rel.as_bytes()[1] == b':')
+    {
+        return Err(ArchiveExportError::UnsafePath {
+            path: rel.to_owned(),
+        });
+    }
+    for segment in rel.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(ArchiveExportError::UnsafePath {
+                path: rel.to_owned(),
+            });
+        }
+    }
+    Ok(rel.to_owned())
+}
+
+#[derive(Debug, Default)]
+pub struct ChatArchiveExporter;
+
+impl ChatArchiveExporter {
+    pub fn new() -> Self {
+        Self
+    }
+
+    fn deduplicate_name(used: &mut BTreeMap<String, usize>, raw: &str) -> Result<String, ArchiveExportError> {
+        let safe = validate_archive_entry_path(raw)?;
+        let count = used.entry(safe.clone()).or_insert(0);
+        *count += 1;
+        if *count == 1 {
+            return Ok(safe);
+        }
+        if let Some((stem, ext)) = safe.rsplit_once('.') {
+            Ok(format!("{stem}_{}.{ext}", *count))
+        } else {
+            Ok(format!("{safe}_{}", *count))
+        }
+    }
+
+    pub fn export(
+        &self,
+        scope: &ArchiveExportScope,
+        format: ArchiveFormat,
+        records: &[ArchiveMessageRecord],
+        checkpoint: &mut ArchiveCheckpoint,
+        cancelled: bool,
+    ) -> Result<(String, ArchiveManifest), ArchiveExportError> {
+        if cancelled {
+            return Err(ArchiveExportError::Cancelled);
+        }
+
+        let mut exported_rows: Vec<ArchiveMessageRecord> = Vec::new();
+        let mut attachments: Vec<String> = Vec::new();
+        let mut skipped_reasons: Vec<String> = Vec::new();
+
+        for rec in records {
+            if rec.account_id != scope.account_id {
+                skipped_reasons.push(format!("foreign_account:{}", rec.message_id));
+                continue;
+            }
+            if !scope.chat_ids.is_empty() && !scope.chat_ids.contains(&rec.chat_id) {
+                skipped_reasons.push(format!("out_of_scope_chat:{}", rec.chat_id));
+                continue;
+            }
+            if let Some(last_id) = checkpoint.last_message_id {
+                if rec.message_id <= last_id {
+                    continue;
+                }
+            }
+            if let Some(from) = scope.from_ms {
+                if rec.timestamp_ms < from {
+                    continue;
+                }
+            }
+            if let Some(to) = scope.to_ms {
+                if rec.timestamp_ms > to {
+                    continue;
+                }
+            }
+            let mut row = rec.clone();
+            if scope.include_attachments {
+                if let Some(ref att) = rec.attachment_name {
+                    let dedup = Self::deduplicate_name(&mut checkpoint.used_names, att)?;
+                    attachments.push(dedup.clone());
+                    row.attachment_name = Some(dedup);
+                }
+            } else {
+                row.attachment_name = None;
+            }
+            exported_rows.push(row);
+        }
+
+        let output = match format {
+            ArchiveFormat::Json => {
+                serde_json::to_string_pretty(&exported_rows).unwrap_or_else(|_| "[]".to_owned())
+            }
+            ArchiveFormat::Jsonl => {
+                let mut buf = String::new();
+                for row in &exported_rows {
+                    if let Ok(line) = serde_json::to_string(row) {
+                        buf.push_str(&line);
+                        buf.push('\n');
+                    }
+                }
+                buf
+            }
+            ArchiveFormat::Markdown => {
+                let mut buf = String::from("# Chat Archive\n\n");
+                for row in &exported_rows {
+                    buf.push_str(&format!(
+                        "- **{}** (`{}`): {}\n",
+                        row.sender, row.timestamp_ms, row.text
+                    ));
+                }
+                buf
+            }
+            ArchiveFormat::Html => {
+                let mut buf = String::from(
+                    "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Archive</title></head><body>\n",
+                );
+                for row in &exported_rows {
+                    let sender = crate::text_tools::escape_html(&row.sender);
+                    let text = crate::text_tools::escape_html(&row.text);
+                    buf.push_str(&format!(
+                        "<article><strong>{sender}</strong> <time>{}</time><p>{text}</p></article>\n",
+                        row.timestamp_ms
+                    ));
+                }
+                buf.push_str("</body></html>\n");
+                buf
+            }
+        };
+
+        let total_bytes = output.len();
+        if total_bytes > scope.max_bytes_limit {
+            return Err(ArchiveExportError::ByteLimitExceeded {
+                limit: scope.max_bytes_limit,
+                attempted: total_bytes,
+            });
+        }
+
+        if let Some(last) = exported_rows.last() {
+            checkpoint.last_message_id = Some(last.message_id);
+        }
+        checkpoint.exported_count += exported_rows.len();
+
+        let manifest = ArchiveManifest {
+            account_id: scope.account_id,
+            format,
+            exported_messages: exported_rows.len(),
+            exported_attachments: attachments,
+            skipped_reasons,
+            total_bytes,
+        };
+        Ok((output, manifest))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1251,5 +1471,87 @@ mod tests {
             Err(LeaseError::StaleFencingToken { .. })
         ));
         assert!(mgr.validate_write(&contract, l2.fencing_token, 2_500).is_ok());
+    }
+
+    #[test]
+    fn archive_01_05_formats_xss_collision_limit_cancel_and_canary() {
+        assert!(validate_archive_entry_path("../secret").is_err());
+        assert!(validate_archive_entry_path("C:\\win\\sys").is_err());
+        assert!(validate_archive_entry_path("media/photo.jpg").is_ok());
+
+        let scope = ArchiveExportScope {
+            account_id: 1,
+            chat_ids: vec![10],
+            from_ms: None,
+            to_ms: None,
+            include_attachments: true,
+            max_bytes_limit: 4_096,
+        };
+        let rows = vec![
+            ArchiveMessageRecord {
+                account_id: 1,
+                chat_id: 10,
+                message_id: 1,
+                timestamp_ms: 1_000,
+                sender: "Alice".into(),
+                text: "<script>alert(1)</script>".into(),
+                attachment_name: Some("photo.jpg".into()),
+            },
+            ArchiveMessageRecord {
+                account_id: 1,
+                chat_id: 10,
+                message_id: 2,
+                timestamp_ms: 2_000,
+                sender: "Bob".into(),
+                text: "second".into(),
+                attachment_name: Some("photo.jpg".into()),
+            },
+            ArchiveMessageRecord {
+                account_id: 2,
+                chat_id: 10,
+                message_id: 3,
+                timestamp_ms: 3_000,
+                sender: "Eve".into(),
+                text: "CANARY_LOGIN_TOKEN_999".into(),
+                attachment_name: None,
+            },
+        ];
+
+        let exporter = ChatArchiveExporter::new();
+        let mut cp = ArchiveCheckpoint::default();
+        assert_eq!(
+            exporter.export(&scope, ArchiveFormat::Html, &rows, &mut cp, true),
+            Err(ArchiveExportError::Cancelled)
+        );
+
+        let (html, manifest) = exporter
+            .export(&scope, ArchiveFormat::Html, &rows, &mut cp, false)
+            .unwrap();
+        assert!(html.contains("&lt;script&gt;"));
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("http://") && !html.contains("https://"));
+        assert!(!html.contains("CANARY_LOGIN_TOKEN_999"));
+        assert_eq!(manifest.exported_messages, 2);
+        assert_eq!(
+            manifest.exported_attachments,
+            vec!["photo.jpg".to_owned(), "photo_2.jpg".to_owned()]
+        );
+
+        // Resume from checkpoint skips already exported rows.
+        let (_, manifest2) = exporter
+            .export(&scope, ArchiveFormat::Jsonl, &rows, &mut cp, false)
+            .unwrap();
+        assert_eq!(manifest2.exported_messages, 0);
+
+        // Tiny limit fails explicitly.
+        let tiny = ArchiveExportScope {
+            max_bytes_limit: 5,
+            ..scope
+        };
+        let mut cp2 = ArchiveCheckpoint::default();
+        assert!(matches!(
+            exporter.export(&tiny, ArchiveFormat::Json, &rows, &mut cp2, false),
+            Err(ArchiveExportError::ByteLimitExceeded { .. })
+        ));
     }
 }
