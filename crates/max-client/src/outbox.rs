@@ -837,11 +837,31 @@ pub struct OfflineAvailabilityMatrix {
 impl OfflineAvailabilityMatrix {
     pub fn with_defaults() -> Self {
         let mut m = Self::default();
-        m.set("read_history", OfflineAvailability::LocalRead, "served from local cache");
-        m.set("send_message", OfflineAvailability::DeferredWrite, "queued in OutboxDagQueue");
-        m.set("edit_message", OfflineAvailability::DeferredWrite, "queued for 3-way reconcile");
-        m.set("start_call", OfflineAvailability::OnlineOnly, "requires live signaling transport");
-        m.set("qr_login", OfflineAvailability::OnlineOnly, "requires interactive server challenge");
+        m.set(
+            "read_history",
+            OfflineAvailability::LocalRead,
+            "served from local cache",
+        );
+        m.set(
+            "send_message",
+            OfflineAvailability::DeferredWrite,
+            "queued in OutboxDagQueue",
+        );
+        m.set(
+            "edit_message",
+            OfflineAvailability::DeferredWrite,
+            "queued for 3-way reconcile",
+        );
+        m.set(
+            "start_call",
+            OfflineAvailability::OnlineOnly,
+            "requires live signaling transport",
+        );
+        m.set(
+            "qr_login",
+            OfflineAvailability::OnlineOnly,
+            "requires interactive server challenge",
+        );
         m
     }
 
@@ -1044,13 +1064,15 @@ impl JobScheduler {
 
     pub fn register(&mut self, def: JobDefinition, first_run_ms: i64) {
         let name = def.name.clone();
-        self.checkpoints.entry(name.clone()).or_insert(JobCheckpoint {
-            job_name: name.clone(),
-            completed_steps: Vec::new(),
-            next_run_ms: first_run_ms,
-            active_run_id: None,
-            paused: false,
-        });
+        self.checkpoints
+            .entry(name.clone())
+            .or_insert(JobCheckpoint {
+                job_name: name.clone(),
+                completed_steps: Vec::new(),
+                next_run_ms: first_run_ms,
+                active_run_id: None,
+                paused: false,
+            });
         self.definitions.insert(name, def);
     }
 
@@ -1124,7 +1146,10 @@ impl JobScheduler {
                     let take = missed.min(limit.max(1));
                     let mut out = Vec::with_capacity(take);
                     for i in 0..take {
-                        out.push(cp.next_run_ms.saturating_add((i as i64).saturating_mul(interval)));
+                        out.push(
+                            cp.next_run_ms
+                                .saturating_add((i as i64).saturating_mul(interval)),
+                        );
                     }
                     cp.next_run_ms = cp
                         .next_run_ms
@@ -1463,12 +1488,18 @@ mod tests {
     #[test]
     fn offline_01_05_three_way_merge_conflict_and_permission_revoked() {
         let matrix = OfflineAvailabilityMatrix::with_defaults();
-        assert_eq!(matrix.check("read_history").0, OfflineAvailability::LocalRead);
+        assert_eq!(
+            matrix.check("read_history").0,
+            OfflineAvailability::LocalRead
+        );
         assert_eq!(
             matrix.check("send_message").0,
             OfflineAvailability::DeferredWrite
         );
-        assert_eq!(matrix.check("start_call").0, OfflineAvailability::OnlineOnly);
+        assert_eq!(
+            matrix.check("start_call").0,
+            OfflineAvailability::OnlineOnly
+        );
 
         let mut rec = OfflineReconciler::new();
         let intent = OfflineIntent {

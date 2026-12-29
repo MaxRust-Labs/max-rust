@@ -762,9 +762,10 @@ impl FsmStore for MemoryFsmStore {
                     if now_ms >= exp {
                         0
                     } else {
-                        if let (Some(prev_ev), Some(next_ev)) =
-                            (existing.last_event_id.as_deref(), next.last_event_id.as_deref())
-                        {
+                        if let (Some(prev_ev), Some(next_ev)) = (
+                            existing.last_event_id.as_deref(),
+                            next.last_event_id.as_deref(),
+                        ) {
                             if prev_ev == next_ev {
                                 return Err(FsmTransitionError::DuplicateEvent {
                                     event_id: next_ev.to_owned(),
@@ -774,9 +775,10 @@ impl FsmStore for MemoryFsmStore {
                         existing.revision
                     }
                 } else {
-                    if let (Some(prev_ev), Some(next_ev)) =
-                        (existing.last_event_id.as_deref(), next.last_event_id.as_deref())
-                    {
+                    if let (Some(prev_ev), Some(next_ev)) = (
+                        existing.last_event_id.as_deref(),
+                        next.last_event_id.as_deref(),
+                    ) {
                         if prev_ev == next_ev {
                             return Err(FsmTransitionError::DuplicateEvent {
                                 event_id: next_ev.to_owned(),
@@ -952,8 +954,19 @@ mod tests {
 
         // Concurrent write with stale expected_revision fails.
         assert!(matches!(
-            store.compare_and_swap(&key, 0, FsmStateRecord { last_event_id: Some("ev-2".into()), ..r1.clone() }, 1_100),
-            Err(FsmTransitionError::RevisionConflict { expected: 0, actual: 1 })
+            store.compare_and_swap(
+                &key,
+                0,
+                FsmStateRecord {
+                    last_event_id: Some("ev-2".into()),
+                    ..r1.clone()
+                },
+                1_100
+            ),
+            Err(FsmTransitionError::RevisionConflict {
+                expected: 0,
+                actual: 1
+            })
         ));
 
         // Duplicate event id is rejected.
@@ -964,7 +977,10 @@ mod tests {
 
         // Snapshot restart preserves record.
         let mut restored = MemoryFsmStore::from_snapshot(store.export_snapshot());
-        assert_eq!(restored.get(&key, 2_000).unwrap().unwrap().state_name, "await_name");
+        assert_eq!(
+            restored.get(&key, 2_000).unwrap().unwrap().state_name,
+            "await_name"
+        );
 
         // Unsupported schema version fails explicitly.
         let bad = FsmStateRecord {

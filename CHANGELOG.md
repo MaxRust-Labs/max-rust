@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.85.0
+
+- **HANDLE-01–HANDLE-05 (`max-client::api`):** Added lightweight `Clone + Serialize` account-scoped handles (`AccountScopedRef`, `MessageHandle`, `UserHandle`, `ChatHandle`, `ChannelHandle`, `CommentHandle`, `StoryHandle`, `MediaHandle`) with explicit `AccountMismatch` and `StaleSessionEpoch` validation.
+
+## 0.84.0
+
+- **JOB-01–JOB-05 (`max-client::outbox`):** Added `JobScheduler`, `JobDefinition`, `MisfirePolicy` (`SkipMissed`, `RunOnceCoalesced`, `CatchUpBounded`), `JobCheckpoint`, and `ScheduledJobRun` with single-active-instance guards, deterministic idempotency keys, and step completion checkpoints.
+
+## 0.83.0
+
+- **FSM-01–FSM-05 (`max-client::storage_ext`):** Added `FsmKey`, versioned `FsmStateRecord`, `FsmTransitionError`, `FsmStore`, and `MemoryFsmStore` with atomic `compare_and_swap`, expiration, event deduplication, and snapshot restart recovery (SQLite schema unchanged at v7).
+
+## 0.82.0
+
+- **CTX-01–CTX-05 (`max-client::dx`):** Added `DispatchContext`, `MiddlewareChain` (before/after onion execution with short-circuit), `PerKeyConcurrencyLimiter`, `ChainAckDisposition` with single-ack guard, and PII-free `DispatchMetrics`.
+
+## 0.81.0
+
+- **FILTER-01–FILTER-05 (`max-client::text_tools`):** Added short-circuit `FilterExpr`, `EventFilterContext`, `FilterOutcome`, and `extract_command_args` with bounded pattern length and AST depth (`MAX_FILTER_PATTERN_LEN`, `MAX_FILTER_DEPTH`) and zero hidden network fetches.
+
+## 0.80.0
+
+- **ROUTE-01–ROUTE-05 (`max-client::dx`):** Added deterministic priority `Router`, `RouteTarget`, `RouteOutcome` (`Handled` / `Continue`), `RouteSource`, and `RouterShutdownReport` unifying `Update` and `EventJournal` dispatch with nested `include_router` and graceful drain.
+
+## 0.79.0
+
+- **OFFLINE-01–OFFLINE-05 (`max-client::outbox`):** Added `OfflineAvailabilityMatrix`, `OfflineIntent`, `OfflineReconciler`, `ThreeWayMergeOutcome`, and `OfflineConflict` with automatic 3-way merge of independent fields, persisted conflict resolution, and explicit `PermissionRevoked` handling.
+
+## 0.78.0
+
+- **BG-01–BG-05 (`max-client::dx`):** Added `ClientLifecycleCoordinator`, `WorkPriority`, `LifecycleState`, `SuspendReport`, and `ResumeOutcome` with deadline-aware suspend checkpoints, active-call preservation, and coalesced multi-signal resume.
+
+## 0.77.0
+
+- **NOTIFY-01–NOTIFY-05 (`max-client::client_state`):** Added `NotificationDecisionEngine`, `NotificationDecision`, `NotificationReason`, `NotificationGroupKey`, lock-screen content masking, `ChannelViewFilterPolicy`, and `batch_reset_single_channel_views` (MAX `26.46.1` `fbi.java:2642`).
+
+## 0.76.0
+
+- **ACK-01–ACK-05 (`max-client::update`):** Added `JournalConsumer`, `EventLease`, `DeliveryDecision`, `DeadLetterEntry`, and `AckError` over `EventJournal` with contiguous cursor advancement, lease expiration reclaim, bounded retries, idempotency keys, and dead-letter replay.
+
 ## 0.75.0
 
 - **INBOX-01–INBOX-05 (`max-client::update`):** Added optional bounded `EventJournal`, `EventJournalEntry`, `EventJournalSnapshot`, and `JournalReadOutcome` with named per-account cursors, restart recovery via snapshot (SQLite schema unchanged at v7), disabled mode, and explicit `Gap` reporting on eviction or write failure.

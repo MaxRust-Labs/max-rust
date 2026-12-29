@@ -555,7 +555,11 @@ impl JournalConsumer {
             self.acked_out_of_order.remove(&next);
             self.committed_cursor = next;
         }
-        journal.commit_cursor(self.account_id, self.consumer_name.clone(), self.committed_cursor);
+        journal.commit_cursor(
+            self.account_id,
+            self.consumer_name.clone(),
+            self.committed_cursor,
+        );
 
         Ok(DeliveryDecision::Acked {
             seq,
@@ -702,7 +706,10 @@ mod tests {
         assert_eq!(l1_retry.seq, 1);
         assert_eq!(l1_retry.attempt, 2);
         let nack = c1.nack(&l1_retry.lease_id, "boom", 2_700).unwrap();
-        assert!(matches!(nack, DeliveryDecision::DeadLettered { seq: 1, .. }));
+        assert!(matches!(
+            nack,
+            DeliveryDecision::DeadLettered { seq: 1, .. }
+        ));
         assert_eq!(c1.dead_letters().len(), 1);
 
         // Restore via snapshot and retry dead letter preserving original seq.

@@ -473,7 +473,9 @@ pub enum HandleError {
     TargetNotFound,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, serde::Deserialize,
+)]
 pub struct AccountScopedRef {
     pub account_id: i64,
     pub session_epoch: u64,

@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::Serialize;
 use tokio::sync::{oneshot, Mutex};
 
 // ---------------------------------------------------------------------------
@@ -1366,7 +1367,7 @@ mod tests {
     #[test]
     fn bg_01_05_suspend_deadline_active_call_and_coalesced_resume() {
         let mut coord = ClientLifecycleCoordinator::new();
-        let mut sync = SyncService::default();
+        let mut sync = SyncService::new(1);
         coord.set_active_call(true);
         coord.set_prefetches_active(4);
         coord.register_task("media-upload-1");

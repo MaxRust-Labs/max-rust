@@ -901,7 +901,10 @@ impl NotificationDecisionEngine {
 
     pub fn notification_id(group: NotificationGroupKey, message_id: i64) -> String {
         match group.thread_id {
-            Some(t) => format!("{}:{}:{}:{}", group.account_id, group.chat_id, t, message_id),
+            Some(t) => format!(
+                "{}:{}:{}:{}",
+                group.account_id, group.chat_id, t, message_id
+            ),
             None => format!("{}:{}:{}", group.account_id, group.chat_id, message_id),
         }
     }
@@ -1008,17 +1011,22 @@ impl NotificationDecisionEngine {
         input: &NotificationInput,
     ) -> NotificationPayload {
         let effective_visibility = if input.lock_screen {
-            match self.visibility.unwrap_or(NotificationContentVisibility::Full) {
+            match self
+                .visibility
+                .unwrap_or(NotificationContentVisibility::Full)
+            {
                 NotificationContentVisibility::Full => NotificationContentVisibility::Hidden,
                 other => other,
             }
         } else {
-            self.visibility.unwrap_or(NotificationContentVisibility::Full)
+            self.visibility
+                .unwrap_or(NotificationContentVisibility::Full)
         };
         let (sender_label, text_preview) = match effective_visibility {
-            NotificationContentVisibility::Full => {
-                (Some(input.sender_name.clone()), Some(input.body_text.clone()))
-            }
+            NotificationContentVisibility::Full => (
+                Some(input.sender_name.clone()),
+                Some(input.body_text.clone()),
+            ),
             NotificationContentVisibility::SenderOnly => (Some(input.sender_name.clone()), None),
             NotificationContentVisibility::Hidden => (None, None),
         };
