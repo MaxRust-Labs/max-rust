@@ -752,6 +752,175 @@ impl HoldMicRestoreState {
 }
 
 // ---------------------------------------------------------------------------
+// 0.99.0 · CallTrackManager & TrackControllerAdapter (TRACK-01..05)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+pub enum TrackKind {
+    Mic,
+    Camera,
+    ScreenShare,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+pub struct MediaSourceId(pub String);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct TrackQualityStats {
+    pub rtt_ms: u32,
+    pub packet_loss_ppm: u32,
+    pub audio_level_db: i16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ParticipantTrackState {
+    pub participant_id: i64,
+    pub kind: TrackKind,
+    pub active_source: Option<MediaSourceId>,
+    pub muted: bool,
+    pub quality: TrackQualityStats,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrackControlError {
+    ScreenShareNotAllowed,
+    HostConsentRequired,
+    TrackNotOpen,
+    DeviceLost { source_id: String },
+}
+
+pub trait TrackControllerAdapter: Send + Sync {
+    fn open_source(&mut self, kind: TrackKind, source: &MediaSourceId) -> Result<(), TrackControlError>;
+    fn close_source(&mut self, kind: TrackKind, source: &MediaSourceId);
+}
+
+#[derive(Debug, Default)]
+pub struct NullTrackControllerAdapter {
+    pub opened: Vec<(TrackKind, MediaSourceId)>,
+    pub closed: Vec<(TrackKind, MediaSourceId)>,
+}
+
+impl TrackControllerAdapter for NullTrackControllerAdapter {
+    fn open_source(
+        &mut self,
+        kind: TrackKind,
+        source: &MediaSourceId,
+    ) -> Result<(), TrackControlError> {
+        self.opened.push((kind, source.clone()));
+        Ok(())
+    }
+
+    fn close_source(&mut self, kind: TrackKind, source: &MediaSourceId) {
+        self.closed.push((kind, source.clone()));
+    }
+}
+
+#[derive(Debug)]
+pub struct CallTrackManager<A: TrackControllerAdapter> {
+    adapter: A,
+    tracks: std::collections::BTreeMap<(i64, TrackKind), ParticipantTrackState>,
+}
+
+impl<A: TrackControllerAdapter> CallTrackManager<A> {
+    pub fn new(adapter: A) -> Self {
+        Self {
+            adapter,
+            tracks: std::collections::BTreeMap::new(),
+        }
+    }
+
+    pub fn adapter(&self) -> &A {
+        &self.adapter
+    }
+
+    pub fn active_track_count(&self) -> usize {
+        self.tracks
+            .values()
+            .filter(|t| t.active_source.is_some())
+            .count()
+    }
+
+    pub fn state(&self, participant_id: i64, kind: TrackKind) -> Option<&ParticipantTrackState> {
+        self.tracks.get(&(participant_id, kind))
+    }
+
+    /// Replaces or starts the single active source for `(participant_id, kind)`.
+    /// Screen share strictly requires `capability_allowed && host_consent`.
+    pub fn set_source(
+        &mut self,
+        participant_id: i64,
+        kind: TrackKind,
+        new_source: MediaSourceId,
+        capability_status: crate::api::chats::CapabilityStatus,
+        host_consent: bool,
+    ) -> Result<(), TrackControlError> {
+        if kind == TrackKind::ScreenShare {
+            if capability_status != crate::api::chats::CapabilityStatus::Allowed {
+                return Err(TrackControlError::ScreenShareNotAllowed);
+            }
+            if !host_consent {
+                return Err(TrackControlError::HostConsentRequired);
+            }
+        }
+        let previous = self
+            .tracks
+            .get(&(participant_id, kind))
+            .and_then(|t| t.active_source.clone());
+
+        self.adapter.open_source(kind, &new_source)?;
+        if let Some(prev) = previous {
+            self.adapter.close_source(kind, &prev);
+        }
+
+        let entry = self
+            .tracks
+            .entry((participant_id, kind))
+            .or_insert(ParticipantTrackState {
+                participant_id,
+                kind,
+                active_source: None,
+                muted: false,
+                quality: TrackQualityStats::default(),
+            });
+        entry.active_source = Some(new_source);
+        Ok(())
+    }
+
+    pub fn update_quality(
+        &mut self,
+        participant_id: i64,
+        kind: TrackKind,
+        stats: TrackQualityStats,
+    ) -> Result<(), TrackControlError> {
+        let Some(entry) = self.tracks.get_mut(&(participant_id, kind)) else {
+            return Err(TrackControlError::TrackNotOpen);
+        };
+        entry.quality = stats;
+        Ok(())
+    }
+
+    pub fn stop_track(&mut self, participant_id: i64, kind: TrackKind) {
+        if let Some(entry) = self.tracks.get_mut(&(participant_id, kind)) {
+            if let Some(src) = entry.active_source.take() {
+                self.adapter.close_source(kind, &src);
+            }
+        }
+    }
+
+    /// Closes every active track (e.g. on call end or takeover on another device).
+    pub fn close_all(&mut self) -> usize {
+        let mut closed_count = 0usize;
+        for state in self.tracks.values_mut() {
+            if let Some(src) = state.active_source.take() {
+                self.adapter.close_source(state.kind, &src);
+                closed_count += 1;
+            }
+        }
+        closed_count
+    }
+}
+
+// ---------------------------------------------------------------------------
 // CALLX-09 · Unit & loopback tests
 // ---------------------------------------------------------------------------
 
@@ -894,5 +1063,66 @@ mod tests {
         hold.enter_hold(true); // repeated hold keeps original state
         assert_eq!(hold.return_to_session(), Some(false));
         assert_eq!(hold.return_to_session(), None);
+    }
+
+    #[test]
+    fn track_01_05_screen_share_consent_device_swap_and_zero_leaks() {
+        let mut mgr = CallTrackManager::new(NullTrackControllerAdapter::default());
+        assert_eq!(
+            mgr.set_source(
+                1,
+                TrackKind::ScreenShare,
+                MediaSourceId("screen-0".into()),
+                crate::api::chats::CapabilityStatus::Unknown,
+                true,
+            ),
+            Err(TrackControlError::ScreenShareNotAllowed)
+        );
+        assert_eq!(
+            mgr.set_source(
+                1,
+                TrackKind::ScreenShare,
+                MediaSourceId("screen-0".into()),
+                crate::api::chats::CapabilityStatus::Allowed,
+                false,
+            ),
+            Err(TrackControlError::HostConsentRequired)
+        );
+
+        // Device swap closes old source before finishing, keeping exactly 1 active source.
+        mgr.set_source(
+            1,
+            TrackKind::Mic,
+            MediaSourceId("mic-1".into()),
+            crate::api::chats::CapabilityStatus::Allowed,
+            true,
+        )
+        .unwrap();
+        mgr.set_source(
+            1,
+            TrackKind::Mic,
+            MediaSourceId("mic-2".into()),
+            crate::api::chats::CapabilityStatus::Allowed,
+            true,
+        )
+        .unwrap();
+        assert_eq!(mgr.active_track_count(), 1);
+        assert_eq!(mgr.adapter().closed.len(), 1);
+
+        mgr.update_quality(
+            1,
+            TrackKind::Mic,
+            TrackQualityStats {
+                rtt_ms: 42,
+                packet_loss_ppm: 100,
+                audio_level_db: -18,
+            },
+        )
+        .unwrap();
+
+        // Call end closes all tracks -> 0 leaked tracks.
+        assert_eq!(mgr.close_all(), 1);
+        assert_eq!(mgr.active_track_count(), 0);
+        assert_eq!(mgr.adapter().opened.len(), mgr.adapter().closed.len());
     }
 }
