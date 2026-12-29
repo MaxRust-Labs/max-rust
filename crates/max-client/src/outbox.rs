@@ -993,6 +993,171 @@ impl OfflineReconciler {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 0.84.0 · JobDefinition, MisfirePolicy, JobCheckpoint & JobScheduler (JOB-01..05)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MisfirePolicy {
+    SkipMissed,
+    RunOnceCoalesced,
+    CatchUpBounded(usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobDefinition {
+    pub name: String,
+    pub version: u32,
+    pub interval_ms: i64,
+    pub tz_offset_minutes: i32,
+    pub misfire_policy: MisfirePolicy,
+    pub params_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobCheckpoint {
+    pub job_name: String,
+    pub completed_steps: Vec<String>,
+    pub next_run_ms: i64,
+    pub active_run_id: Option<String>,
+    pub paused: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledJobRun {
+    pub run_id: String,
+    pub job_name: String,
+    pub scheduled_ms: i64,
+    pub idempotency_key: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct JobScheduler {
+    definitions: BTreeMap<String, JobDefinition>,
+    checkpoints: BTreeMap<String, JobCheckpoint>,
+}
+
+impl JobScheduler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&mut self, def: JobDefinition, first_run_ms: i64) {
+        let name = def.name.clone();
+        self.checkpoints.entry(name.clone()).or_insert(JobCheckpoint {
+            job_name: name.clone(),
+            completed_steps: Vec::new(),
+            next_run_ms: first_run_ms,
+            active_run_id: None,
+            paused: false,
+        });
+        self.definitions.insert(name, def);
+    }
+
+    pub fn set_paused(&mut self, job_name: &str, paused: bool) -> bool {
+        if let Some(cp) = self.checkpoints.get_mut(job_name) {
+            cp.paused = paused;
+            return true;
+        }
+        false
+    }
+
+    pub fn cancel_active(&mut self, job_name: &str) -> bool {
+        if let Some(cp) = self.checkpoints.get_mut(job_name) {
+            if cp.active_run_id.is_some() {
+                cp.active_run_id = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn mark_step_completed(&mut self, job_name: &str, step: impl Into<String>) {
+        if let Some(cp) = self.checkpoints.get_mut(job_name) {
+            let s = step.into();
+            if !cp.completed_steps.contains(&s) {
+                cp.completed_steps.push(s);
+            }
+        }
+    }
+
+    pub fn is_step_completed(&self, job_name: &str, step: &str) -> bool {
+        self.checkpoints
+            .get(job_name)
+            .is_some_and(|cp| cp.completed_steps.iter().any(|s| s == step))
+    }
+
+    pub fn checkpoint(&self, job_name: &str) -> Option<&JobCheckpoint> {
+        self.checkpoints.get(job_name)
+    }
+
+    pub fn job_idempotency_key(job_name: &str, scheduled_ms: i64, step: &str) -> String {
+        format!("job:{job_name}:{scheduled_ms}:{step}")
+    }
+
+    pub fn plan_due_runs(&mut self, now_ms: i64) -> Vec<ScheduledJobRun> {
+        let mut runs = Vec::new();
+        for (name, def) in &self.definitions {
+            let Some(cp) = self.checkpoints.get_mut(name) else {
+                continue;
+            };
+            if cp.paused || cp.active_run_id.is_some() || now_ms < cp.next_run_ms {
+                continue;
+            }
+            let interval = def.interval_ms.max(1);
+            let missed = ((now_ms - cp.next_run_ms) / interval) as usize + 1;
+            let scheduled_times: Vec<i64> = match def.misfire_policy {
+                MisfirePolicy::SkipMissed => {
+                    let steps_ahead = missed as i64;
+                    let target = cp.next_run_ms.saturating_add(steps_ahead * interval);
+                    cp.next_run_ms = target;
+                    Vec::new()
+                }
+                MisfirePolicy::RunOnceCoalesced => {
+                    let fire_at = cp.next_run_ms;
+                    cp.next_run_ms = cp
+                        .next_run_ms
+                        .saturating_add((missed as i64).saturating_mul(interval));
+                    vec![fire_at]
+                }
+                MisfirePolicy::CatchUpBounded(limit) => {
+                    let take = missed.min(limit.max(1));
+                    let mut out = Vec::with_capacity(take);
+                    for i in 0..take {
+                        out.push(cp.next_run_ms.saturating_add((i as i64).saturating_mul(interval)));
+                    }
+                    cp.next_run_ms = cp
+                        .next_run_ms
+                        .saturating_add((missed as i64).saturating_mul(interval));
+                    out
+                }
+            };
+            if let Some(&first_ts) = scheduled_times.first() {
+                cp.active_run_id = Some(format!("{name}@{first_ts}"));
+            }
+            for ts in scheduled_times {
+                runs.push(ScheduledJobRun {
+                    run_id: format!("{name}@{ts}"),
+                    job_name: name.clone(),
+                    scheduled_ms: ts,
+                    idempotency_key: Self::job_idempotency_key(name, ts, "main"),
+                });
+            }
+        }
+        runs
+    }
+
+    pub fn complete_run(&mut self, job_name: &str, run_id: &str) -> bool {
+        if let Some(cp) = self.checkpoints.get_mut(job_name) {
+            if cp.active_run_id.as_deref() == Some(run_id) {
+                cp.active_run_id = None;
+                return true;
+            }
+        }
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1352,5 +1517,32 @@ mod tests {
             restored.reconcile(&intent, 4, &server_conflict, false),
             ThreeWayMergeOutcome::PermissionRevoked { .. }
         ));
+    }
+
+    #[test]
+    fn job_01_05_misfire_policies_single_active_instance_and_step_checkpoints() {
+        let mut sched = JobScheduler::new();
+        sched.register(
+            JobDefinition {
+                name: "digest".into(),
+                version: 1,
+                interval_ms: 3_600_000,
+                tz_offset_minutes: 180,
+                misfire_policy: MisfirePolicy::RunOnceCoalesced,
+                params_json: "{}".into(),
+            },
+            0,
+        );
+        // Device slept for 24h -> coalesced into 1 run.
+        let runs = sched.plan_due_runs(24 * 3_600_000);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].idempotency_key, "job:digest:0:main");
+
+        // Second poll while active does not spawn duplicate instance.
+        assert!(sched.plan_due_runs(25 * 3_600_000).is_empty());
+
+        sched.mark_step_completed("digest", "fetch");
+        assert!(sched.is_step_completed("digest", "fetch"));
+        assert!(sched.complete_run("digest", &runs[0].run_id));
     }
 }
