@@ -637,6 +637,194 @@ fn unsupported(raw: &str, scheme: &str, reason: &str) -> ParsedMaxLink {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 0.81.0 · FilterExpr, EventFilterContext & command arg extraction (FILTER-01..05)
+// ---------------------------------------------------------------------------
+
+pub const MAX_FILTER_PATTERN_LEN: usize = 256;
+pub const MAX_FILTER_DEPTH: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MessageDirection {
+    Incoming,
+    Outgoing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventFilterContext {
+    pub chat_id: Option<i64>,
+    pub sender_id: Option<i64>,
+    pub attach_kind: Option<String>,
+    pub has_mention: bool,
+    pub reply_to: Option<i64>,
+    pub direction: MessageDirection,
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FilterPred {
+    ChatId(i64),
+    SenderId(i64),
+    AttachKind(String),
+    HasMention,
+    IsReply,
+    Direction(MessageDirection),
+    TextContains(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FilterExpr {
+    Pred(FilterPred),
+    And(Vec<FilterExpr>),
+    Or(Vec<FilterExpr>),
+    Not(Box<FilterExpr>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FilterOutcome {
+    Matched,
+    Mismatch,
+    MissingField(String),
+    ParseError { field: String, reason: String },
+}
+
+impl FilterExpr {
+    pub fn eval(&self, ctx: &EventFilterContext) -> FilterOutcome {
+        let mut count = 0usize;
+        self.eval_inner(ctx, 0, &mut count)
+    }
+
+    pub fn eval_with_count(&self, ctx: &EventFilterContext) -> (FilterOutcome, usize) {
+        let mut count = 0usize;
+        let outcome = self.eval_inner(ctx, 0, &mut count);
+        (outcome, count)
+    }
+
+    fn eval_inner(
+        &self,
+        ctx: &EventFilterContext,
+        depth: usize,
+        count: &mut usize,
+    ) -> FilterOutcome {
+        if depth > MAX_FILTER_DEPTH {
+            return FilterOutcome::ParseError {
+                field: "filter_expr".to_owned(),
+                reason: "max filter depth exceeded".to_owned(),
+            };
+        }
+        match self {
+            FilterExpr::Pred(pred) => {
+                *count = count.saturating_add(1);
+                match pred {
+                    FilterPred::ChatId(id) => match ctx.chat_id {
+                        Some(v) if v == *id => FilterOutcome::Matched,
+                        Some(_) => FilterOutcome::Mismatch,
+                        None => FilterOutcome::MissingField("chat_id".to_owned()),
+                    },
+                    FilterPred::SenderId(id) => match ctx.sender_id {
+                        Some(v) if v == *id => FilterOutcome::Matched,
+                        Some(_) => FilterOutcome::Mismatch,
+                        None => FilterOutcome::MissingField("sender_id".to_owned()),
+                    },
+                    FilterPred::AttachKind(kind) => match ctx.attach_kind.as_deref() {
+                        Some(v) if v == kind.as_str() => FilterOutcome::Matched,
+                        Some(_) => FilterOutcome::Mismatch,
+                        None => FilterOutcome::MissingField("attach_kind".to_owned()),
+                    },
+                    FilterPred::HasMention => {
+                        if ctx.has_mention {
+                            FilterOutcome::Matched
+                        } else {
+                            FilterOutcome::Mismatch
+                        }
+                    }
+                    FilterPred::IsReply => {
+                        if ctx.reply_to.is_some() {
+                            FilterOutcome::Matched
+                        } else {
+                            FilterOutcome::Mismatch
+                        }
+                    }
+                    FilterPred::Direction(dir) => {
+                        if ctx.direction == *dir {
+                            FilterOutcome::Matched
+                        } else {
+                            FilterOutcome::Mismatch
+                        }
+                    }
+                    FilterPred::TextContains(pat) => {
+                        if pat.chars().count() > MAX_FILTER_PATTERN_LEN {
+                            return FilterOutcome::ParseError {
+                                field: "text_pattern".to_owned(),
+                                reason: "pattern exceeds MAX_FILTER_PATTERN_LEN".to_owned(),
+                            };
+                        }
+                        match ctx.text.as_deref() {
+                            Some(t) if t.contains(pat.as_str()) => FilterOutcome::Matched,
+                            Some(_) => FilterOutcome::Mismatch,
+                            None => FilterOutcome::MissingField("text".to_owned()),
+                        }
+                    }
+                }
+            }
+            FilterExpr::And(items) => {
+                for item in items {
+                    let out = item.eval_inner(ctx, depth + 1, count);
+                    if out != FilterOutcome::Matched {
+                        return out;
+                    }
+                }
+                FilterOutcome::Matched
+            }
+            FilterExpr::Or(items) => {
+                for item in items {
+                    let out = item.eval_inner(ctx, depth + 1, count);
+                    if out == FilterOutcome::Matched {
+                        return FilterOutcome::Matched;
+                    }
+                    if matches!(out, FilterOutcome::ParseError { .. }) {
+                        return out;
+                    }
+                }
+                FilterOutcome::Mismatch
+            }
+            FilterExpr::Not(inner) => match inner.eval_inner(ctx, depth + 1, count) {
+                FilterOutcome::Matched => FilterOutcome::Mismatch,
+                FilterOutcome::Mismatch => FilterOutcome::Matched,
+                other => other,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtractedArgs {
+    pub command: String,
+    pub raw_args: Vec<String>,
+}
+
+pub fn extract_command_args(text: &str) -> Result<Option<ExtractedArgs>, FilterOutcome> {
+    let trimmed = text.trim();
+    if !trimmed.starts_with('/') {
+        return Ok(None);
+    }
+    let mut parts = trimmed.split_whitespace();
+    let cmd = match parts.next() {
+        Some(c) if c.len() > 1 => c[1..].to_owned(),
+        _ => {
+            return Err(FilterOutcome::ParseError {
+                field: "command".to_owned(),
+                reason: "empty command name".to_owned(),
+            });
+        }
+    };
+    let raw_args = parts.map(|s| s.to_owned()).collect();
+    Ok(Some(ExtractedArgs {
+        command: cmd,
+        raw_args,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -715,5 +903,34 @@ mod tests {
             double_enc.target,
             MaxLinkTarget::Unsupported { .. }
         ));
+    }
+
+    #[test]
+    fn filter_01_05_short_circuit_unicode_complexity_and_command_args() {
+        let ctx = EventFilterContext {
+            chat_id: Some(10),
+            sender_id: Some(42),
+            attach_kind: Some("PHOTO".into()),
+            has_mention: false,
+            reply_to: None,
+            direction: MessageDirection::Incoming,
+            text: Some("/ban 123 🚀 spam".into()),
+        };
+
+        let expr = FilterExpr::And(vec![
+            FilterExpr::Pred(FilterPred::ChatId(999)),
+            FilterExpr::Pred(FilterPred::TextContains("🚀".into())),
+        ]);
+        let (out, count) = expr.eval_with_count(&ctx);
+        assert_eq!(out, FilterOutcome::Mismatch);
+        assert_eq!(count, 1);
+
+        let too_long = "x".repeat(MAX_FILTER_PATTERN_LEN + 1);
+        let bad = FilterExpr::Pred(FilterPred::TextContains(too_long));
+        assert!(matches!(bad.eval(&ctx), FilterOutcome::ParseError { .. }));
+
+        let parsed = extract_command_args("/ban 123 🚀 spam").unwrap().unwrap();
+        assert_eq!(parsed.command, "ban");
+        assert_eq!(parsed.raw_args, vec!["123", "🚀", "spam"]);
     }
 }
