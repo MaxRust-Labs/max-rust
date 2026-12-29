@@ -1567,6 +1567,209 @@ impl UnifiedSearchSession {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 0.88.0 · CapabilityEvaluator & ChannelAdminSection (CAP-01..05)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+pub enum ChannelAdminSection {
+    Posts,
+    Stories,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+pub enum CapabilityAction {
+    SendMessage,
+    EditMessage,
+    DeleteMessage,
+    PostInChannel,
+    /// Requires `stories_channel_entry_point` (`stories-channel-entry-point`, MAX `26.46.0`) and Stories admin right.
+    PostStories,
+    DeleteOtherStories,
+    ManageAdmins,
+    ReplyInThread,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CapabilityStatus {
+    Allowed,
+    Denied,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum MemberRole {
+    Owner,
+    Admin,
+    Member,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CapabilityContext {
+    pub transport_connected: bool,
+    pub feature_enabled: bool,
+    pub snapshot_complete: bool,
+    pub chat_restricted: bool,
+    pub role: Option<MemberRole>,
+    pub admin_sections: std::collections::BTreeSet<ChannelAdminSection>,
+    pub can_delete_other_stories: Option<bool>,
+    pub stories_channel_entry_point: bool,
+    pub epoch: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CapabilityDecision {
+    pub status: CapabilityStatus,
+    pub reason: String,
+    pub source: String,
+    pub checked_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CapabilityEvaluator {
+    epoch: u64,
+    cache: std::collections::BTreeMap<(i64, CapabilityAction), (u64, CapabilityDecision)>,
+}
+
+impl CapabilityEvaluator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn invalidate_all(&mut self) {
+        self.epoch = self.epoch.saturating_add(1);
+        self.cache.clear();
+    }
+
+    pub fn invalidate_chat(&mut self, chat_id: i64) {
+        self.cache.retain(|(cid, _), _| *cid != chat_id);
+    }
+
+    /// Evaluates capability strictly: missing or incomplete data always yields `Unknown`, never `Allowed`.
+    pub fn evaluate(
+        &mut self,
+        chat_id: i64,
+        action: CapabilityAction,
+        ctx: &CapabilityContext,
+        now_ms: i64,
+    ) -> CapabilityDecision {
+        let decision = self.compute(action, ctx, now_ms);
+        self.cache
+            .insert((chat_id, action), (self.epoch.max(ctx.epoch), decision.clone()));
+        decision
+    }
+
+    pub fn cached(&self, chat_id: i64, action: CapabilityAction) -> Option<&CapabilityDecision> {
+        let (ep, dec) = self.cache.get(&(chat_id, action))?;
+        if *ep < self.epoch {
+            return None;
+        }
+        Some(dec)
+    }
+
+    fn compute(
+        &self,
+        action: CapabilityAction,
+        ctx: &CapabilityContext,
+        now_ms: i64,
+    ) -> CapabilityDecision {
+        let make = |status: CapabilityStatus, reason: &str, source: &str| CapabilityDecision {
+            status,
+            reason: reason.to_owned(),
+            source: source.to_owned(),
+            checked_at_ms: now_ms,
+        };
+
+        if !ctx.feature_enabled {
+            return make(CapabilityStatus::Denied, "feature disabled in build", "build_features");
+        }
+        if !ctx.transport_connected {
+            return make(CapabilityStatus::Unknown, "transport disconnected", "transport");
+        }
+        if !ctx.snapshot_complete {
+            return make(CapabilityStatus::Unknown, "incomplete role snapshot", "snapshot");
+        }
+        let Some(role) = ctx.role else {
+            return make(CapabilityStatus::Unknown, "missing member role", "snapshot");
+        };
+        if ctx.chat_restricted && matches!(action, CapabilityAction::SendMessage | CapabilityAction::ReplyInThread) {
+            return make(CapabilityStatus::Denied, "chat is restricted", "chat_policy");
+        }
+
+        match action {
+            CapabilityAction::SendMessage | CapabilityAction::ReplyInThread => {
+                make(CapabilityStatus::Allowed, "member permitted", "role")
+            }
+            CapabilityAction::EditMessage | CapabilityAction::DeleteMessage => match role {
+                MemberRole::Owner | MemberRole::Admin => {
+                    make(CapabilityStatus::Allowed, "moderator role", "role")
+                }
+                MemberRole::Member => {
+                    make(CapabilityStatus::Unknown, "depends on message authorship", "role")
+                }
+            },
+            CapabilityAction::PostInChannel => match role {
+                MemberRole::Owner => make(CapabilityStatus::Allowed, "owner", "role"),
+                MemberRole::Admin if ctx.admin_sections.contains(&ChannelAdminSection::Posts) => {
+                    make(CapabilityStatus::Allowed, "admin posts section", "admin_section")
+                }
+                _ => make(CapabilityStatus::Denied, "missing posts admin right", "admin_section"),
+            },
+            CapabilityAction::PostStories => {
+                if !ctx.stories_channel_entry_point {
+                    return make(
+                        CapabilityStatus::Denied,
+                        "stories_channel_entry_point disabled",
+                        "pms_flag",
+                    );
+                }
+                match role {
+                    MemberRole::Owner => make(CapabilityStatus::Allowed, "owner", "role"),
+                    MemberRole::Admin
+                        if ctx.admin_sections.contains(&ChannelAdminSection::Stories) =>
+                    {
+                        make(
+                            CapabilityStatus::Allowed,
+                            "admin stories section",
+                            "admin_section",
+                        )
+                    }
+                    _ => make(
+                        CapabilityStatus::Denied,
+                        "missing stories admin right",
+                        "admin_section",
+                    ),
+                }
+            }
+            CapabilityAction::DeleteOtherStories => {
+                if !ctx.stories_channel_entry_point {
+                    return make(
+                        CapabilityStatus::Denied,
+                        "stories_channel_entry_point disabled",
+                        "pms_flag",
+                    );
+                }
+                match (role, ctx.can_delete_other_stories) {
+                    (MemberRole::Owner, _) => make(CapabilityStatus::Allowed, "owner", "role"),
+                    (MemberRole::Admin, Some(true)) => {
+                        make(CapabilityStatus::Allowed, "explicit stories delete right", "admin_section")
+                    }
+                    (MemberRole::Admin, Some(false)) | (MemberRole::Member, _) => {
+                        make(CapabilityStatus::Denied, "cannot delete other stories", "admin_section")
+                    }
+                    (MemberRole::Admin, None) => {
+                        make(CapabilityStatus::Unknown, "stories delete right absent in snapshot", "snapshot")
+                    }
+                }
+            }
+            CapabilityAction::ManageAdmins => match role {
+                MemberRole::Owner => make(CapabilityStatus::Allowed, "owner", "role"),
+                _ => make(CapabilityStatus::Denied, "owner only", "role"),
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1624,5 +1827,53 @@ mod tests {
         // Removing a hit deletes it from merged results.
         assert!(sess.remove_hit(1, 10));
         assert!(sess.merged_hits().is_empty());
+    }
+
+    #[test]
+    fn cap_01_05_role_matrix_incomplete_snapshot_stories_flag_and_invalidation() {
+        let mut eval = CapabilityEvaluator::new();
+        let base_admin = CapabilityContext {
+            transport_connected: true,
+            feature_enabled: true,
+            snapshot_complete: true,
+            chat_restricted: false,
+            role: Some(MemberRole::Admin),
+            admin_sections: std::collections::BTreeSet::from([ChannelAdminSection::Posts]),
+            can_delete_other_stories: None,
+            stories_channel_entry_point: true,
+            epoch: 1,
+        };
+
+        assert_eq!(
+            eval.evaluate(10, CapabilityAction::PostInChannel, &base_admin, 1_000).status,
+            CapabilityStatus::Allowed
+        );
+        // Admin with Posts only cannot post Stories.
+        assert_eq!(
+            eval.evaluate(10, CapabilityAction::PostStories, &base_admin, 1_000).status,
+            CapabilityStatus::Denied
+        );
+        // Missing right info always yields Unknown, never Allowed.
+        assert_eq!(
+            eval.evaluate(10, CapabilityAction::DeleteOtherStories, &base_admin, 1_000).status,
+            CapabilityStatus::Unknown
+        );
+        // Incomplete snapshot yields Unknown.
+        let mut incomplete = base_admin.clone();
+        incomplete.snapshot_complete = false;
+        assert_eq!(
+            eval.evaluate(10, CapabilityAction::SendMessage, &incomplete, 1_000).status,
+            CapabilityStatus::Unknown
+        );
+        // Disconnected transport yields Unknown.
+        let mut disconnected = base_admin;
+        disconnected.transport_connected = false;
+        assert_eq!(
+            eval.evaluate(10, CapabilityAction::PostInChannel, &disconnected, 1_000).status,
+            CapabilityStatus::Unknown
+        );
+        // Invalidation clears cache.
+        eval.invalidate_chat(10);
+        assert!(eval.cached(10, CapabilityAction::PostInChannel).is_none());
     }
 }
