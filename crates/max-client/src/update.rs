@@ -741,6 +741,174 @@ impl ExternalEventSchemaCatalog {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 0.93.0 · EventSink, JournalSinkBridge & local adapters (SINK-01..05)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub enum SinkItemOutcome {
+    Delivered,
+    TransientFailure(String),
+    PermanentReject(String),
+    Ambiguous(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct SinkBatchResult {
+    pub outcomes: Vec<SinkItemOutcome>,
+}
+
+pub trait EventSink {
+    fn deliver_one(&mut self, idempotency_key: &str, event: &ExternalEventEnvelope) -> SinkItemOutcome;
+
+    fn deliver_batch(
+        &mut self,
+        items: &[(String, ExternalEventEnvelope)],
+    ) -> SinkBatchResult {
+        let outcomes = items
+            .iter()
+            .map(|(k, e)| self.deliver_one(k, e))
+            .collect();
+        SinkBatchResult { outcomes }
+    }
+}
+
+#[derive(Debug)]
+pub struct BoundedQueueSink {
+    capacity: usize,
+    queue: std::collections::VecDeque<(String, ExternalEventEnvelope)>,
+}
+
+impl BoundedQueueSink {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            queue: std::collections::VecDeque::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    pub fn drain_all(&mut self) -> Vec<(String, ExternalEventEnvelope)> {
+        self.queue.drain(..).collect()
+    }
+}
+
+impl EventSink for BoundedQueueSink {
+    fn deliver_one(
+        &mut self,
+        idempotency_key: &str,
+        event: &ExternalEventEnvelope,
+    ) -> SinkItemOutcome {
+        if self.queue.len() >= self.capacity {
+            return SinkItemOutcome::TransientFailure("bounded queue full".to_owned());
+        }
+        self.queue
+            .push_back((idempotency_key.to_owned(), event.clone()));
+        SinkItemOutcome::Delivered
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct MockWebhookSink {
+    scripted: std::collections::VecDeque<SinkItemOutcome>,
+    received: Vec<String>,
+}
+
+impl MockWebhookSink {
+    pub fn new(scripted: Vec<SinkItemOutcome>) -> Self {
+        Self {
+            scripted: scripted.into_iter().collect(),
+            received: Vec::new(),
+        }
+    }
+
+    pub fn received_keys(&self) -> &[String] {
+        &self.received
+    }
+}
+
+impl EventSink for MockWebhookSink {
+    fn deliver_one(
+        &mut self,
+        idempotency_key: &str,
+        _event: &ExternalEventEnvelope,
+    ) -> SinkItemOutcome {
+        self.received.push(idempotency_key.to_owned());
+        self.scripted
+            .pop_front()
+            .unwrap_or(SinkItemOutcome::Delivered)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BridgeDeliveryReport {
+    pub delivered: usize,
+    pub retried: usize,
+    pub dead_lettered: usize,
+    pub ambiguous: Vec<u64>,
+}
+
+#[derive(Debug, Default)]
+pub struct JournalSinkBridge;
+
+impl JournalSinkBridge {
+    pub fn dispatch_batch<S: EventSink>(
+        consumer: &mut JournalConsumer,
+        journal: &mut EventJournal,
+        sink: &mut S,
+        leases: &[EventLease],
+        events: &[ExternalEventEnvelope],
+        now_ms: i64,
+    ) -> BridgeDeliveryReport {
+        let pairs: Vec<(String, ExternalEventEnvelope)> = leases
+            .iter()
+            .zip(events.iter())
+            .map(|(l, e)| (l.idempotency_key.clone(), e.clone()))
+            .collect();
+        let batch = sink.deliver_batch(&pairs);
+        let mut report = BridgeDeliveryReport {
+            delivered: 0,
+            retried: 0,
+            dead_lettered: 0,
+            ambiguous: Vec::new(),
+        };
+        for (lease, outcome) in leases.iter().zip(batch.outcomes.into_iter()) {
+            match outcome {
+                SinkItemOutcome::Delivered => {
+                    if consumer.ack(&lease.lease_id, journal, now_ms).is_ok() {
+                        report.delivered += 1;
+                    }
+                }
+                SinkItemOutcome::TransientFailure(reason) => {
+                    match consumer.nack(&lease.lease_id, reason, now_ms) {
+                        Ok(DeliveryDecision::DeadLettered { .. }) => report.dead_lettered += 1,
+                        Ok(_) => report.retried += 1,
+                        Err(_) => {}
+                    }
+                }
+                SinkItemOutcome::PermanentReject(reason) => {
+                    match consumer.nack(&lease.lease_id, reason, now_ms) {
+                        Ok(DeliveryDecision::DeadLettered { .. }) => report.dead_lettered += 1,
+                        Ok(_) => report.retried += 1,
+                        Err(_) => {}
+                    }
+                }
+                SinkItemOutcome::Ambiguous(_reason) => {
+                    report.ambiguous.push(lease.seq);
+                }
+            }
+        }
+        report
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -868,5 +1036,56 @@ mod tests {
         ))
         .unwrap_err();
         assert!(!err.contains(secret));
+    }
+
+    #[test]
+    fn sink_01_05_partial_batch_overflow_ambiguous_and_stop_before_ack() {
+        let env = ExternalEventEnvelope {
+            schema_version: ExternalEventVersion::V1,
+            event_id: "e1".into(),
+            event_type: "message".into(),
+            source: "ws".into(),
+            occurred_at_ms: 1_000,
+            account_id: BigIntId(1),
+            payload: ExternalEventPayload::Message {
+                chat_id: BigIntId(10),
+                message_id: BigIntId(20),
+                text: "hi".into(),
+            },
+        };
+
+        let mut qsink = BoundedQueueSink::new(1);
+        assert_eq!(qsink.deliver_one("k1", &env), SinkItemOutcome::Delivered);
+        assert!(matches!(
+            qsink.deliver_one("k2", &env),
+            SinkItemOutcome::TransientFailure(_)
+        ));
+
+        let mut journal = EventJournal::new(true, 16, 60_000);
+        journal.append(1, 1, "ws", "NewMessage", 100);
+        journal.append(1, 1, "ws", "NewMessage", 200);
+        journal.append(1, 1, "ws", "NewMessage", 300);
+        let mut consumer = JournalConsumer::new("sink-w", 1, 1_000, 2);
+        let l1 = consumer.poll_next(&journal, 1_000).unwrap();
+        let l2 = consumer.poll_next(&journal, 1_000).unwrap();
+        let l3 = consumer.poll_next(&journal, 1_000).unwrap();
+
+        let mut hook = MockWebhookSink::new(vec![
+            SinkItemOutcome::Delivered,
+            SinkItemOutcome::TransientFailure("503".into()),
+            SinkItemOutcome::Ambiguous("timeout_after_write".into()),
+        ]);
+        let report = JournalSinkBridge::dispatch_batch(
+            &mut consumer,
+            &mut journal,
+            &mut hook,
+            &[l1, l2, l3],
+            &[env.clone(), env.clone(), env],
+            1_100,
+        );
+        assert_eq!(report.delivered, 1);
+        assert_eq!(report.retried, 1);
+        assert_eq!(report.ambiguous, vec![3]);
+        assert_eq!(consumer.committed_cursor(), 1);
     }
 }
