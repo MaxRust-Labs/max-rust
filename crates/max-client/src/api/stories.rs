@@ -695,7 +695,11 @@ pub struct ChannelPostCard {
 }
 
 impl ChannelPostCard {
-    pub fn new(card_id: impl Into<String>, channel_id: i64, preview_text: impl Into<String>) -> Self {
+    pub fn new(
+        card_id: impl Into<String>,
+        channel_id: i64,
+        preview_text: impl Into<String>,
+    ) -> Self {
         Self {
             card_id: card_id.into(),
             channel_id,

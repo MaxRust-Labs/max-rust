@@ -409,7 +409,8 @@ pub fn run_portable_cancel_restart_scenario<E: PortableEnv>(
     let cancelled_ok = env.cancel_token(tok1);
     let r1 = env.next_u64();
     let tok2 = env.spawn_token("sync-2");
-    if !cancelled_ok || env.now_ms() < t0 + 250 || !env.is_cancelled(tok1) || env.is_cancelled(tok2) {
+    if !cancelled_ok || env.now_ms() < t0 + 250 || !env.is_cancelled(tok1) || env.is_cancelled(tok2)
+    {
         return Err(EnvUnsupportedError {
             capability: EnvCapability::TaskRunner,
             reason: "cancel/restart invariant violated".to_owned(),

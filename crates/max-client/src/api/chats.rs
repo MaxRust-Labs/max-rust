@@ -2171,7 +2171,11 @@ mod tests {
             status: ModerationCardStatus::Open,
         });
 
-        let dry = q.preview_decision("m1", ModerationAction::DeleteMessage, CapabilityStatus::Allowed);
+        let dry = q.preview_decision(
+            "m1",
+            ModerationAction::DeleteMessage,
+            CapabilityStatus::Allowed,
+        );
         assert!(dry.allowed);
 
         // Failed execution reopens card for review.

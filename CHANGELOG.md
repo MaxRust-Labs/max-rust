@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.100.0
+
+- **PORT-01–PORT-05 (`max-client::transport`):** Added `RuntimeDependencyMap::workspace_audit()`, `EnvCapability`, `ExecutionModel`, `FsPolicy`, `EnvUnsupportedError`, `PortableTimer`, `PortableRng`, `PortableTaskRunner`, `PortableEnv`, `NativePortableEnv`, `TestPortableEnv`, and shared `run_portable_cancel_restart_scenario` verifying `max-proto` and `max-core` remain pure sans-I/O.
+
+## 0.99.0
+
+- **TRACK-01–TRACK-05 (`max-client::call_runtime`):** Added `CallTrackManager`, `TrackControllerAdapter`, `NullTrackControllerAdapter`, `ParticipantTrackState`, `TrackKind`, `MediaSourceId`, `TrackQualityStats`, and `TrackControlError` enforcing screen-share capability + host consent, single active source per track, and zero leaked tracks on `close_all`.
+
+## 0.98.0
+
+- **MOD-01–MOD-05 (`max-client::api::chats`):** Added `ModerationRule`, `ModerationRuleMatch`, `ModerationCard`, `ModerationDryRunPreview`, `ModerationAuditEntry` (no message body), `ModerationDecisionRequest`, and `ModerationQueue` handling conflicts, deleted targets, revoked roles, and `ReopenedForReview`.
+
+## 0.97.0
+
+- **PUBLISH-01–PUBLISH-06 (`max-client::api::stories`):** Added `ChannelPostCard`, `ChannelCalendar`, `PublishRightCheck`, `StatsValue` (`Missing` vs `Count(u64)`), plus confirmed MAX `26.46.0` (`fc9.java`) `DonationEntryPoint`, `DonationWebAppParams`, `DonationParamsOutcome`, and `build_donation_web_app_params`.
+
+## 0.96.0
+
+- **DRIVE-01–DRIVE-05 (`max-client::media_cache`):** Added `PersonalDriveConfig`, `VirtualFolder`, `DriveFileVersion`, `DriveFileEntry`, `DriveRebuildReport`, `DriveError`, and `PersonalDriveIndex` scoped to an explicit caller-supplied `target_chat_id` (never auto-creating chats) with deduplication, URL expiry tracking, and `rebuild_from_history`.
+
 ## 0.95.0
 
 - **ARCHIVE-01–ARCHIVE-05 (`max-client::storage_ext`):** Added `ChatArchiveExporter`, `ArchiveExportScope`, `ArchiveFormat` (`Json`, `Jsonl`, `Markdown`, autonomous `Html` with `escape_html`), `validate_archive_entry_path`, `ArchiveManifest`, and `ArchiveCheckpoint` with filename collision dedup, byte limits, cancel, and strict exclusion of foreign accounts and tokens.

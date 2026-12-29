@@ -755,14 +755,18 @@ impl HoldMicRestoreState {
 // 0.99.0 · CallTrackManager & TrackControllerAdapter (TRACK-01..05)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum TrackKind {
     Mic,
     Camera,
     ScreenShare,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct MediaSourceId(pub String);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -790,7 +794,11 @@ pub enum TrackControlError {
 }
 
 pub trait TrackControllerAdapter: Send + Sync {
-    fn open_source(&mut self, kind: TrackKind, source: &MediaSourceId) -> Result<(), TrackControlError>;
+    fn open_source(
+        &mut self,
+        kind: TrackKind,
+        source: &MediaSourceId,
+    ) -> Result<(), TrackControlError>;
     fn close_source(&mut self, kind: TrackKind, source: &MediaSourceId);
 }
 

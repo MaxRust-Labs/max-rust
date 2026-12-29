@@ -54,11 +54,11 @@ Applications · [MaxCLI](https://github.com/MaxRust-Labs/max-cli) · [MaxGram / 
 
 ### Use the SDK
 
-[MaxRust 0.95.0](CHANGELOG.md) adds [0.86.0 `UnifiedSearchSession` (`SEARCH-01–05`), 0.87.0 `MessageComposer` (`COMPOSE-01–05`), 0.88.0 `CapabilityEvaluator` (`CAP-01–05`), 0.89.0 `OperationTracker` (`PROGRESS-01–05`), 0.90.0 `SessionLeaseManager` (`LEASE-01–05`), 0.91.0 `AccountGroup` (`GROUP-01–05`), 0.92.0 `ExternalEventEnvelope` (`EVENT-01–05`), 0.93.0 `JournalSinkBridge` (`SINK-01–05`), 0.94.0 `MessageBridgeEngine` (`BRIDGE-01–05`), and 0.95.0 `ChatArchiveExporter` (`ARCHIVE-01–05`)](docs/roadmap/0.95.0.md). The example pins the SDK revision so it also works before the release tag is published.
+[MaxRust 0.100.0](CHANGELOG.md) adds [0.96.0 `PersonalDriveIndex` (`DRIVE-01–05`), 0.97.0 `ChannelCalendar` & donation params (`PUBLISH-01–06`), 0.98.0 `ModerationQueue` (`MOD-01–05`), 0.99.0 `CallTrackManager` (`TRACK-01–05`), and 0.100.0 `PortableEnv` & `RuntimeDependencyMap` (`PORT-01–05`)](docs/roadmap/0.100.0.md). The example pins the SDK revision so it also works before the release tag is published.
 
 ```toml
 [dependencies]
-max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.95.0", rev = "936ab45" }
+max-client = { git = "https://github.com/MaxRust-Labs/max-rust.git", version = "=0.100.0", rev = "41789bc" }
 tokio = { version = "1", features = ["full"] }
 ```
 

@@ -879,20 +879,29 @@ impl PersonalDriveIndex {
         }
         let key = object_key.into();
         self.message_to_key.insert(version.message_id, key.clone());
-        let entry = self.files.entry(key.clone()).or_insert_with(|| DriveFileEntry {
-            object_key: key,
-            file_name: file_name.into(),
-            folder_id,
-            authors: Vec::new(),
-            versions: Vec::new(),
-            source_deleted: false,
-        });
+        let entry = self
+            .files
+            .entry(key.clone())
+            .or_insert_with(|| DriveFileEntry {
+                object_key: key,
+                file_name: file_name.into(),
+                folder_id,
+                authors: Vec::new(),
+                versions: Vec::new(),
+                source_deleted: false,
+            });
         if !entry.authors.contains(&version.author_id) {
             entry.authors.push(version.author_id);
         }
-        if !entry.versions.iter().any(|v| v.message_id == version.message_id) {
+        if !entry
+            .versions
+            .iter()
+            .any(|v| v.message_id == version.message_id)
+        {
             entry.versions.push(version);
-            entry.versions.sort_by_key(|v| (v.version, v.uploaded_at_ms));
+            entry
+                .versions
+                .sort_by_key(|v| (v.version, v.uploaded_at_ms));
         }
         Ok(())
     }
