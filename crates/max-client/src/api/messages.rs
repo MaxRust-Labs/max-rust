@@ -997,3 +997,352 @@ impl<'a> MessagesApi<'a> {
         self.client.raw_rpc_unit(Opcode::LocationStop, &req).await
     }
 }
+
+// ---------------------------------------------------------------------------
+// 0.87.0 · MessageComposer, UTF-16 entity-safe split & preview (COMPOSE-01..05)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ComposerAttachment {
+    pub attachment_id: String,
+    pub kind: String,
+    pub size_bytes: u64,
+    pub content_fingerprint: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SplitStrategy {
+    RejectTooLong,
+    SplitSafeUtf16 { max_utf16_units: usize },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ComposedChunk {
+    pub text: String,
+    pub entities: Vec<crate::text_tools::FormattedEntity>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ComposerDraft {
+    pub chat_id: i64,
+    pub revision: u64,
+    pub text: String,
+    pub entities: Vec<crate::text_tools::FormattedEntity>,
+    pub reply_to: Option<i64>,
+    pub quote_text: Option<String>,
+    pub attachments: Vec<ComposerAttachment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ComposePreview {
+    pub draft_revision: u64,
+    pub chunks: Vec<ComposedChunk>,
+    pub attachment_fingerprints: Vec<(String, String)>,
+    pub album_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ComposeError {
+    EmptyMessage,
+    InvalidText(String),
+    AlbumTooLarge { count: usize },
+    InvalidAttachmentCombination { reason: String },
+    AttachmentChangedSincePreview { attachment_id: String },
+    DraftRevisionMismatch { expected: u64, actual: u64 },
+}
+
+#[derive(Debug, Clone)]
+pub struct MessageComposer {
+    draft: ComposerDraft,
+    split_strategy: SplitStrategy,
+}
+
+impl MessageComposer {
+    pub fn new(chat_id: i64) -> Self {
+        Self {
+            draft: ComposerDraft {
+                chat_id,
+                revision: 1,
+                text: String::new(),
+                entities: Vec::new(),
+                reply_to: None,
+                quote_text: None,
+                attachments: Vec::new(),
+            },
+            split_strategy: SplitStrategy::SplitSafeUtf16 {
+                max_utf16_units: 4_000,
+            },
+        }
+    }
+
+    pub fn from_draft(draft: ComposerDraft, split_strategy: SplitStrategy) -> Self {
+        Self {
+            draft,
+            split_strategy,
+        }
+    }
+
+    pub fn split_strategy(mut self, strategy: SplitStrategy) -> Self {
+        self.split_strategy = strategy;
+        self
+    }
+
+    pub fn text(mut self, text: impl Into<String>) -> Self {
+        self.draft.text = text.into();
+        self.draft.revision = self.draft.revision.saturating_add(1);
+        self
+    }
+
+    pub fn entities(mut self, entities: Vec<crate::text_tools::FormattedEntity>) -> Self {
+        self.draft.entities = entities;
+        self.draft.revision = self.draft.revision.saturating_add(1);
+        self
+    }
+
+    pub fn reply_to(mut self, message_id: i64) -> Self {
+        self.draft.reply_to = Some(message_id);
+        self.draft.revision = self.draft.revision.saturating_add(1);
+        self
+    }
+
+    pub fn quote(mut self, quote_text: impl Into<String>) -> Self {
+        self.draft.quote_text = Some(quote_text.into());
+        self.draft.revision = self.draft.revision.saturating_add(1);
+        self
+    }
+
+    pub fn add_attachment(&mut self, attachment: ComposerAttachment) {
+        self.draft.attachments.push(attachment);
+        self.draft.revision = self.draft.revision.saturating_add(1);
+    }
+
+    pub fn clear_attachments(&mut self) {
+        if !self.draft.attachments.is_empty() {
+            self.draft.attachments.clear();
+            self.draft.revision = self.draft.revision.saturating_add(1);
+        }
+    }
+
+    pub fn draft(&self) -> &ComposerDraft {
+        &self.draft
+    }
+
+    /// Validates draft and builds a network-free preview with UTF-16 entity-safe chunk splitting.
+    pub fn preview(&self) -> Result<ComposePreview, ComposeError> {
+        let has_text = !self.draft.text.is_empty();
+        let has_attachments = !self.draft.attachments.is_empty();
+        if !has_text && !has_attachments {
+            return Err(ComposeError::EmptyMessage);
+        }
+
+        if has_attachments {
+            if crate::text_tools::validate_album_size(self.draft.attachments.len()).is_err() {
+                return Err(ComposeError::AlbumTooLarge {
+                    count: self.draft.attachments.len(),
+                });
+            }
+            let has_voice = self.draft.attachments.iter().any(|a| a.kind == "voice");
+            if has_voice && self.draft.attachments.len() > 1 {
+                return Err(ComposeError::InvalidAttachmentCombination {
+                    reason: "voice note cannot be combined with album items".to_owned(),
+                });
+            }
+        }
+
+        let chunks = match self.split_strategy {
+            SplitStrategy::RejectTooLong => {
+                if has_text {
+                    if let Err(err) = crate::text_tools::validate_message_text(&self.draft.text) {
+                        return Err(ComposeError::InvalidText(err.to_string()));
+                    }
+                }
+                vec![ComposedChunk {
+                    text: self.draft.text.clone(),
+                    entities: self.draft.entities.clone(),
+                }]
+            }
+            SplitStrategy::SplitSafeUtf16 { max_utf16_units } => split_text_utf16_safe(
+                &self.draft.text,
+                &self.draft.entities,
+                max_utf16_units.max(1),
+            ),
+        };
+
+        let attachment_fingerprints = self
+            .draft
+            .attachments
+            .iter()
+            .map(|a| (a.attachment_id.clone(), a.content_fingerprint.clone()))
+            .collect();
+
+        Ok(ComposePreview {
+            draft_revision: self.draft.revision,
+            chunks,
+            attachment_fingerprints,
+            album_count: self.draft.attachments.len(),
+        })
+    }
+
+    /// Confirms that the draft revision and attachment fingerprints still match the approved preview.
+    pub fn verify_matches_preview(
+        &self,
+        preview: &ComposePreview,
+        current_fingerprints: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), ComposeError> {
+        if self.draft.revision != preview.draft_revision {
+            return Err(ComposeError::DraftRevisionMismatch {
+                expected: preview.draft_revision,
+                actual: self.draft.revision,
+            });
+        }
+        for (id, expected_fp) in &preview.attachment_fingerprints {
+            match current_fingerprints.get(id) {
+                Some(actual_fp) if actual_fp == expected_fp => {}
+                _ => {
+                    return Err(ComposeError::AttachmentChangedSincePreview {
+                        attachment_id: id.clone(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn split_text_utf16_safe(
+    text: &str,
+    entities: &[crate::text_tools::FormattedEntity],
+    max_utf16_units: usize,
+) -> Vec<ComposedChunk> {
+    if text.is_empty() {
+        return vec![ComposedChunk {
+            text: String::new(),
+            entities: Vec::new(),
+        }];
+    }
+    let total_utf16 = text.encode_utf16().count();
+    if total_utf16 <= max_utf16_units {
+        return vec![ComposedChunk {
+            text: text.to_owned(),
+            entities: entities.to_vec(),
+        }];
+    }
+
+    let mut chunks = Vec::new();
+    let mut start_byte = 0usize;
+    let mut start_u16 = 0usize;
+
+    while start_byte < text.len() {
+        let mut end_byte = start_byte;
+        let mut end_u16 = start_u16;
+        for ch in text[start_byte..].chars() {
+            let cu = ch.len_utf16();
+            if end_byte > start_byte && (end_u16 - start_u16) + cu > max_utf16_units {
+                break;
+            }
+            end_byte += ch.len_utf8();
+            end_u16 += cu;
+        }
+
+        // Avoid splitting inside a FormattedEntity when possible by pulling back to entity start.
+        if end_byte < text.len() {
+            let mut safe_u16 = end_u16;
+            for ent in entities {
+                let ent_end = ent.from_utf16.saturating_add(ent.len_utf16);
+                if ent.from_utf16 > start_u16 && ent.from_utf16 < safe_u16 && ent_end > safe_u16 {
+                    safe_u16 = ent.from_utf16;
+                }
+            }
+            if safe_u16 < end_u16 && safe_u16 > start_u16 {
+                let mut b = start_byte;
+                let mut u = start_u16;
+                for ch in text[start_byte..].chars() {
+                    if u >= safe_u16 {
+                        break;
+                    }
+                    b += ch.len_utf8();
+                    u += ch.len_utf16();
+                }
+                end_byte = b;
+                end_u16 = u;
+            }
+        }
+
+        let chunk_entities = entities
+            .iter()
+            .filter_map(|ent| {
+                let ent_end = ent.from_utf16.saturating_add(ent.len_utf16);
+                let ov_start = ent.from_utf16.max(start_u16);
+                let ov_end = ent_end.min(end_u16);
+                if ov_start < ov_end {
+                    Some(crate::text_tools::FormattedEntity {
+                        kind: ent.kind,
+                        from_utf16: ov_start - start_u16,
+                        len_utf16: ov_end - ov_start,
+                        target: ent.target.clone(),
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        chunks.push(ComposedChunk {
+            text: text[start_byte..end_byte].to_owned(),
+            entities: chunk_entities,
+        });
+        start_byte = end_byte;
+        start_u16 = end_u16;
+    }
+    chunks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::text_tools::{EntityKind, FormattedEntity};
+
+    #[test]
+    fn compose_01_05_utf16_zwj_split_album_and_fingerprint_guard() {
+        // ZWJ family emoji is multiple UTF-16 code units; splitting must never produce invalid UTF-8.
+        let text = "hi 👨‍👩‍👧‍👦 end";
+        let zwj_start = "hi ".encode_utf16().count();
+        let zwj_len = "👨‍👩‍👧‍👦".encode_utf16().count();
+        let ent = FormattedEntity {
+            kind: EntityKind::Strong,
+            from_utf16: zwj_start,
+            len_utf16: zwj_len,
+            target: None,
+        };
+        let mut composer = MessageComposer::new(10)
+            .split_strategy(SplitStrategy::SplitSafeUtf16 {
+                max_utf16_units: zwj_start + 3,
+            })
+            .text(text)
+            .entities(vec![ent]);
+        composer.add_attachment(ComposerAttachment {
+            attachment_id: "a1".into(),
+            kind: "photo".into(),
+            size_bytes: 128,
+            content_fingerprint: "sha256:aaa".into(),
+        });
+        let preview = composer.preview().unwrap();
+        assert!(preview.chunks.len() >= 2);
+        let rejoined: String = preview.chunks.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(rejoined, text);
+
+        // Changed fingerprint between preview and send is rejected.
+        let changed =
+            std::collections::BTreeMap::from([("a1".to_owned(), "sha256:bbb".to_owned())]);
+        assert_eq!(
+            composer.verify_matches_preview(&preview, &changed),
+            Err(ComposeError::AttachmentChangedSincePreview {
+                attachment_id: "a1".into()
+            })
+        );
+
+        // Clearing attachments cancels album cleanly.
+        composer.clear_attachments();
+        assert_eq!(composer.draft().attachments.len(), 0);
+    }
+}

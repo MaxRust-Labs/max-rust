@@ -1194,6 +1194,189 @@ impl PerKeyConcurrencyLimiter {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 0.91.0 · AccountGroup, FairBudgetScheduler & Coordinator (GROUP-01..05)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum AccountMemberStatus {
+    Active,
+    Paused,
+    RateLimitedUntil(i64),
+    AuthFailed,
+    Removed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GroupSnapshot {
+    pub group_id: String,
+    pub revision: u64,
+    pub account_ids: Vec<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum GroupAccountOutcome {
+    Succeeded,
+    SkippedPaused,
+    SkippedRateLimited,
+    SkippedRemoved,
+    Failed { reason: String },
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GroupOperationReport {
+    pub operation: String,
+    pub snapshot_revision: u64,
+    pub outcomes: BTreeMap<i64, GroupAccountOutcome>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AccountGroup {
+    group_id: String,
+    revision: u64,
+    members: BTreeMap<i64, AccountMemberStatus>,
+}
+
+impl AccountGroup {
+    pub fn new(group_id: impl Into<String>) -> Self {
+        Self {
+            group_id: group_id.into(),
+            revision: 0,
+            members: BTreeMap::new(),
+        }
+    }
+
+    pub fn add_member(&mut self, account_id: i64) {
+        self.members.insert(account_id, AccountMemberStatus::Active);
+        self.revision = self.revision.saturating_add(1);
+    }
+
+    pub fn remove_member(&mut self, account_id: i64) -> bool {
+        if self.members.remove(&account_id).is_some() {
+            self.revision = self.revision.saturating_add(1);
+            return true;
+        }
+        false
+    }
+
+    pub fn set_status(&mut self, account_id: i64, status: AccountMemberStatus) {
+        if let Some(entry) = self.members.get_mut(&account_id) {
+            *entry = status;
+            self.revision = self.revision.saturating_add(1);
+        }
+    }
+
+    pub fn status(&self, account_id: i64) -> Option<AccountMemberStatus> {
+        self.members.get(&account_id).copied()
+    }
+
+    pub fn snapshot(&self) -> GroupSnapshot {
+        GroupSnapshot {
+            group_id: self.group_id.clone(),
+            revision: self.revision,
+            account_ids: self.members.keys().copied().collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FairBudgetScheduler {
+    cursor: usize,
+}
+
+impl FairBudgetScheduler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn next_batch(
+        &mut self,
+        group: &AccountGroup,
+        snapshot: &GroupSnapshot,
+        budget: usize,
+        now_ms: i64,
+    ) -> Vec<i64> {
+        let len = snapshot.account_ids.len();
+        if len == 0 || budget == 0 {
+            return Vec::new();
+        }
+        let mut selected = Vec::new();
+        let mut checked = 0usize;
+        while checked < len && selected.len() < budget {
+            let idx = (self.cursor + checked) % len;
+            let account_id = snapshot.account_ids[idx];
+            let eligible = match group.status(account_id) {
+                Some(AccountMemberStatus::Active) => true,
+                Some(AccountMemberStatus::RateLimitedUntil(until)) => now_ms >= until,
+                _ => false,
+            };
+            if eligible {
+                selected.push(account_id);
+            }
+            checked += 1;
+        }
+        self.cursor = (self.cursor + checked) % len;
+        selected
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct AccountGroupCoordinator {
+    cancelled_accounts: HashSet<i64>,
+}
+
+impl AccountGroupCoordinator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel_member(&mut self, account_id: i64) {
+        self.cancelled_accounts.insert(account_id);
+    }
+
+    pub fn run_over_snapshot<F>(
+        &mut self,
+        operation: impl Into<String>,
+        group: &AccountGroup,
+        snapshot: &GroupSnapshot,
+        now_ms: i64,
+        mut op: F,
+    ) -> GroupOperationReport
+    where
+        F: FnMut(i64) -> Result<(), String>,
+    {
+        let mut outcomes = BTreeMap::new();
+        for &account_id in &snapshot.account_ids {
+            if self.cancelled_accounts.remove(&account_id) {
+                outcomes.insert(account_id, GroupAccountOutcome::Cancelled);
+                continue;
+            }
+            let outcome = match group.status(account_id) {
+                None | Some(AccountMemberStatus::Removed) => GroupAccountOutcome::SkippedRemoved,
+                Some(AccountMemberStatus::Paused) => GroupAccountOutcome::SkippedPaused,
+                Some(AccountMemberStatus::RateLimitedUntil(until)) if now_ms < until => {
+                    GroupAccountOutcome::SkippedRateLimited
+                }
+                Some(AccountMemberStatus::AuthFailed) => GroupAccountOutcome::Failed {
+                    reason: "auth_failed".to_owned(),
+                },
+                Some(AccountMemberStatus::Active)
+                | Some(AccountMemberStatus::RateLimitedUntil(_)) => match op(account_id) {
+                    Ok(()) => GroupAccountOutcome::Succeeded,
+                    Err(reason) => GroupAccountOutcome::Failed { reason },
+                },
+            };
+            outcomes.insert(account_id, outcome);
+        }
+        GroupOperationReport {
+            operation: operation.into(),
+            snapshot_revision: snapshot.revision,
+            outcomes,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1464,5 +1647,32 @@ mod tests {
         assert!(limiter.try_acquire("chat:2"));
         limiter.release("chat:1");
         assert!(limiter.try_acquire("chat:1"));
+    }
+
+    #[test]
+    fn group_01_05_snapshot_fair_budget_partial_auth_failure_and_removal() {
+        let mut group = AccountGroup::new("team");
+        group.add_member(1);
+        group.add_member(2);
+        group.add_member(3);
+        group.add_member(4);
+        group.set_status(2, AccountMemberStatus::Paused);
+        group.set_status(3, AccountMemberStatus::AuthFailed);
+        let snap = group.snapshot();
+        // Remove member 4 after snapshot creation.
+        assert!(group.remove_member(4));
+
+        let mut sched = FairBudgetScheduler::new();
+        assert_eq!(sched.next_batch(&group, &snap, 2, 1_000), vec![1]);
+
+        let mut coord = AccountGroupCoordinator::new();
+        let report = coord.run_over_snapshot("sync", &group, &snap, 1_000, |_| Ok(()));
+        assert_eq!(report.outcomes[&1], GroupAccountOutcome::Succeeded);
+        assert_eq!(report.outcomes[&2], GroupAccountOutcome::SkippedPaused);
+        assert!(matches!(
+            report.outcomes[&3],
+            GroupAccountOutcome::Failed { .. }
+        ));
+        assert_eq!(report.outcomes[&4], GroupAccountOutcome::SkippedRemoved);
     }
 }

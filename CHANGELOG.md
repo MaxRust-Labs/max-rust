@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.95.0
+
+- **ARCHIVE-01–ARCHIVE-05 (`max-client::storage_ext`):** Added `ChatArchiveExporter`, `ArchiveExportScope`, `ArchiveFormat` (`Json`, `Jsonl`, `Markdown`, autonomous `Html` with `escape_html`), `validate_archive_entry_path`, `ArchiveManifest`, and `ArchiveCheckpoint` with filename collision dedup, byte limits, cancel, and strict exclusion of foreign accounts and tokens.
+
+## 0.94.0
+
+- **BRIDGE-01–BRIDGE-05 (`max-client::outbox`):** Added `MessageBridgeEngine`, `BridgeScope`, `BridgeIdPair`, `BridgeOriginTag`, `PendingParentEntry`, `BridgeIncomingMessage`, and `BridgeOutcome` with bidirectional ID mapping, loop prevention, bounded TTL pending-parent resolution, `ContentSharingDenied`, and snapshot restart.
+
+## 0.93.0
+
+- **SINK-01–SINK-05 (`max-client::update`):** Added `EventSink`, `SinkItemOutcome`, `SinkBatchResult`, `JournalSinkBridge`, `BoundedQueueSink`, and `MockWebhookSink` with per-item batch disposition, visible `Ambiguous` outcomes, and `JournalConsumer` ack/nack integration.
+
+## 0.92.0
+
+- **EVENT-01–EVENT-05 (`max-client::update`):** Added `ExternalEventEnvelope`, `ExternalEventVersion`, `BigIntId` (string JSON serialization preserving `> 2^53` and `i64::MAX`), forward-compatible `ExternalEventPayload::Unknown`, `ExternalEventSchemaCatalog`, and `redact_event_error`.
+
+## 0.91.0
+
+- **GROUP-01–GROUP-05 (`max-client::dx`):** Added `AccountGroup`, `GroupSnapshot`, `AccountMemberStatus`, `FairBudgetScheduler`, `GroupOperationReport`, and `AccountGroupCoordinator` with fair round-robin budgeting and isolated member failures/removals.
+
+## 0.90.0
+
+- **LEASE-01–LEASE-05 (`max-client::storage_ext`):** Added `SessionOwnerContract`, safe `LocalProcessFileLock` (`OpenOptions::create_new`), `DistributedLease`, `FencingToken`, `LeaseHandoffPlan`, and `SessionLeaseManager` rejecting stale fencing tokens.
+
+## 0.89.0
+
+- **PROGRESS-01–PROGRESS-05 (`max-client::media_pipeline`):** Added `OperationId`, `OperationPhase`, `ProgressUnit`, `OperationSnapshot`, `OperationControlAction`, `OperationOutcome`, `OperationProgressThrottle`, and `OperationTracker` with single-winner terminal outcome transitions.
+
+## 0.88.0
+
+- **CAP-01–CAP-05 (`max-client::api::chats`):** Added `CapabilityAction`, `ChannelAdminSection` (`Posts`, `Stories`), `CapabilityStatus` (`Allowed`/`Denied`/`Unknown`), `CapabilityDecision`, and `CapabilityEvaluator` with `stories_channel_entry_point` support and cache invalidation.
+
+## 0.87.0
+
+- **COMPOSE-01–COMPOSE-05 (`max-client::api::messages`):** Added `MessageComposer`, `ComposerAttachment`, `SplitStrategy`, `ComposePreview`, `ComposerDraft`, and `ComposeError` with UTF-16 entity-safe chunk splitting and `AttachmentChangedSincePreview` verification.
+
+## 0.86.0
+
+- **SEARCH-01–SEARCH-05 (`max-client::api::chats`):** Added `UnifiedSearchQuery`, `SearchSource` (`Local`, `Server`, `Suggests`), `SourceReadiness`, `UnifiedSearchHit`, and `UnifiedSearchSession` with stale-generation filtering, composite `(chat_id, message_id)` merge, and partial-failure readiness.
+
 ## 0.85.0
 
 - **HANDLE-01–HANDLE-05 (`max-client::api`):** Added lightweight `Clone + Serialize` account-scoped handles (`AccountScopedRef`, `MessageHandle`, `UserHandle`, `ChatHandle`, `ChannelHandle`, `CommentHandle`, `StoryHandle`, `MediaHandle`) with explicit `AccountMismatch` and `StaleSessionEpoch` validation.

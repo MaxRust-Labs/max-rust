@@ -677,6 +677,263 @@ impl UploadsCleanupScheduler {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 0.89.0 · OperationTracker, ProgressUnit & MonotonicProgressThrottle (PROGRESS-01..05)
+// ---------------------------------------------------------------------------
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub struct OperationId(pub String);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum OperationPhase {
+    Queued,
+    Running,
+    Paused,
+    Finalizing,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ProgressUnit {
+    Bytes { done: u64, total: Option<u64> },
+    Items { done: u64, total: Option<u64> },
+    Steps { done: u64, total: Option<u64> },
+    Indeterminate { label: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum OperationControlAction {
+    Pause,
+    Resume,
+    Cancel,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum OperationOutcome {
+    Succeeded,
+    Partial { succeeded: u64, failed: u64 },
+    Cancelled,
+    Failed { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OperationSnapshot {
+    pub id: OperationId,
+    pub kind: String,
+    pub phase: OperationPhase,
+    pub progress: ProgressUnit,
+    pub outcome: Option<OperationOutcome>,
+    pub updated_at_ms: i64,
+}
+
+impl OperationSnapshot {
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self.phase,
+            OperationPhase::Completed | OperationPhase::Cancelled | OperationPhase::Failed
+        )
+    }
+
+    pub fn supported_controls(&self) -> Vec<(OperationControlAction, Option<&'static str>)> {
+        match self.phase {
+            OperationPhase::Queued | OperationPhase::Running => vec![
+                (OperationControlAction::Pause, None),
+                (OperationControlAction::Cancel, None),
+            ],
+            OperationPhase::Paused => vec![
+                (OperationControlAction::Resume, None),
+                (OperationControlAction::Cancel, None),
+            ],
+            OperationPhase::Finalizing => vec![
+                (
+                    OperationControlAction::Pause,
+                    Some("cannot pause while finalizing"),
+                ),
+                (
+                    OperationControlAction::Cancel,
+                    Some("cannot cancel while finalizing"),
+                ),
+            ],
+            OperationPhase::Completed | OperationPhase::Cancelled | OperationPhase::Failed => {
+                Vec::new()
+            }
+        }
+    }
+}
+
+/// Millisecond-based progress event throttle for [`OperationTracker`] (`PROGRESS-03`).
+#[derive(Debug, Clone, Copy)]
+pub struct OperationProgressThrottle {
+    min_interval_ms: i64,
+    last_emit_ms: Option<i64>,
+}
+
+impl OperationProgressThrottle {
+    pub fn new(min_interval_ms: i64) -> Self {
+        Self {
+            min_interval_ms: min_interval_ms.max(0),
+            last_emit_ms: None,
+        }
+    }
+
+    pub fn should_emit(&mut self, now_ms: i64, force_terminal: bool) -> bool {
+        if force_terminal {
+            self.last_emit_ms = Some(now_ms);
+            return true;
+        }
+        match self.last_emit_ms {
+            None => {
+                self.last_emit_ms = Some(now_ms);
+                true
+            }
+            Some(prev) if now_ms.saturating_sub(prev) >= self.min_interval_ms => {
+                self.last_emit_ms = Some(now_ms);
+                true
+            }
+            Some(_) => false,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct OperationTracker {
+    snapshots: std::collections::BTreeMap<OperationId, OperationSnapshot>,
+    throttles: std::collections::BTreeMap<OperationId, OperationProgressThrottle>,
+}
+
+impl OperationTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(
+        &mut self,
+        id: OperationId,
+        kind: impl Into<String>,
+        progress: ProgressUnit,
+        throttle_ms: i64,
+        now_ms: i64,
+    ) -> OperationSnapshot {
+        let snap = OperationSnapshot {
+            id: id.clone(),
+            kind: kind.into(),
+            phase: OperationPhase::Queued,
+            progress,
+            outcome: None,
+            updated_at_ms: now_ms,
+        };
+        self.throttles
+            .insert(id.clone(), OperationProgressThrottle::new(throttle_ms));
+        self.snapshots.insert(id, snap.clone());
+        snap
+    }
+
+    pub fn update_progress(
+        &mut self,
+        id: &OperationId,
+        progress: ProgressUnit,
+        now_ms: i64,
+    ) -> Option<OperationSnapshot> {
+        let snap = self.snapshots.get_mut(id)?;
+        if snap.is_terminal() {
+            return None;
+        }
+        if snap.phase == OperationPhase::Queued {
+            snap.phase = OperationPhase::Running;
+        }
+        snap.progress = progress;
+        snap.updated_at_ms = now_ms;
+        let emit = self
+            .throttles
+            .get_mut(id)
+            .map(|t| t.should_emit(now_ms, false))
+            .unwrap_or(true);
+        if emit {
+            Some(snap.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn control(
+        &mut self,
+        id: &OperationId,
+        action: OperationControlAction,
+        now_ms: i64,
+    ) -> Result<OperationSnapshot, &'static str> {
+        let Some(snap) = self.snapshots.get_mut(id) else {
+            return Err("operation not found");
+        };
+        if snap.is_terminal() {
+            return Err("operation already terminal");
+        }
+        match action {
+            OperationControlAction::Pause => {
+                if matches!(snap.phase, OperationPhase::Queued | OperationPhase::Running) {
+                    snap.phase = OperationPhase::Paused;
+                    snap.updated_at_ms = now_ms;
+                    Ok(snap.clone())
+                } else {
+                    Err("pause not allowed in current phase")
+                }
+            }
+            OperationControlAction::Resume => {
+                if snap.phase == OperationPhase::Paused {
+                    snap.phase = OperationPhase::Running;
+                    snap.updated_at_ms = now_ms;
+                    Ok(snap.clone())
+                } else {
+                    Err("resume only allowed when paused")
+                }
+            }
+            OperationControlAction::Cancel => {
+                if snap.phase == OperationPhase::Finalizing {
+                    return Err("cannot cancel while finalizing");
+                }
+                snap.phase = OperationPhase::Cancelled;
+                snap.outcome = Some(OperationOutcome::Cancelled);
+                snap.updated_at_ms = now_ms;
+                if let Some(t) = self.throttles.get_mut(id) {
+                    t.should_emit(now_ms, true);
+                }
+                Ok(snap.clone())
+            }
+        }
+    }
+
+    /// Transitions an operation to a terminal outcome exactly once.
+    /// Returns `false` if a terminal outcome (`Completed`, `Cancelled`, `Failed`) was already set.
+    pub fn finish(&mut self, id: &OperationId, outcome: OperationOutcome, now_ms: i64) -> bool {
+        let Some(snap) = self.snapshots.get_mut(id) else {
+            return false;
+        };
+        if snap.is_terminal() {
+            return false;
+        }
+        snap.phase = match &outcome {
+            OperationOutcome::Succeeded | OperationOutcome::Partial { .. } => {
+                OperationPhase::Completed
+            }
+            OperationOutcome::Cancelled => OperationPhase::Cancelled,
+            OperationOutcome::Failed { .. } => OperationPhase::Failed,
+        };
+        snap.outcome = Some(outcome);
+        snap.updated_at_ms = now_ms;
+        if let Some(t) = self.throttles.get_mut(id) {
+            t.should_emit(now_ms, true);
+        }
+        true
+    }
+
+    pub fn snapshot(&self, id: &OperationId) -> Option<&OperationSnapshot> {
+        self.snapshots.get(id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -841,5 +1098,53 @@ mod tests {
         assert_eq!(rep.files_removed, 1);
         assert_eq!(rep.bytes_reclaimed, 6);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn progress_01_05_cancel_complete_race_throttle_and_indeterminate() {
+        let mut tracker = OperationTracker::new();
+        let id = OperationId("op-1".into());
+        tracker.register(
+            id.clone(),
+            "media_upload",
+            ProgressUnit::Indeterminate {
+                label: "preparing".into(),
+            },
+            100,
+            0,
+        );
+
+        assert!(tracker
+            .update_progress(
+                &id,
+                ProgressUnit::Bytes {
+                    done: 10,
+                    total: None
+                },
+                10
+            )
+            .is_some());
+        // Throttled update inside 100ms window returns None.
+        assert!(tracker
+            .update_progress(
+                &id,
+                ProgressUnit::Bytes {
+                    done: 20,
+                    total: None
+                },
+                50
+            )
+            .is_none());
+
+        // Cancel wins terminal race; later finish() returns false without overwriting outcome.
+        let cancelled = tracker
+            .control(&id, OperationControlAction::Cancel, 60)
+            .unwrap();
+        assert_eq!(cancelled.phase, OperationPhase::Cancelled);
+        assert!(!tracker.finish(&id, OperationOutcome::Succeeded, 70));
+        assert_eq!(
+            tracker.snapshot(&id).unwrap().outcome,
+            Some(OperationOutcome::Cancelled)
+        );
     }
 }

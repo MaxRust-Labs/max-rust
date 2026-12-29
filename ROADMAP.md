@@ -4,7 +4,7 @@
 
 Standalone Rust SDK for MAX Mobile. MaxGram and MaxCLI use it directly. Official MAX, SDK and application versions change independently.
 
-**[v0.85.0](CHANGELOG.md)** · [0.2.0](docs/sdk-0.2.md) · [MaxGram](https://github.com/MaxRust-Labs/max-android/blob/main/ROADMAP.md)
+**[v0.95.0](CHANGELOG.md)** · [0.2.0](docs/sdk-0.2.md) · [MaxGram](https://github.com/MaxRust-Labs/max-android/blob/main/ROADMAP.md)
 
 A shared topic links related checks. The SDK milestone does not set a minimum dependency version. Test the pinned tag first. MaxGram releases independently. Keep the SDK tag and Cargo.lock unchanged for UI, navigation and local state changes. If Rust already supports the operation, extend the bridge in max-android and rebuild Kotlin bindings and .so from one revision. A new MaxRust tag is needed only for a confirmed SDK gap or defect with no suitable existing tag.
 
@@ -96,6 +96,16 @@ Steps below are planned increments leading to each minor. Tags identify releases
 | 0.83.0 | [0.83.0 · Dialog FSM store](docs/roadmap/0.83.0.md) | — |
 | 0.84.0 | [0.84.0 · Periodic job scheduler](docs/roadmap/0.84.0.md) | — |
 | 0.85.0 | [0.85.0 · Account-scoped entity handles](docs/roadmap/0.85.0.md) | — |
+| 0.86.0 | [0.86.0 · Unified search session](docs/roadmap/0.86.0.md) | — |
+| 0.87.0 | [0.87.0 · Message composer and UTF-16 split](docs/roadmap/0.87.0.md) | — |
+| 0.88.0 | [0.88.0 · Capability evaluator](docs/roadmap/0.88.0.md) | — |
+| 0.89.0 | [0.89.0 · Operation progress tracker](docs/roadmap/0.89.0.md) | — |
+| 0.90.0 | [0.90.0 · Session lease and fencing tokens](docs/roadmap/0.90.0.md) | — |
+| 0.91.0 | [0.91.0 · Account groups and fair budgeting](docs/roadmap/0.91.0.md) | — |
+| 0.92.0 | [0.92.0 · External event contract and BigInt IDs](docs/roadmap/0.92.0.md) | — |
+| 0.93.0 | [0.93.0 · Event sink bridge](docs/roadmap/0.93.0.md) | — |
+| 0.94.0 | [0.94.0 · Message bridge engine](docs/roadmap/0.94.0.md) | — |
+| 0.95.0 | [0.95.0 · Safe chat archive exporter](docs/roadmap/0.95.0.md) | — |
 | 0.34.1–0.34.6 | [1.0.0 · Stable public API](docs/roadmap/1.0.0.md) | [1.0.0](https://github.com/MaxRust-Labs/max-android/blob/main/docs/roadmap/1.0.0.md) |
 
 ## Change policy
