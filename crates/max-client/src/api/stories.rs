@@ -653,6 +653,239 @@ impl StoryFeedStore {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 0.97.0 · ChannelPostCard, ChannelCalendar & donations (PUBLISH-01..06)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum StatsValue {
+    Missing,
+    Count(u64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PublishRightCheck {
+    Allowed,
+    Denied { reason: String },
+    Unknown { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ChannelPostState {
+    Draft,
+    Approved,
+    Scheduled { send_at_ms: i64 },
+    Published { message_id: i64 },
+    Ambiguous { reason: String },
+    Blocked { reason: String },
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ChannelPostCard {
+    pub card_id: String,
+    pub channel_id: i64,
+    pub draft_revision: u64,
+    pub approved_revision: Option<u64>,
+    pub preview_text: String,
+    pub discussion_thread_id: Option<i64>,
+    pub views: StatsValue,
+    pub forwards: StatsValue,
+    pub state: ChannelPostState,
+}
+
+impl ChannelPostCard {
+    pub fn new(
+        card_id: impl Into<String>,
+        channel_id: i64,
+        preview_text: impl Into<String>,
+    ) -> Self {
+        Self {
+            card_id: card_id.into(),
+            channel_id,
+            draft_revision: 1,
+            approved_revision: None,
+            preview_text: preview_text.into(),
+            discussion_thread_id: None,
+            views: StatsValue::Missing,
+            forwards: StatsValue::Missing,
+            state: ChannelPostState::Draft,
+        }
+    }
+
+    pub fn update_draft(&mut self, new_text: impl Into<String>) {
+        self.preview_text = new_text.into();
+        self.draft_revision = self.draft_revision.saturating_add(1);
+        // Editing after approval invalidates previous approval.
+        self.approved_revision = None;
+        if matches!(
+            self.state,
+            ChannelPostState::Approved | ChannelPostState::Scheduled { .. }
+        ) {
+            self.state = ChannelPostState::Draft;
+        }
+    }
+
+    pub fn approve(&mut self, right: &PublishRightCheck) -> Result<(), &'static str> {
+        match right {
+            PublishRightCheck::Allowed => {
+                self.approved_revision = Some(self.draft_revision);
+                self.state = ChannelPostState::Approved;
+                Ok(())
+            }
+            PublishRightCheck::Denied { reason } | PublishRightCheck::Unknown { reason } => {
+                self.state = ChannelPostState::Blocked {
+                    reason: reason.clone(),
+                };
+                Err("publish right not confirmed")
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct ChannelCalendar {
+    cards: std::collections::BTreeMap<String, ChannelPostCard>,
+}
+
+impl ChannelCalendar {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, card: ChannelPostCard) {
+        self.cards.insert(card.card_id.clone(), card);
+    }
+
+    pub fn get(&self, card_id: &str) -> Option<&ChannelPostCard> {
+        self.cards.get(card_id)
+    }
+
+    pub fn get_mut(&mut self, card_id: &str) -> Option<&mut ChannelPostCard> {
+        self.cards.get_mut(card_id)
+    }
+
+    pub fn schedule(&mut self, card_id: &str, send_at_ms: i64) -> Result<(), &'static str> {
+        let Some(card) = self.cards.get_mut(card_id) else {
+            return Err("card not found");
+        };
+        if card.approved_revision != Some(card.draft_revision) {
+            return Err("current draft revision is not approved");
+        }
+        card.state = ChannelPostState::Scheduled { send_at_ms };
+        Ok(())
+    }
+
+    pub fn reschedule(&mut self, card_id: &str, new_send_at_ms: i64) -> Result<(), &'static str> {
+        let Some(card) = self.cards.get_mut(card_id) else {
+            return Err("card not found");
+        };
+        if matches!(card.state, ChannelPostState::Scheduled { .. }) {
+            card.state = ChannelPostState::Scheduled {
+                send_at_ms: new_send_at_ms,
+            };
+            Ok(())
+        } else {
+            Err("card is not scheduled")
+        }
+    }
+
+    pub fn cancel(&mut self, card_id: &str) -> bool {
+        if let Some(card) = self.cards.get_mut(card_id) {
+            if !matches!(
+                card.state,
+                ChannelPostState::Published { .. } | ChannelPostState::Ambiguous { .. }
+            ) {
+                card.state = ChannelPostState::Cancelled;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Second right check right before execution; never auto-retries `Ambiguous` or duplicates `Published`.
+    pub fn execute_if_ready<F>(
+        &mut self,
+        card_id: &str,
+        right: &PublishRightCheck,
+        mut send_fn: F,
+    ) -> Result<ChannelPostState, &'static str>
+    where
+        F: FnMut(&ChannelPostCard) -> Result<i64, String>,
+    {
+        let Some(card) = self.cards.get_mut(card_id) else {
+            return Err("card not found");
+        };
+        if matches!(
+            card.state,
+            ChannelPostState::Published { .. } | ChannelPostState::Ambiguous { .. }
+        ) {
+            return Err("post already published or ambiguous");
+        }
+        if card.approved_revision != Some(card.draft_revision) {
+            return Err("draft changed since approval");
+        }
+        match right {
+            PublishRightCheck::Allowed => match send_fn(card) {
+                Ok(message_id) => {
+                    card.state = ChannelPostState::Published { message_id };
+                    Ok(card.state.clone())
+                }
+                Err(reason) => {
+                    card.state = ChannelPostState::Ambiguous { reason };
+                    Ok(card.state.clone())
+                }
+            },
+            PublishRightCheck::Denied { reason } | PublishRightCheck::Unknown { reason } => {
+                card.state = ChannelPostState::Blocked {
+                    reason: reason.clone(),
+                };
+                Ok(card.state.clone())
+            }
+        }
+    }
+}
+
+/// Entry point for channel/org donation mini-app launch (`decompiled/26.46.0/sources/defpackage/fc9.java`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum DonationEntryPoint {
+    DonationFab,
+    ChatProfile,
+    OrgActionButton,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DonationWebAppParams {
+    pub bot_id: i64,
+    pub entry_point: DonationEntryPoint,
+    pub source_id: i64,
+    pub start_param: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DonationParamsOutcome {
+    Available(DonationWebAppParams),
+    Unavailable { reason: &'static str },
+}
+
+pub fn build_donation_web_app_params(
+    donation_bot_id: i64,
+    entry_point: DonationEntryPoint,
+    chat_server_id: i64,
+) -> DonationParamsOutcome {
+    if donation_bot_id == 0 {
+        return DonationParamsOutcome::Unavailable {
+            reason: "donation_bot_id is 0",
+        };
+    }
+    DonationParamsOutcome::Available(DonationWebAppParams {
+        bot_id: donation_bot_id,
+        entry_point,
+        source_id: chat_server_id,
+        start_param: format!("donate_{chat_server_id}"),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -773,5 +1006,66 @@ mod tests {
             1_500,
         );
         assert_eq!(feed.active_for_account(7, 1_500).len(), 0);
+    }
+
+    #[test]
+    fn publish_01_06_card_approval_double_check_stats_and_donations() {
+        let mut cal = ChannelCalendar::new();
+        let mut card = ChannelPostCard::new("post-1", 42, "v1");
+        assert_eq!(card.views, StatsValue::Missing);
+        card.views = StatsValue::Count(0);
+        assert_ne!(card.views, StatsValue::Missing);
+
+        assert!(card.approve(&PublishRightCheck::Allowed).is_ok());
+        cal.insert(card);
+        cal.schedule("post-1", 10_000).unwrap();
+
+        // Editing after approval clears approval and blocks scheduling.
+        cal.get_mut("post-1").unwrap().update_draft("v2");
+        assert!(cal.schedule("post-1", 11_000).is_err());
+
+        // Re-approve, then revoke right before execution -> Blocked.
+        cal.get_mut("post-1")
+            .unwrap()
+            .approve(&PublishRightCheck::Allowed)
+            .unwrap();
+        let revoked = cal
+            .execute_if_ready(
+                "post-1",
+                &PublishRightCheck::Denied {
+                    reason: "role_revoked".into(),
+                },
+                |_| Ok(1),
+            )
+            .unwrap();
+        assert!(matches!(revoked, ChannelPostState::Blocked { .. }));
+
+        // Ambiguous outcome prevents duplicate send.
+        let amb = cal
+            .execute_if_ready("post-1", &PublishRightCheck::Allowed, |_| {
+                Err("timeout".into())
+            })
+            .unwrap();
+        assert!(matches!(amb, ChannelPostState::Ambiguous { .. }));
+        assert!(cal
+            .execute_if_ready("post-1", &PublishRightCheck::Allowed, |_| Ok(9))
+            .is_err());
+
+        // Confirmed fc9.java donation params contract.
+        assert_eq!(
+            build_donation_web_app_params(0, DonationEntryPoint::DonationFab, 123),
+            DonationParamsOutcome::Unavailable {
+                reason: "donation_bot_id is 0"
+            }
+        );
+        assert_eq!(
+            build_donation_web_app_params(555, DonationEntryPoint::ChatProfile, 999),
+            DonationParamsOutcome::Available(DonationWebAppParams {
+                bot_id: 555,
+                entry_point: DonationEntryPoint::ChatProfile,
+                source_id: 999,
+                start_param: "donate_999".into(),
+            })
+        );
     }
 }

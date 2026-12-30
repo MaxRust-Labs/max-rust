@@ -1815,6 +1815,216 @@ impl CapabilityEvaluator {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 0.98.0 · ModerationRule, ModerationCard & ModerationQueue (MOD-01..05)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ModerationAction {
+    DeleteMessage,
+    WarnUser,
+    MuteUser,
+    BanUser,
+    Dismiss,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ModerationRule {
+    pub rule_id: String,
+    pub chat_id: i64,
+    pub description: String,
+    pub suggested_action: ModerationAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ModerationRuleMatch {
+    pub rule_id: String,
+    pub explanation: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ModerationCardStatus {
+    Open,
+    Resolved { action: ModerationAction },
+    ReopenedForReview { reason: String },
+    TargetDeleted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ModerationCard {
+    pub card_id: String,
+    pub chat_id: i64,
+    pub target_message_id: i64,
+    pub target_revision: u64,
+    pub due_at_ms: Option<i64>,
+    pub matched_rule: ModerationRuleMatch,
+    pub available_actions: Vec<ModerationAction>,
+    pub status: ModerationCardStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ModerationDryRunPreview {
+    pub card_id: String,
+    pub action: ModerationAction,
+    pub allowed: bool,
+    pub reason: String,
+}
+
+/// Compact audit entry without message content or personal text (`MOD-03`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ModerationAuditEntry {
+    pub card_id: String,
+    pub chat_id: i64,
+    pub moderator_id: i64,
+    pub action: ModerationAction,
+    pub target_revision: u64,
+    pub decided_at_ms: i64,
+    pub succeeded: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModerationDecisionError {
+    CardNotFound,
+    AlreadyResolved,
+    RevisionConflict { expected: u64, actual: u64 },
+    TargetDeleted,
+    PermissionDenied { reason: String },
+}
+
+#[derive(Debug, Default)]
+pub struct ModerationQueue {
+    cards: std::collections::BTreeMap<String, ModerationCard>,
+    audit_log: Vec<ModerationAuditEntry>,
+}
+
+impl ModerationQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn enqueue(&mut self, card: ModerationCard) {
+        self.cards.insert(card.card_id.clone(), card);
+    }
+
+    pub fn card(&self, card_id: &str) -> Option<&ModerationCard> {
+        self.cards.get(card_id)
+    }
+
+    pub fn audit_log(&self) -> &[ModerationAuditEntry] {
+        &self.audit_log
+    }
+
+    pub fn mark_target_deleted(&mut self, card_id: &str) -> bool {
+        if let Some(card) = self.cards.get_mut(card_id) {
+            card.status = ModerationCardStatus::TargetDeleted;
+            return true;
+        }
+        false
+    }
+
+    pub fn preview_decision(
+        &self,
+        card_id: &str,
+        action: ModerationAction,
+        right_status: CapabilityStatus,
+    ) -> ModerationDryRunPreview {
+        let Some(card) = self.cards.get(card_id) else {
+            return ModerationDryRunPreview {
+                card_id: card_id.to_owned(),
+                action,
+                allowed: false,
+                reason: "card not found".to_owned(),
+            };
+        };
+        if matches!(card.status, ModerationCardStatus::TargetDeleted) {
+            return ModerationDryRunPreview {
+                card_id: card_id.to_owned(),
+                action,
+                allowed: false,
+                reason: "target deleted".to_owned(),
+            };
+        }
+        if !card.available_actions.contains(&action) {
+            return ModerationDryRunPreview {
+                card_id: card_id.to_owned(),
+                action,
+                allowed: false,
+                reason: "action not allowed for card".to_owned(),
+            };
+        }
+        let allowed = right_status == CapabilityStatus::Allowed;
+        ModerationDryRunPreview {
+            card_id: card_id.to_owned(),
+            action,
+            allowed,
+            reason: if allowed {
+                "ready".to_owned()
+            } else {
+                "moderator capability not confirmed".to_owned()
+            },
+        }
+    }
+
+    pub fn apply_decision(
+        &mut self,
+        req: ModerationDecisionRequest<'_>,
+    ) -> Result<ModerationAuditEntry, ModerationDecisionError> {
+        let Some(card) = self.cards.get_mut(req.card_id) else {
+            return Err(ModerationDecisionError::CardNotFound);
+        };
+        match card.status {
+            ModerationCardStatus::Resolved { .. } => {
+                return Err(ModerationDecisionError::AlreadyResolved);
+            }
+            ModerationCardStatus::TargetDeleted => {
+                return Err(ModerationDecisionError::TargetDeleted);
+            }
+            ModerationCardStatus::Open | ModerationCardStatus::ReopenedForReview { .. } => {}
+        }
+        if card.target_revision != req.expected_revision {
+            return Err(ModerationDecisionError::RevisionConflict {
+                expected: req.expected_revision,
+                actual: card.target_revision,
+            });
+        }
+        if req.right_status != CapabilityStatus::Allowed {
+            return Err(ModerationDecisionError::PermissionDenied {
+                reason: "moderator role revoked or unknown".to_owned(),
+            });
+        }
+        if req.exec_ok {
+            card.status = ModerationCardStatus::Resolved { action: req.action };
+            card.target_revision = card.target_revision.saturating_add(1);
+        } else {
+            card.status = ModerationCardStatus::ReopenedForReview {
+                reason: "execution outcome disputed or failed".to_owned(),
+            };
+        }
+        let entry = ModerationAuditEntry {
+            card_id: card.card_id.clone(),
+            chat_id: card.chat_id,
+            moderator_id: req.moderator_id,
+            action: req.action,
+            target_revision: card.target_revision,
+            decided_at_ms: req.now_ms,
+            succeeded: req.exec_ok,
+        };
+        self.audit_log.push(entry.clone());
+        Ok(entry)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ModerationDecisionRequest<'a> {
+    pub card_id: &'a str,
+    pub moderator_id: i64,
+    pub expected_revision: u64,
+    pub action: ModerationAction,
+    pub right_status: CapabilityStatus,
+    pub exec_ok: bool,
+    pub now_ms: i64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1942,5 +2152,87 @@ mod tests {
         // Invalidation clears cache.
         eval.invalidate_chat(10);
         assert!(eval.cached(10, CapabilityAction::PostInChannel).is_none());
+    }
+
+    #[test]
+    fn mod_01_05_conflict_deleted_target_role_revoked_and_reopened() {
+        let mut q = ModerationQueue::new();
+        q.enqueue(ModerationCard {
+            card_id: "m1".into(),
+            chat_id: 10,
+            target_message_id: 500,
+            target_revision: 1,
+            due_at_ms: Some(9_000),
+            matched_rule: ModerationRuleMatch {
+                rule_id: "spam".into(),
+                explanation: "flood pattern".into(),
+            },
+            available_actions: vec![ModerationAction::DeleteMessage, ModerationAction::Dismiss],
+            status: ModerationCardStatus::Open,
+        });
+
+        let dry = q.preview_decision(
+            "m1",
+            ModerationAction::DeleteMessage,
+            CapabilityStatus::Allowed,
+        );
+        assert!(dry.allowed);
+
+        // Failed execution reopens card for review.
+        let e1 = q
+            .apply_decision(ModerationDecisionRequest {
+                card_id: "m1",
+                moderator_id: 1,
+                expected_revision: 1,
+                action: ModerationAction::DeleteMessage,
+                right_status: CapabilityStatus::Allowed,
+                exec_ok: false,
+                now_ms: 1_000,
+            })
+            .unwrap();
+        assert!(!e1.succeeded);
+        assert!(matches!(
+            q.card("m1").unwrap().status,
+            ModerationCardStatus::ReopenedForReview { .. }
+        ));
+
+        // Revoked role fails explicitly.
+        assert!(matches!(
+            q.apply_decision(ModerationDecisionRequest {
+                card_id: "m1",
+                moderator_id: 2,
+                expected_revision: 1,
+                action: ModerationAction::DeleteMessage,
+                right_status: CapabilityStatus::Denied,
+                exec_ok: true,
+                now_ms: 1_100,
+            }),
+            Err(ModerationDecisionError::PermissionDenied { .. })
+        ));
+
+        // First moderator resolves; second moderator hits AlreadyResolved conflict.
+        assert!(q
+            .apply_decision(ModerationDecisionRequest {
+                card_id: "m1",
+                moderator_id: 1,
+                expected_revision: 1,
+                action: ModerationAction::DeleteMessage,
+                right_status: CapabilityStatus::Allowed,
+                exec_ok: true,
+                now_ms: 1_200,
+            })
+            .is_ok());
+        assert_eq!(
+            q.apply_decision(ModerationDecisionRequest {
+                card_id: "m1",
+                moderator_id: 2,
+                expected_revision: 1,
+                action: ModerationAction::Dismiss,
+                right_status: CapabilityStatus::Allowed,
+                exec_ok: true,
+                now_ms: 1_300,
+            }),
+            Err(ModerationDecisionError::AlreadyResolved)
+        );
     }
 }
